@@ -121,6 +121,12 @@ Crash tests also try to resync before resolving pending writes.
 The queue tests measure waiting in dispatches under mixed load. No device
 latency guarantee, exhaustive proof or independent-host failover is implied.
 
+Run `cargo test --locked -p threefs-cli --test storage` for separate CLI
+processes on a common cluster directory. The tests check stable acknowledgements,
+binary reads, deletion, a missing middle, repair and rechecking, refusal of a
+missing tail, lock contention, interrupted repair markers and directory links.
+The transport suite checks that the local socket pairs reject other clients.
+
 ## 2. Verification layers
 
 1. **Unit & property tests**: pure algorithmic invariants (CRC32C vectors,

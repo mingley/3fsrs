@@ -293,3 +293,20 @@ serve requests. A future protocol must fence the old authority and resolve
 pending writes before advertising new members through management. The
 standalone deficit round robin queue currently measures selection order
 under contention. Integration with disk dispatch is pending.
+
+### Local chain lifecycle
+
+`LocalChain` owns one chain, three independent engines and three private
+loopback socket pairs. The server accepts the matching client socket only.
+The listener closes before dispatch, so there is no public mutation port.
+The cluster lock excludes other CLI invocations and each engine also holds
+its own store lock. Each store uses sixteen groups of 256 one-MiB slots.
+Keep space for copy-on-write replacement and tombstones.
+
+The CLI refuses ordinary access when a disk is missing. Resync can create
+a replacement for the head or middle of a clean chain. A synced marker
+blocks future serving across interruption, including when a replacement is
+only partly populated. Only successful repair plus verification of all three
+stores clears the marker. Restore damaged files from trusted backups if
+pending writes and disk loss coincide. The local wrapper assumes operators
+do not roll back or substitute intact-looking member directories.

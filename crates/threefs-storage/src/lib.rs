@@ -3,12 +3,14 @@
 //! chunk store. Membership changes and failover require external fencing.
 
 mod chain;
+mod local;
 mod qos;
 mod replica;
 mod value;
 mod wire;
 
 pub use chain::Chain;
+pub use local::LocalChain;
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;
 pub use value::{MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId};

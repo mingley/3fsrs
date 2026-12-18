@@ -18,6 +18,32 @@ pub struct TcpMesh {
 }
 
 impl TcpMesh {
+    /// Give private socket pairs a common time origin. Local and peer IDs
+    /// come from the endpoints, so callers cannot accidentally swap roles.
+    pub fn from_connections(connections: impl IntoIterator<Item = TcpTransport>) -> Result<Self> {
+        let mut connections = connections.into_iter().peekable();
+        let local = connections
+            .peek()
+            .ok_or_else(|| ThreeFsError::new(StatusCode::InvalidArgument, "empty TCP mesh"))?
+            .local;
+        let start = Instant::now();
+        let mut peers = BTreeMap::new();
+        for mut connection in connections {
+            connection.start = start;
+            if connection.local != local || peers.insert(connection.peer, connection).is_some() {
+                return Err(ThreeFsError::new(
+                    StatusCode::InvalidArgument,
+                    "inconsistent TCP mesh",
+                ));
+            }
+        }
+        Ok(Self {
+            local,
+            start,
+            peers,
+        })
+    }
+
     /// Connect once to each peer. Callers rebuild the mesh after disconnection.
     pub async fn connect(
         local: NodeId,

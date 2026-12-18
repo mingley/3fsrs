@@ -9,11 +9,10 @@ and high-throughput FUSE/USRBIO I/O).
 **You can run three disk-backed replicas over TCP or deterministic simulation.**
 The [fixed-epoch chain](docs/ARCHITECTURE.md#8-fixed-epoch-replication)
 supports recoverable writes, reads from any serving member, durable retries,
-checksums and repair. Run `cargo test --locked -p threefs-storage` to replay packet loss,
-reordering, directed partitions and process restarts, or run the same typed
-echo over a multiplexed TCP connection. The protocol is specific to this Rust
-project. The local engine persists checksummed chunks, stages updates and replays its
-metadata log. Distributed file I/O and the POSIX metadata server remain unimplemented.
+checksums and repair. The CLI also exposes a local chunk store and a routing
+service. Run `cargo test --locked -p threefs-storage` to exercise lost replies,
+directed partitions and replica restarts. The protocol is specific to this Rust
+project. Distributed file I/O and the POSIX metadata server remain unimplemented.
 Run `threefs status` for per-crate progress and see the
 [evidence log](docs/EVIDENCE.md) for test coverage.
 
@@ -46,7 +45,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | `threefs-ec` | Pure-Rust Reed-Solomon (`k+m`) erasure coding and background CR-to-EC conversion/resync worker |
 | `threefs-gc` | Three-phase chain GC worker (`LISTING` -> `MERGING` -> `EVICTING`) with LRU/TTL and hotspot stats |
 | `threefs-client` | Async FS client, KVCache chunk-direct SDK, BlobKV client, USRBIO ring buffer, and FUSE boundary |
-| `threefs-cli` | Local `threefs` binary for chunk operations, management and subsystem status |
+| `threefs-cli` | Local `threefs` binary for chunk operations, replicated storage, management and subsystem status |
 
 ## Local setup
 
@@ -64,6 +63,38 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
 cargo run -p threefs-cli -- status
 ```
+
+### Try replicated storage
+
+The following commands run one coordinator and three replicas on a single
+machine. Each invocation opens private loopback TCP connections, takes an
+exclusive lock on the cluster directory and closes the stores on exit.
+Each replica keeps its own data and write-ahead log. Use an empty directory
+on a trusted local filesystem. Leave the numbered subdirectories intact.
+
+```sh
+cargo build --release --locked -p threefs-cli
+cluster=$(mktemp -d)
+bin=target/release/threefs
+printf 'checkpoint' | "$bin" storage write "$cluster" model 7 1 1 0
+printf 'checkpoint' | "$bin" storage write "$cluster" model 7 1 1 0
+"$bin" storage read "$cluster" model 2
+"$bin" storage verify "$cluster"
+```
+
+Both writes print `version=1`. They use the same client (7), channel (1),
+sequence number (1) and offset (0). The read prints the exact bytes from
+node 2 with no trailing newline. Verification prints `verified=1`.
+Increase the sequence for a new mutation. A partial write preserves any
+unwritten suffix. A remove retains a tombstone that still counts in a scrub.
+
+Run `threefs storage --help` for truncate, extend, remove, recovery and
+repair. Resolve uncertain writes with the original request or `recover`.
+For a missing head or middle on an otherwise clean chain, use
+`storage resync DIR NODE`. A persistent repair marker blocks normal use until
+the repair and a full scrub succeed. Losing the tail needs operator recovery.
+This is a local development cluster. It provides no independent failure
+domains, membership changes or POSIX mount.
 
 ### Try the local chunk store
 

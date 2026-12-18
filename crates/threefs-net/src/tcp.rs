@@ -133,6 +133,10 @@ impl TcpTransport {
         let stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| expired())??;
+        Self::from_stream(local, peer, stream)
+    }
+
+    fn from_stream(local: NodeId, peer: NodeId, stream: TcpStream) -> Result<Self> {
         stream.set_nodelay(true)?;
         let (outgoing, queue) = mpsc::channel(MAX_IN_FLIGHT);
         let waiters = Arc::new(Mutex::new(Waiters::default()));
@@ -306,6 +310,40 @@ pub struct TcpServer {
 }
 
 impl TcpServer {
+    /// Connect a private socket pair for a co-located service. Only pass the
+    /// verified client socket to the handler. Close the listening socket
+    /// before serving the first request so other local clients cannot join.
+    pub async fn pair<F, Fut>(
+        local: NodeId,
+        peer: NodeId,
+        handler: F,
+    ) -> Result<(TcpTransport, Self)>
+    where
+        F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
+    {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = listener.local_addr()?;
+        let (client, (server, remote)) = timeout(DEFAULT_TIMEOUT, async {
+            tokio::try_join!(TcpStream::connect(addr), listener.accept())
+        })
+        .await
+        .map_err(|_| expired())??;
+        drop(listener);
+        if remote != client.local_addr()? || server.local_addr()? != client.peer_addr()? {
+            return Err(ThreeFsError::new(
+                StatusCode::PermissionDenied,
+                "unexpected loopback peer",
+            ));
+        }
+        let transport = TcpTransport::from_stream(local, peer, client)?;
+        let slots = Arc::new(Semaphore::new(MAX_SERVER_SLOTS));
+        let task = tokio::spawn(async move {
+            let _ = serve(server, Arc::new(handler), slots).await;
+        });
+        Ok((transport, Self { addr, task }))
+    }
+
     pub async fn bind<F, Fut>(addr: SocketAddr, handler: F) -> Result<Self>
     where
         F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,

@@ -119,3 +119,30 @@ async fn one_peer_timing_out_does_not_close_another_connection() -> Result<()> {
     assert_eq!(reply.payload.as_bytes().get_u32(), SECOND.get());
     Ok(())
 }
+
+#[tokio::test]
+async fn private_pairs_do_not_accept_additional_clients() -> Result<()> {
+    let pair =
+        |client, peer| TcpServer::pair(client, peer, |p| async move { Ok(p.response("paired")) });
+    let (first, a) = pair(CLIENT, FIRST).await?;
+    let (second, b) = pair(CLIENT, SECOND).await?;
+    let (other, _c) = pair(FIRST, SECOND).await?;
+    for srv in [&a, &b] {
+        assert!(
+            tokio::net::TcpStream::connect(srv.local_addr())
+                .await
+                .is_err()
+        );
+    }
+    assert!(TcpMesh::from_connections([]).is_err());
+    assert!(TcpMesh::from_connections([first.clone(), first.clone()]).is_err());
+    assert!(TcpMesh::from_connections([first.clone(), other]).is_err());
+    let mesh = TcpMesh::from_connections([first, second])?;
+    for peer in [FIRST, SECOND] {
+        assert_eq!(
+            mesh.call(peer, request(0)).await?.payload.as_bytes(),
+            b"paired"
+        );
+    }
+    Ok(())
+}
