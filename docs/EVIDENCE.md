@@ -16,7 +16,7 @@ tests exist and pass.
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority and relay, distributed consensus `unimplemented` |
-| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for the fixed-epoch tests below. Live reconfiguration and integrated QoS are `unimplemented` |
+| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, rotation, repair and caller admission. Multi-host reconfiguration, online repair and device scheduling are `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
 | `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `unimplemented` |
@@ -115,7 +115,7 @@ asymmetric partitions, and concurrent mutations and reads. Retries resolve
 uncertain outcomes within the original operation interval. A negative
 control checks that the model rejects a read that moves backwards.
 
-The loopback tests run three TCP servers with independent stores and reopen
+The loopback tests exercise three replicas with independent stores and reopen
 them across runtime restarts. They exercise partial writes, truncation,
 extension, retry, deletion, missing and stale data, and physical bit flips.
 A 259-key simulated repair starts from a stale copy, drops the reply at the
@@ -145,6 +145,31 @@ SHA-256 digests. Run
 for request and reply counts and payload bytes for a complete sweep. The
 benchmark uses three disk-backed simulated nodes and checks every repaired
 image, including the receipt table.
+
+### Forwarding and complete overwrites
+
+Run `cargo test --locked -p threefs-storage --lib --test overwrite` for
+directed loss of the publish request or its reply, malformed acknowledgements,
+deadline expiry during staging, replays and exact overwrite response sizes.
+A matching install onto a pending key must fail. This protects the reverse
+commit order if an earlier cancelled call reaches the head after the
+repair preflight.
+
+The [full forwarding test](../crates/threefs-storage/src/forward/simulation.rs)
+runs the actual relay handler against three durable simulated nodes.
+Under each of four seeds (0, 17, 1013 and u64::MAX), it cuts each of the
+three forward sends and each of the three replies in turn. All 24 cases
+check the disk state and read from every replica before healing the link.
+They then retry twice, advance to a new write and scrub. The test drives
+nested RPCs in one deterministic event loop. It covers one writer and
+reads between attempts. The concurrent history checker above uses the
+coordinator-driven path. Loopback TCP tests exercise the full local chain.
+
+The value tests compare complete and compact overwrite results at every
+receipt count from 1 through 256. They reject incomplete tables and
+insufficient coverage. See the [write experiment](WRITE_EXPERIMENT.md)
+for a balanced comparison of three revisions including a small-write
+regression, raw timings and the scope of each traffic count.
 
 ### Local epoch transitions
 
@@ -207,6 +232,16 @@ The writer can advance further before the signal arrives. The script reports
 how many signals actually terminated the writer and rejects a run with no
 kills for any one trigger. Use the deterministic cut tests above for exact
 phase coverage. Neither test simulates power loss.
+
+### Repeat after enabling peer forwarding
+
+On Linux at `3cfcf49ff4b1ed96d3ccd240d90fd99a703ebe8f`, both release CLI
+harnesses passed. All 24 writer processes died, eight at each log trigger.
+All 72 reads and 24 retries passed. All 20 rotation processes died. Four
+left the prior epoch. The remaining cuts showed zero, one, two and three
+updated members in four, four, three and five cases respectively. All 60
+reads, 20 rotation retries, 20 write retries and 40 rotation scrubs passed.
+These runs cover process death with the kernel still running.
 
 ## 2. Verification layers
 

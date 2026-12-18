@@ -8,10 +8,11 @@ and high-throughput FUSE/USRBIO I/O).
 
 **You can run three disk-backed replicas over TCP or deterministic simulation.**
 The [local chain](docs/RECONFIGURATION.md) rotates three healthy replicas and
-supports recoverable writes, reads from any serving member, durable retries,
-checksums and repair. The CLI also exposes a local chunk store and a routing
-service. Run `cargo test --locked -p threefs-storage` to exercise lost replies,
-directed partitions and replica restarts. The protocol is specific to this Rust
+forwards writes from head to middle to tail. It supports reads from any
+serving member, durable retries, checksums and offline repair. The CLI
+also exposes a local chunk store and a routing service. Run
+`cargo test --locked -p threefs-storage` to exercise lost replies, directed
+partitions and replica restarts. The protocol is specific to this Rust
 project. Distributed file I/O and the POSIX metadata server remain unimplemented.
 Run `threefs status` for per-crate progress and see the
 [evidence log](docs/EVIDENCE.md) for test coverage.
@@ -25,6 +26,7 @@ Run `threefs status` for per-crate progress and see the
 | [Role changes and recovery](docs/RECONFIGURATION.md) | Safety argument, upstream comparison and limits of local authority |
 | [Systems research and experiments](docs/RESEARCH.md) | Consistency, replication repair, load control and prefix-cache trace replay |
 | [Repair scans](docs/REPAIR_EXPERIMENT.md), [dirty reads](docs/DIRTY_READ_EXPERIMENT.md) and [scrubs](docs/SCRUB_EXPERIMENT.md) | Local experiments, pinned inputs, controls and raw measurements |
+| [Write experiment](docs/WRITE_EXPERIMENT.md) | Compare coordinator writes, peer forwarding and compact overwrite replies over loopback TCP |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
 | [Cloud handoff](docs/CLOUD_HANDOFF.md) | Status, command reference and remaining work |

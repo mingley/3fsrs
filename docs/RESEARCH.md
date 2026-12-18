@@ -1,12 +1,14 @@
 # What to optimize in the Rust 3FS data path
 
-Two experiments now have local results. The [repair scan](REPAIR_EXPERIMENT.md)
-bounds merged metadata pages. The [dirty read](DIRTY_READ_EXPERIMENT.md)
-avoids sending data that cannot answer a query. The next hot-read experiment
-is to record access statistics without allocating a new chunk handle.
+Four local experiments trace costs back to protocol choices. The
+[repair scan](REPAIR_EXPERIMENT.md) bounds merged metadata pages.
+[Dirty reads](DIRTY_READ_EXPERIMENT.md) avoid sending data that cannot
+answer a query. [Scrubbing](SCRUB_EXPERIMENT.md) verifies physical bytes
+locally and compares digests across replicas. The [write experiment](WRITE_EXPERIMENT.md)
+measures peer forwarding separately from omitting overwritten data.
 The [upstream engine][engine] already uses Rust, copy-on-write extents and
-reference-counted read handles. Both proposals target work that persists
-across language changes.
+reference-counted read handles. The next hot-read experiment is to record
+access statistics without allocating a new chunk handle.
 
 The code references below use [`vnext` at 690c46a][source]. The [3FS paper][paper]
 describes a deployment. Source-level observations, proposed Rust behavior and
@@ -47,6 +49,12 @@ copy of 7 can be perfectly checksummed and still violate linearizability.
   reuse and older sequences. A transport timeout leaves the outcome unknown.
   Test lost replies across election, deletion and delayed retries.
 
+See [changing a chain](RECONFIGURATION.md) for two failure histories, a
+comparison with upstream management, Grove and Bodega, and the scope of
+the local authority. The local protocol drains existing disk tasks and
+journals one decision before admitting a new order. A distributed protocol
+also needs to fence an isolated reader.
+
 ## 2. Spend work in proportion to useful bytes
 
 ### Phases 1 and 3 · Control traffic
@@ -72,6 +80,25 @@ including responses awaiting a slow reader. Reserve independent capacity for
 control traffic and acknowledgements. Compare separate control connections
 against one multiplexed stream under mixed loads. A small response can still
 queue behind a large frame already in TCP.
+
+### Phase 4 · Which bytes are necessary for a write?
+
+For a value of length `n` overwritten from offset zero with `m` bytes,
+the preserved suffix has length `max(n − m, 0)`. When `m ≥ n`, the old
+data does not affect the result. The old version and every channel's latest
+receipt still do. Preserve the original length in the header so the receiver
+can reject a short write presented with an incomplete old value. A pending
+update must finish first, even if it would be entirely overwritten. A reader
+may already have observed it at the tail.
+
+[Measurements](WRITE_EXPERIMENT.md) separate bytes per coordinator from
+bytes per cluster. Relaying moves two image sends onto predecessor links.
+Skipping the old value removes one transfer from the whole chain. Neither
+eliminates the local disk work. The next useful control is a one-byte
+overwrite of a large value. Contrast sending a suffix, a delta with an
+expected predecessor version, and a complete replacement. Before accepting
+a delta design, inject loss after publication and corrupt one replica's
+base image. All peers must agree on the exact resulting bytes and receipts.
 
 ### Phases 2 and 4 · Recovery under writes
 
