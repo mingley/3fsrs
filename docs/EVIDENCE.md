@@ -134,6 +134,32 @@ using real on-disk records. Opening the cluster completes all pending writes
 before the first read and rejects a pending middle without a head intent.
 The transport suite checks that the local socket pairs reject other clients.
 
+### Local cluster process interruption
+
+Run the optional [restart test](../scripts/check_chain_restart.py) on Linux
+or macOS. It uses a fresh temporary directory. It sends SIGKILL only to the
+writer it started and removes its own test data at exit.
+
+```sh
+cargo build --release --locked -p threefs-cli
+python3 scripts/check_chain_restart.py
+```
+
+With an initialized three-replica cluster, write a different 512 KiB value
+each round. Watch the head, middle or tail log in turn. Once the log grows,
+kill the writer process hosting all replicas. Start a new process for each
+operation. Verify all replicas and check the entire value from every node
+before retrying the original sequence. Check that the version does not
+advance on retry, then scrub again.
+
+On Linux at `6f894ae96785b750bbfc9f1704d1e2415630bc2a`, the release binary
+was interrupted eight times per trigger. All 24 restarts, 72 byte comparisons
+and 24 same-ID retries passed. Log growth tells us an append was observed.
+The writer can advance further before the signal arrives. The script reports
+how many signals actually terminated the writer and rejects a run with no
+kills for any one trigger. Use the deterministic cut tests above for exact
+phase coverage. Neither test simulates power loss.
+
 ## 2. Verification layers
 
 1. **Unit & property tests**: pure algorithmic invariants (CRC32C vectors,
