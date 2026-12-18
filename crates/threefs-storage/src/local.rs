@@ -114,8 +114,8 @@ pub struct LocalChain {
 }
 
 impl LocalChain {
-    /// Open an existing cluster or initialize an empty directory. A missing
-    /// disk in an existing cluster always requires explicit maintenance.
+    /// Open a cluster and finish durable pending writes before serving, or
+    /// initialize an empty directory. A missing disk requires maintenance.
     pub async fn open(root: &Path) -> Result<Self> {
         Self::start(root, None).await
     }
@@ -183,6 +183,26 @@ impl LocalChain {
             File::open(root)?.sync_all()?;
         }
 
+        // All three files are locked before discovery. Scan the pending
+        // indexes only. At most 4,096 slots exist per local store. A reverse
+        // commit may have cleaned the middle already, never the head first.
+        let mut intents = std::collections::BTreeMap::new();
+        if repair.is_none() {
+            for (node, disk) in &disks {
+                for entry in disk.handle_uncommitted_chunks(&[]) {
+                    let signature = (entry.version, entry.len, entry.checksum);
+                    if *node == PEERS[0] {
+                        intents.insert(entry.id, signature);
+                    } else if *node == PEERS[2] || intents.get(&entry.id) != Some(&signature) {
+                        return Err(ThreeFsError::new(
+                            StatusCode::TransactionConflict,
+                            "pending record outside a valid replication prefix",
+                        ));
+                    }
+                }
+            }
+        }
+
         let mut servers = Vec::new();
         let mut endpoints = Vec::new();
         for (node, disk) in disks {
@@ -202,8 +222,12 @@ impl LocalChain {
             servers.push(server);
         }
         let mesh = TcpMesh::from_connections(endpoints)?;
+        let chain = Chain::new(CHAIN, EPOCH, PEERS.to_vec(), mesh)?;
+        for id in intents.keys() {
+            chain.recover(id).await?;
+        }
         Ok(Self {
-            chain: Chain::new(CHAIN, EPOCH, PEERS.to_vec(), mesh)?,
+            chain,
             _servers: servers,
             _guard: guard,
         })

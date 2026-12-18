@@ -1,7 +1,9 @@
 # What to optimize in the Rust 3FS data path
 
-Prioritize two experiments in the storage engine. **Bound the work per page
-during repair** and **avoid allocating a new chunk handle to record a read**.
+Two experiments now have local results. The [repair scan](REPAIR_EXPERIMENT.md)
+bounds merged metadata pages. The [dirty read](DIRTY_READ_EXPERIMENT.md)
+avoids sending data that cannot answer a query. The next hot-read experiment
+is to record access statistics without allocating a new chunk handle.
 The [upstream engine][engine] already uses Rust, copy-on-write extents and
 reference-counted read handles. Both proposals target work that persists
 across language changes.

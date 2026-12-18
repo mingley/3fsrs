@@ -306,6 +306,13 @@ The cluster lock excludes other CLI invocations and each engine also holds
 its own store lock. Each store uses sixteen groups of 256 one-MiB slots.
 Keep space for copy-on-write replacement and tombstones.
 
+Startup examines only pending entries after taking all three store locks.
+An intent may exist on the head alone or on both the head and middle.
+The middle must agree with the head, and the tail may never have an intent.
+Replay each valid head intent through the ordinary replication path before
+returning a usable handle. A fresh interruption during replay leaves the
+same recovery rule in force.
+
 The CLI refuses ordinary access when a disk is missing. Resync can create
 a replacement for the head or middle of a clean chain. A synced marker
 blocks future serving across interruption, including when a replacement is

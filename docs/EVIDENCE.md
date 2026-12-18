@@ -102,6 +102,10 @@ quorum, authenticated admin control plane or multi-machine election is tested.
 
 ### Fixed-epoch storage
 
+The [dirty read experiment](DIRTY_READ_EXPERIMENT.md) records paired wall
+times and exact response sizes on two pinned Rust revisions. It checks both
+the clean control and the path that must consult the tail.
+
 Run `cargo test --locked -p threefs-storage --all-targets`. The history checker
 uses seeds 0, 17, 1013 and u64::MAX. It explores serial orders consistent
 with observed invocation and completion intervals for a single key. Each
@@ -125,6 +129,9 @@ Run `cargo test --locked -p threefs-cli --test storage` for separate CLI
 processes on a common cluster directory. The tests check stable acknowledgements,
 binary reads, deletion, a missing middle, repair and rechecking, refusal of a
 missing tail, lock contention, interrupted repair markers and directory links.
+Startup tests reconstruct all four nonempty interrupted propagation prefixes
+using real on-disk records. Opening the cluster completes all pending writes
+before the first read and rejects a pending middle without a head intent.
 The transport suite checks that the local socket pairs reject other clients.
 
 ## 2. Verification layers

@@ -23,6 +23,7 @@ Run `threefs status` for per-crate progress and see the
 | [Specification](docs/SPEC.md) | Scope, clean-room Rust rules, consistency invariants, portability matrix, performance gates |
 | [Architecture](docs/ARCHITECTURE.md) | Upstream `3FS` (`vnext`) to `threefs-*` crate mapping, data flows, and Rust design boundaries |
 | [Systems research and experiments](docs/RESEARCH.md) | Consistency, replication repair, load control and prefix-cache trace replay |
+| [Repair scans](docs/REPAIR_EXPERIMENT.md) and [dirty reads](docs/DIRTY_READ_EXPERIMENT.md) | Local experiments, pinned inputs, controls and raw measurements |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
 | [Cloud handoff](docs/CLOUD_HANDOFF.md) | Status, command reference and remaining work |
@@ -89,7 +90,9 @@ Increase the sequence for a new mutation. A partial write preserves any
 unwritten suffix. A remove retains a tombstone that still counts in a scrub.
 
 Run `threefs storage --help` for truncate, extend, remove, recovery and
-repair. Resolve uncertain writes with the original request or `recover`.
+repair. Opening an intact cluster completes any pending writes before serving
+even a read. Retry an uncertain write with its original request to get the
+resulting version.
 For a missing head or middle on an otherwise clean chain, use
 `storage resync DIR NODE`. A persistent repair marker blocks normal use until
 the repair and a full scrub succeed. Losing the tail needs operator recovery.

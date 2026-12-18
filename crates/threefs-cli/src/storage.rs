@@ -24,6 +24,7 @@ Usage: threefs storage write DIR KEY CLIENT CHANNEL SEQUENCE OFFSET < file
 Write initializes an empty local chain. Offsets and sizes are in bytes.
 Use unsigned decimal client, channel and sequence numbers. Increase the
 sequence for each mutation on a key and channel. Retry with identical inputs.
+Opening a complete cluster first finishes pending writes.
 Read from node 1, 2 or 3. Resync repairs node 1 or 2 from the tail (3).";
 
 enum Operation {

@@ -128,3 +128,66 @@ fn refuses_to_initialize_unrelated_paths_or_follow_member_links() {
     store.fails("read k 1", "INVALID_ARGUMENT");
     store.fails("resync 1", "INVALID_ARGUMENT");
 }
+
+#[test]
+fn startup_finishes_all_valid_prefixes_before_serving_other_keys() {
+    use threefs_chunk::{ChunkEngine, EngineConfig};
+    use threefs_core::{ChunkId, ChunkVer};
+
+    let store = Store::new("pending");
+    let disk = |id: u8| {
+        ChunkEngine::open_with_config(
+            &store.0.join("local").join(id.to_string()),
+            EngineConfig {
+                slot_size: 1 << 20,
+                groups: 16,
+            },
+        )
+        .unwrap()
+    };
+    for key in ["first", "second", "third", "fourth"] {
+        store.ok(
+            &format!("write {key} 1 1 1 0"),
+            key.as_bytes(),
+            b"version=1\n",
+        );
+    }
+
+    // Recreate every nonempty interrupted prefix with actual WAL records.
+    // Each new key has a durable intent at the head. Advance some farther.
+    for (index, name) in ["first", "second", "third", "fourth"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = ChunkId::new(name.as_bytes());
+        for node in 1..=3 {
+            let engine = disk(node);
+            let data = engine.get(&id).unwrap().read().unwrap();
+            if (node == 3 && index >= 2) || (node == 2 && index == 3) {
+                continue;
+            }
+            engine.remove(&id).unwrap();
+            if node == 1 || (node == 2 && index >= 1) {
+                engine.stage(id.clone(), ChunkVer(1), &data).unwrap();
+            }
+        }
+    }
+    store.fails("resync 1", "TRANSACTION_CONFLICT");
+    store.ok("read first 3", b"", b"first");
+    for node in 1..=3 {
+        assert!(disk(node).handle_uncommitted_chunks(&[]).is_empty());
+    }
+    store.ok("verify", b"", b"verified=4\n");
+    store.ok("write third 1 1 1 0", b"third", b"version=1\n");
+
+    // A dirty middle without a head intent cannot be explained by any
+    // valid prefix and must never be discarded or silently published.
+    let id = ChunkId::new(b"third");
+    {
+        let engine = disk(2);
+        let data = engine.get(&id).unwrap().read().unwrap();
+        engine.stage(id.clone(), ChunkVer(2), &data).unwrap();
+    }
+    store.fails("read first 3", "TRANSACTION_CONFLICT");
+    assert!(disk(2).pending(&id).is_some());
+}
