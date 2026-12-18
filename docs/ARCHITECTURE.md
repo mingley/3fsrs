@@ -244,32 +244,37 @@ replication of the authority itself.
 
 ## 8. Fixed-epoch replication
 
-The first implementation uses one trusted coordinator for an ordered chain
-of persistent replicas. One engine belongs to one replica of one chain.
-The coordinator sends each RPC itself, so a three-member write moves three
-full images across the coordinator's link. It serializes and checksums the
-body once and assigns a fresh header and request ID at each hop. A stage
-requires a predecessor. Only the designated tail accepts the distinct publish
-method. A wrong role fails before the write. The local wrapper can rotate three healthy
-members between sessions. Independent hosts still need a shared authority. Private replica RPCs require trusted
-peers. A matching chain ID and version are routing checks, not authentication.
+One trusted coordinator orders mutations for a chain of persistent replicas.
+Each replica owns one engine. In a `LocalChain` session the coordinator sends
+the new image to the head, and [the peers forward it](../crates/threefs-storage/src/forward.rs)
+in routing order. Generic `Chain::new` keeps the coordinator responsible for
+every stage, publish and commit RPC. A raw replica rejects `Forward`. Both
+paths check chain ID, exact epoch and replica role before mutation. These
+private RPCs assume trusted peers and provide no authentication.
 
 ### Commit and recovery
 
 1. Serialize writers by chunk ID using 256 bounded stripes. Read the head.
    If a prior intent survived, complete its propagation before evaluating
-   another mutation. Reject a conflict or version overflow.
-2. Stage the next image durably at each non-tail replica, in order. At the
-   tail publish it in a single durable put. This is the visibility point.
-   Propagate commit in reverse, reaching the head last. A client timeout
-   anywhere in this sequence leaves the outcome unknown.
+   another mutation. For writes starting at offset zero, the query includes
+   the new length. If the head is clean and the write covers every prior
+   byte, the head may return just the original header and retry table.
+   The coordinator checks the recorded length against the actual write.
+   A shorter write needs the old suffix. Recovery always uses full images.
+   Reject a conflict or version overflow.
+2. For local order A → B → C, A stages durably and forwards to B. B stages
+   durably and sends `Publish` to C. Each relay shares the received payload
+   and its wire CRC between staging and forwarding. C's atomic durable put
+   is the visibility point. B checks C's acknowledgement, commits locally
+   and replies to A. A does the same before replying to the coordinator.
+   Recovery repeats A's stage to check any existing intent for equality.
 3. A clean read linearizes at the selected replica. That replica cannot be
    clean and behind a completed tail write because staging precedes tail
    publication. A dirty replica returns only its version floor (six bytes
    including the schema and tag, two for a new key). It reads neither local
    extent. The reader fetches the visible image from the tail, failing on
    unreachability or version regression. Scrubbing compares digests of the
-   complete stored images. The caller must keep stale or missing disks out of service.
+   complete stored images. Keep stale or missing disks out of service.
 4. A write, truncate, extend or remove stores the value and retry decision
    in the same image. A deletion is a tombstone. The high-water mark is per
    key, client and channel. Serialize requests within a channel. Reuse the same
@@ -278,37 +283,52 @@ peers. A matching chain ID and version are routing checks, not authentication.
    deduplication gives up this guarantee. There are 256 receipts per key,
    with no eviction, and 1,032,192 bytes available for logical data.
 
+### Admission and timeouts
+
+Callers can share one [`Dispatcher`](../crates/threefs-storage/src/dispatch.rs)
+per chain. It limits active calls globally and bounds the waiting queue
+per user and overall before any key lock. Deficit round robin charges
+estimated logical bytes with a 4 KiB minimum. Supply a trusted user ID
+and read estimate. Cancelling a queued call removes it before any RPC.
+Cancellation also
+returns a grant during handoff or execution. Direct `Chain` calls bypass
+admission. Physical device queues remain outside the dispatcher's control.
+
+Chain RPCs use a zero deadline, which selects a 30-second timeout per TCP
+call on each connection. For an explicit deadline, each relay subtracts
+the sender's trace timestamp, starts that interval on the next connection's
+clock before staging and refuses to forward after expiry. The interval
+cannot account for time already spent in transit. Cancellation or timeout
+after dispatch leaves the write outcome unknown. A blocking disk task may
+still finish after the caller stops waiting.
+
 ### Repair boundaries
 
-Scrub and resync quiesce writes and reads through the coordinator. They scan
-at most 256 ordered IDs per page and bypass the hot cache when reading data.
-Each member checks the CRC, parses the value and hashes the complete image
-with SHA-256, including tombstones and retry decisions. Verification compares
-ordered pages of keys, versions, digests and continuation cursors. Resync
+Scrub and resync exclude live reads and writes through the coordinator.
+The maintenance lock cannot revoke an RPC already sent. Drain detached
+handlers and resolve pending writes before maintenance. Resync checks all
+non-tail indexes for intents, including keys absent from the tail. An
+`Install` also rejects a pending destination even if a late stage after
+preflight wrote identical bytes. Otherwise repair could commit the head
+before the middle.
+
+Both operations scan at most 256 ordered IDs per page and bypass the hot
+cache when reading data. Each member checks the CRC, parses the value and
+hashes the complete image with SHA-256, including tombstones and retry
+decisions. Verification compares ordered pages of keys, versions, digests
+and continuation cursors. Resync
 merges independent page streams, fetching and rechecking the full tail image
 only to install a missing or older record. Equal key counts after checking
-every tail key rule out extra records. Resync may fill
-a gap or advance an older copy. It refuses to replace the tail, roll back,
-clear pending state or overwrite a checksum error. Drain prior handlers and
-recover outstanding writes before changing disks. Resync preflights the
-non-tail indexes for pending writes, even for keys absent from the tail. A failed resync may have
-installed a prefix. Keep the disk out of service until the retry succeeds.
-
-The epoch is fixed for each endpoint session. The [rotation protocol](RECONFIGURATION.md)
-drains all admitted handlers and blocks further traffic through old endpoints
-before recovering, verifying and publishing a different order. A remote
-deployment still needs independent fencing of disconnected readers and writers. For admission, share one `Dispatcher` across the callers of a chain.
-It enforces a grant window and per-user and total queue bounds before
-acquiring key locks. Deficit round robin charges logical bytes with a
-4 KiB minimum. Calls require a trusted user identity and read estimate.
-Cancellation returns a grant even during handoff. Direct calls to `Chain`
-bypass admission. This limits concurrent caller work and does not schedule
-physical device queues.
+every tail key rule out extra records. Resync refuses to replace the tail,
+roll back or overwrite a checksum error. A failed resync may have installed
+a prefix. Keep the disk out of service until the retry succeeds.
 
 ### Local chain lifecycle
 
-`LocalChain` owns one chain, three independent engines and three private
-loopback socket pairs. The server accepts the matching client socket only.
+`LocalChain` owns three independent engines. Each [session](../crates/threefs-storage/src/session.rs)
+uses five private loopback TCP pairs. Three connect the coordinator directly
+to A, B and C. The other two carry A → B and B → C forwarding traffic.
+Each server accepts the matching client socket only.
 The listener closes before dispatch, so there is no public mutation port.
 The cluster lock excludes other CLI invocations and each engine also holds
 its own store lock. Each store uses sixteen groups of 256 one-MiB slots.
@@ -321,8 +341,16 @@ Replay each valid head intent through the ordinary replication path before
 returning a usable handle. A fresh interruption during replay leaves the
 same recovery rule in force.
 
-The CLI refuses ordinary access when a disk is missing. Resync can create
-a replacement for the head or middle of a clean chain. A synced marker
+The epoch is fixed for each session. Each blocking task holds admission
+through disk completion. Relays release local replica locks and admission
+while waiting for a successor, then seek fresh admission to commit.
+[Rotation](RECONFIGURATION.md) blocks late work and drains admitted tasks.
+Private endpoints then recover and verify the old order before the
+coordinator journals the new one. Independent hosts still need a way to
+fence disconnected readers and writers.
+
+The CLI refuses ordinary access when a disk is missing. `LocalChain::resync`
+can replace the head or middle of a clean chain offline. A synced marker
 blocks future serving across interruption, including when a replacement is
 only partly populated. Only successful repair plus verification of all three
 stores clears the marker. Restore damaged files from trusted backups if

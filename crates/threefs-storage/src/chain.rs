@@ -145,9 +145,11 @@ impl<T: Transport> Chain<T> {
         Ok(())
     }
 
-    async fn finish_pending(&self, id: &ChunkId) -> Result<Option<Image>> {
-        let head = self.view(self.peers[0], id, Request::Inspect).await?;
+    async fn finish_pending(&self, id: &ChunkId, head: View) -> Result<Option<Image>> {
         if let Some(image) = head.pending {
+            if self.peers[0] == self.tail() {
+                return Err(conflict("tail cannot contain pending writes"));
+            }
             let previous = head.committed.as_ref().map_or(0, |old| old.version.get());
             if previous.checked_add(1) != Some(image.version.get()) {
                 return Err(conflict("nonconsecutive pending image"));
@@ -164,7 +166,8 @@ impl<T: Transport> Chain<T> {
     pub async fn recover(&self, id: &ChunkId) -> Result<()> {
         let _serving = self.maintenance.read().await;
         let _key = self.stripe(id).lock().await;
-        self.finish_pending(id).await?;
+        let head = self.view(self.peers[0], id, Request::Inspect).await?;
+        self.finish_pending(id, head).await?;
         Ok(())
     }
 
@@ -179,8 +182,21 @@ impl<T: Transport> Chain<T> {
     ) -> Result<ChunkVer> {
         let _serving = self.maintenance.read().await;
         let _key = self.stripe(id).lock().await;
-        let previous = self.finish_pending(id).await?;
-        match value::apply(previous.as_ref(), request, &op, flags)? {
+        let query = match &op {
+            Mutation::Write { offset: 0, data } if (1..=value::MAX_VALUE).contains(&data.len()) => {
+                Request::InspectWrite(data.len() as u32)
+            }
+            _ => Request::Inspect,
+        };
+        let outcome = match self.rpc(self.peers[0], id, query).await? {
+            Reply::Covered(prefix) => value::apply_covered(&prefix, request, &op, flags)?,
+            Reply::View(head) => {
+                let previous = self.finish_pending(id, head).await?;
+                value::apply(previous.as_ref(), request, &op, flags)?
+            }
+            _ => return Err(invalid("expected head state")),
+        };
+        match outcome {
             Outcome::Duplicate(version) => Ok(version),
             Outcome::Update(image) => {
                 self.propagate(id, &image, false).await?;

@@ -122,6 +122,12 @@ struct Value<'a> {
 
 impl<'a> Value<'a> {
     fn parse(image: &'a Image) -> Result<Self> {
+        Self::decode(image, None)
+    }
+
+    // Nonzero coverage is valid only for the metadata-only response to
+    // an offset-zero write. Ordinary data paths insist on a full image.
+    fn decode(image: &'a Image, coverage: Option<usize>) -> Result<Self> {
         let mut input = image.bytes.as_ref();
         if input.len() < HEADER_LEN || !input.starts_with(MAGIC) || image.version.get() == 0 {
             return Err(corrupt());
@@ -137,7 +143,10 @@ impl<'a> Value<'a> {
             || count > MAX_RECEIPTS
             || count > image.version.get() as usize
             || len > MAX_VALUE
-            || input.len() != count * ROW_LEN + len
+            || match coverage {
+                None => input.len() != count * ROW_LEN + len,
+                Some(n) => len == 0 || len > n || input.len() != count * ROW_LEN,
+            }
         {
             return Err(corrupt());
         }
@@ -168,13 +177,52 @@ pub(crate) fn read(image: &Image) -> Result<Option<Bytes>> {
         .map(|data| image.bytes.slice_ref(data)))
 }
 
+/// Keep the original header and every retry receipt. The resulting prefix
+/// is intentionally invalid as an ordinary image because data is missing.
+pub(crate) fn covered_prefix(image: &Image, coverage: u32) -> Result<Option<Image>> {
+    let data = Value::parse(image)?.data.unwrap_or_default();
+    if data.is_empty() || data.len() > coverage as usize {
+        return Ok(None);
+    }
+    Ok(Some(Image {
+        version: image.version,
+        bytes: image.bytes.slice(..image.bytes.len() - data.len()),
+    }))
+}
+
+pub(crate) fn apply_covered(
+    prefix: &Image,
+    request: RequestId,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome> {
+    let Mutation::Write { offset: 0, data } = op else {
+        return Err(corrupt());
+    };
+    // Since old.len() <= data.len(), applying to an empty live data slice
+    // produces exactly the same bytes and retry decision as a full read.
+    let previous = Value::decode(prefix, Some(data.len()))?;
+    apply_to(prefix.version.get(), previous, request, op, flags)
+}
+
 pub(crate) fn apply(
     previous: Option<&Image>,
     request: RequestId,
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome> {
-    let Value { rows, data } = previous.map(Value::parse).transpose()?.unwrap_or_default();
+    let current = previous.map_or(0, |image| image.version.get());
+    let value = previous.map(Value::parse).transpose()?.unwrap_or_default();
+    apply_to(current, value, request, op, flags)
+}
+
+fn apply_to(
+    current: u32,
+    Value { rows, data }: Value<'_>,
+    request: RequestId,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome> {
     let end = op.checked_end()?;
     // Decide retries before checking liveness. In particular a retried remove
     // succeeds with its original version, even after the key was recreated.
@@ -217,7 +265,6 @@ pub(crate) fn apply(
         Mutation::Write { .. } | Mutation::Extend(_) => old.len().max(end),
         Mutation::Truncate(_) | Mutation::Remove => end,
     };
-    let current = previous.map_or(0, |image| image.version.get());
     let version = ChunkVer(current.checked_add(1).ok_or_else(|| {
         ThreeFsError::new(StatusCode::VersionMismatch, "chunk version exhausted")
     })?);
@@ -317,6 +364,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn projected_and_full_overwrites_agree_even_with_all_receipts_used() -> Result<()> {
+        let mut prior = None;
+        for n in 1..=MAX_RECEIPTS {
+            let next = update(prior.as_ref(), id(n as u128, 1, 7), write(0, "data"));
+            let prefix = covered_prefix(&next, 4)?.unwrap();
+            assert_eq!(prefix.bytes.len(), HEADER_LEN + ROW_LEN * n);
+            assert!(read(&prefix).is_err());
+            assert!(covered_prefix(&next, 3)?.is_none());
+            for (request, op) in [
+                (id(1, 1, 7), write(0, "data")),
+                (id(1, 1, 7), write(0, "diff")),
+                (id(1, 1, 6), write(0, "data")),
+                (id(1, 1, 8), write(0, "longer")),
+                (id(1, 2, 1), write(0, "more")),
+            ] {
+                for flags in [FeatureFlags::DEFAULT, FeatureFlags::SKIP_DEDUPLICATION] {
+                    assert_eq!(
+                        apply_covered(&prefix, request, &op, flags).map_err(|e| e.code()),
+                        apply(Some(&next), request, &op, flags).map_err(|e| e.code())
+                    );
+                }
+            }
+            prior = Some(next);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_prefix_is_valid_only_for_a_covering_write() -> Result<()> {
+        let req = id(1, 1, 2);
+        let original = update(None, id(1, 1, 1), write(0, "value"));
+        let prefix = covered_prefix(&original, 5)?.unwrap();
+        let rejected = |image: &Image, op: Mutation| {
+            let err = apply_covered(image, req, &op, FeatureFlags::DEFAULT).unwrap_err();
+            assert_eq!(err.code(), StatusCode::ChecksumMismatch);
+        };
+        for op in [write(0, "four"), write(1, "longer"), Mutation::Remove] {
+            rejected(&prefix, op);
+        }
+        for len in 0..=original.bytes.len() {
+            if len != prefix.bytes.len() {
+                let bad = Image {
+                    bytes: original.bytes.slice(..len),
+                    version: original.version,
+                };
+                rejected(&bad, write(0, "valid"));
+            }
+        }
+        for op in [Mutation::Remove, Mutation::Truncate(0)] {
+            let empty = update(Some(&original), req, op);
+            assert!(covered_prefix(&empty, 5)?.is_none());
+            rejected(&empty, write(0, "valid"));
+        }
+        Ok(())
     }
 
     #[test]

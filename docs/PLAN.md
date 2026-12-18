@@ -91,11 +91,12 @@ Acceptance:
 
 ## Phase 4 — storage server and CRAQ replication (`threefs-storage`, in progress)
 
-The [fixed-epoch implementation](ARCHITECTURE.md#8-fixed-epoch-replication)
-now supports [local role rotation](RECONFIGURATION.md) under one exclusive
-authority, retries, paged scrubbing and quiescent repair. Remaining work
-includes multi-host fencing, online repair, read batching, peer forwarding
-and integration of the queue with disk dispatch.
+The [local chain](ARCHITECTURE.md#8-fixed-epoch-replication) forwards writes
+through peers and commits in reverse order. It supports durable retries,
+[role rotation](RECONFIGURATION.md) under one exclusive authority, paged
+scrubbing and offline repair. An optional per-user dispatcher bounds caller
+admission. Remaining work includes fencing across hosts, online repair,
+read batching, disk scheduling and testing latency under contention.
 
 Deliverables:
 - Per-chunk lock manager (shared read / exclusive write / `READ_LOCK` batching).

@@ -29,6 +29,7 @@ const READ: u16 = 106;
 const PUBLISH: u16 = 107;
 const SCRUB: u16 = 108;
 const FORWARD: u16 = 109;
+const INSPECT_WRITE: u16 = 110;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -39,6 +40,8 @@ pub enum Request {
     /// Resolve at the tail when the selected replica has a pending version.
     Read,
     Inspect,
+    /// A write starting at offset zero can omit fully covered bytes.
+    InspectWrite(u32),
     Stage(Image),
     /// Acknowledge only after the successor and local commit both succeed.
     Forward(Image),
@@ -97,6 +100,9 @@ pub enum Reply {
     /// The highest committed version here, if any. Never carries a value.
     Dirty(Option<ChunkVer>),
     View(View),
+    /// A clean, non-empty value whose entire data region will be replaced.
+    /// Its original header still declares the omitted length. Never durable.
+    Covered(Image),
     Manifest(Manifest),
     Ack,
     /// Sorted IDs, with the first unreturned ID as the inclusive cursor.
@@ -113,7 +119,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=FORWARD).contains(&header.method_id)
+        || !(INSPECT..=INSPECT_WRITE).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -258,6 +264,11 @@ impl Request {
         let method = match self {
             Self::Read => READ,
             Self::Inspect => INSPECT,
+            Self::InspectWrite(len) if (1..=crate::MAX_VALUE).contains(&(*len as usize)) => {
+                out.put_u32(*len);
+                INSPECT_WRITE
+            }
+            Self::InspectWrite(_) => return Err(invalid()),
             Self::Verify => VERIFY,
             Self::Forward(image) => {
                 image.write(&mut out)?;
@@ -317,6 +328,13 @@ impl Request {
         let request = match packet.header.method_id {
             READ => Self::Read,
             INSPECT => Self::Inspect,
+            INSPECT_WRITE => {
+                let len = input.try_get_u32().map_err(|_| invalid())?;
+                if !(1..=crate::MAX_VALUE).contains(&(len as usize)) {
+                    return Err(invalid());
+                }
+                Self::InspectWrite(len)
+            }
             VERIFY => Self::Verify,
             STAGE => Self::Stage(Image::read(&mut input)?),
             FORWARD => Self::Forward(Image::read(&mut input)?),
@@ -398,7 +416,11 @@ impl Reply {
                 | Request::Commit(_)
                 | Request::Install(_),
             ) => {}
-            (Self::View(view), Request::Inspect | Request::Verify) => {
+            (Self::Covered(prefix), Request::InspectWrite(_)) => {
+                out.put_u8(4);
+                prefix.write(&mut out)?;
+            }
+            (Self::View(view), Request::Inspect | Request::InspectWrite(_) | Request::Verify) => {
                 let mask =
                     u8::from(view.committed.is_some()) | (u8::from(view.pending.is_some()) << 1);
                 out.put_u8(mask);
@@ -454,19 +476,22 @@ impl Reply {
                 _ => return Err(invalid()),
             },
             STAGE | FORWARD | PUBLISH | INSTALL | COMMIT => Self::Ack,
-            INSPECT | VERIFY => {
+            INSPECT | INSPECT_WRITE | VERIFY => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
-                if mask > 3 {
-                    return Err(invalid());
+                match mask {
+                    0..=3 => Self::View(View {
+                        committed: (mask & 1 != 0)
+                            .then(|| Image::read(&mut input))
+                            .transpose()?,
+                        pending: (mask & 2 != 0)
+                            .then(|| Image::read(&mut input))
+                            .transpose()?,
+                    }),
+                    4 if packet.header.method_id == INSPECT_WRITE => {
+                        Self::Covered(Image::read(&mut input)?)
+                    }
+                    _ => return Err(invalid()),
                 }
-                Self::View(View {
-                    committed: (mask & 1 != 0)
-                        .then(|| Image::read(&mut input))
-                        .transpose()?,
-                    pending: (mask & 2 != 0)
-                        .then(|| Image::read(&mut input))
-                        .transpose()?,
-                })
             }
             SCRUB => {
                 let n = input.try_get_u16().map_err(|_| invalid())?;
@@ -573,6 +598,8 @@ mod tests {
             (Request::Read, Reply::Dirty(None)),
             (Request::Read, Reply::Dirty(Some(ChunkVer(1)))),
             (Request::Inspect, view.clone()),
+            (Request::InspectWrite(4), view.clone()),
+            (Request::InspectWrite(4), Reply::Covered(image.clone())),
             (Request::Verify, view),
             (Request::Stage(image.clone()), Reply::Ack),
             (Request::Forward(image.clone()), Reply::Ack),
@@ -606,6 +633,25 @@ mod tests {
             assert!(Reply::decode(&msg).is_err());
             malformed(&msg);
             malformed(&answer);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn covered_reply_tag_cannot_cross_into_reads_or_recovery() -> Result<()> {
+        for invalid in [0, crate::MAX_VALUE as u32 + 1, u32::MAX] {
+            assert!(packet(Request::InspectWrite(invalid)).is_err());
+        }
+        let reply = Reply::Covered(Image {
+            version: ChunkVer(2),
+            bytes: "prefix".into(),
+        });
+        let mut frame = reply.packet(&packet(Request::InspectWrite(42))?)?;
+        for req in [Request::Inspect, Request::Verify, Request::Read] {
+            let msg = packet(req)?;
+            assert!(reply.packet(&msg).is_err());
+            frame.header.method_id = msg.header.method_id;
+            assert!(Reply::decode(&frame).is_err());
         }
         Ok(())
     }

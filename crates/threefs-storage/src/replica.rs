@@ -189,9 +189,16 @@ impl Replica {
                 };
                 Ok(Reply::Visible(image))
             })?,
-            Request::Inspect => self.locks.run(&id, true, || self.inspect(&id, false))?,
+            Request::Inspect => self
+                .locks
+                .run(&id, true, || self.inspect(&id, false, None))?,
+            Request::InspectWrite(len) => self
+                .locks
+                .run(&id, true, || self.inspect(&id, false, Some(len)))?,
             // Exclude cache fills during a scrub, including on CRC failure.
-            Request::Verify => self.locks.run(&id, false, || self.inspect(&id, true))?,
+            Request::Verify => self
+                .locks
+                .run(&id, false, || self.inspect(&id, true, None))?,
             Request::Forward(_) => {
                 return Err(mismatch("forwarding requires a configured successor"));
             }
@@ -272,7 +279,7 @@ impl Replica {
         }
     }
 
-    fn inspect(&self, id: &ChunkId, verify: bool) -> Result<Reply> {
+    fn inspect(&self, id: &ChunkId, verify: bool, coverage: Option<u32>) -> Result<Reply> {
         let committed = if let Some(chunk) = self.committed(id)? {
             Some(Image {
                 version: chunk.meta().version,
@@ -289,6 +296,14 @@ impl Replica {
         } else {
             None
         };
+        // A pending write always needs its full image for replay. Check
+        // this under the same key lock that supplied the committed value.
+        if pending.is_none()
+            && let (Some(len), Some(image)) = (coverage, &committed)
+            && let Some(prefix) = crate::value::covered_prefix(image, len)?
+        {
+            return Ok(Reply::Covered(prefix));
+        }
         Ok(Reply::View(View { committed, pending }))
     }
 

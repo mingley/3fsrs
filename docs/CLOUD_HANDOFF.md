@@ -16,11 +16,14 @@ production paths in this workspace must be Rust.
 * Local management publishes routing snapshots from a single lease authority.
   See [the authority model](ARCHITECTURE.md#7-management-authority) before
   experimenting with failover.
-* Storage uses one fixed-epoch coordinator and three disk-backed replicas for
-  local runs. The CLI opens private loopback sockets, recovers pending writes,
-  executes one operation and shuts down. A trusted operator can rebuild a
-  missing non-tail member on a clean chain. See the
-  [replication protocol](ARCHITECTURE.md#8-fixed-epoch-replication).
+* [Local storage](ARCHITECTURE.md#8-fixed-epoch-replication) uses three
+  disk-backed replicas and five private TCP pairs per session. Three connect
+  the coordinator to the replicas. Two carry writes from head to middle to
+  tail. The middle and head commit as acknowledgements return. Generic
+  `Chain::new` uses coordinator RPCs for every step.
+* The CLI recovers pending writes before serving. It can rotate three healthy
+  members and rebuild a missing non-tail member offline on a clean chain.
+  Library callers can share a `Dispatcher` for bounded per-user admission.
 * POSIX metadata, the unified filesystem client, erasure coding, GC, FUSE,
   USRBIO and RDMA remain future milestones. There is no mount step.
 
@@ -56,23 +59,23 @@ ignored `artifacts/`. The management and storage examples are independent.
 
 ## Where to resume
 
-Continue Phase 4 in [the implementation plan](PLAN.md). Prioritize the
-transition between routing epochs before exposing a remotely writable
-service. Rotation must account for in-flight disk operations that outlive
-a transport timeout.
+Continue Phase 4 in [the implementation plan](PLAN.md). Chain RPCs use the
+30-second TCP default on each connection. An explicit budget includes local
+staging at each relay. Cancellation after dispatch can leave disk tasks
+running. Retry an uncertain mutation with the original ID and operation.
+Drain old handlers and recover pending writes before scrub or resync.
 
-1. Persist the serving epoch with a target's identity. Prevent a stale
-   replica from accepting operations after restart. A version in a request
-   alone cannot fence a partitioned group that still believes it is current.
-2. Model loss of the old authority and delayed publication during membership
-   changes. Drain or fence old writers, resolve intents, verify a replacement
-   and only then advertise the new membership. Add seeded histories with
-   reads on both sides of the transition and a negative control.
-3. Move the forward path to peer connections with independent timeout and
-   byte budgets. Preserve the tail visibility point, distinct role checks,
-   durable receipts and reverse commit order. Add guards for batched updates
-   and connect per-user dispatch to actual disk work.
-4. Measure verified useful bytes, retries and latency at a controlled offered
-   load. The [repair](REPAIR_EXPERIMENT.md) and [dirty read](DIRTY_READ_EXPERIMENT.md)
-   experiments isolate local costs. A comparative result needs the matched
-   hardware and workloads in [EVIDENCE.md](EVIDENCE.md).
+1. Start with the [rotation failure cases](RECONFIGURATION.md). One local
+   authority journals member identities and epochs. For independent
+   hosts, model a delayed tail publish, an isolated reader and controller
+   loss. Use seeded histories and require a stale-read negative control to
+   fail before testing a new fencing protocol.
+2. Test online repair with concurrent overwrites and deletions behind the
+   scan cursor. Keep the replacement out of reads until it catches up and
+   passes verification. Track bytes read and foreground stalls during the
+   [repair experiment](REPAIR_EXPERIMENT.md).
+3. Extend admission to disk work and test read batching under competing
+   writers. Use the [research notes](RESEARCH.md) to design controlled
+   load tests. The `chain_write` example checks loopback writes and all
+   replica contents. Upstream comparisons require the matched workloads
+   and hardware in [EVIDENCE.md](EVIDENCE.md).
