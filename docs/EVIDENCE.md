@@ -1,0 +1,67 @@
+# Evidence, testing, and benchmarking contract
+
+Progress in `3fsrs` is measured by reproducible tests, simulation traces, and
+hardware measurements — never prose claims.
+
+## 1. Upstream `vnext` test-suite mapping
+
+Because `3fsrs` is a clean-room Rust-native implementation rather than a C++
+wire-compatible drop-in, upstream C++ GoogleTest and Python integration suites
+serve as our **behavioral specification inventory**. Each upstream test family
+is tracked explicitly until equivalent Rust unit, simulation, or integration
+tests exist and pass.
+
+| Upstream `deepseek-ai/3FS` (`vnext`) test suite | Target `3fsrs` crate(s) | Planned phase | Current status |
+| --- | --- | --- | --- |
+| `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `unimplemented` |
+| `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `unimplemented` |
+| `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `unimplemented` |
+| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `unimplemented` |
+| `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
+| `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
+| `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `unimplemented` |
+| `tests/gc_worker/` (scanner, access stats, top-K, eviction rules) | `threefs-gc` | Phase 7 | `unimplemented` |
+| `tests/kvcache/` & `tests/kvcache_lib_inmemory/` | `threefs-client` | Phase 8 | `unimplemented` |
+| `tests/blob_kv/`, `tests/blob_kv_e2e/`, `tests/blobdir/` | `threefs-client` | Phase 8 | `unimplemented` |
+| `tests/fuse/` & `tests/fuse_ro/` (POSIX, USRBIO, ioctl, trash) | `threefs-client` (Linux) | Phase 8 | `unimplemented` |
+| `benchmarks/` (`fio_usrbio`, CRC32C, coroutines, cluster BW) | Workspace benches | Phase 9 | `unimplemented` |
+
+Status vocabulary: `pass`, `fail`, `unimplemented`, `blocked`, `not_run`.
+Never collapse `unimplemented` or `blocked` suites into passes or delete rows
+from this table.
+
+## 2. Verification layers
+
+1. **Unit & property tests**: pure algorithmic invariants (CRC32C vectors,
+   bitset allocator, Reed-Solomon GF(2^8) reconstruction, layout shuffling,
+   malformed wire-frame decoding).
+2. **Deterministic simulation tests (DST)**: multi-node `mgmtd` + `storage` +
+   `meta` clusters running over `SimNetwork` with seeded fault injection
+   (drops, reorders, partitions, node crashes, disk write failures). Every
+   discovered bug must become a pinned regression seed.
+3. **Linearizability & crash-recovery checks**:
+   - CRAQ read/write/truncate histories validated against a sequential
+     linearizability checker.
+   - Chunk engine and metadata WAL crash-injection verifying zero corruption
+     and zero resurrected/lost committed data across power-loss cut points.
+4. **Multi-process integration tests**: real TCP (and later Linux RDMA/FUSE/
+   USRBIO) clusters exercising end-to-end workloads.
+5. **Differential safety tests**: any opt-in `unsafe` optimization (SIMD
+   Reed-Solomon, SIMD CRC32C, `io_uring`, USRBIO shm, RDMA) must pass
+   randomized differential tests against its safe portable implementation.
+
+## 3. Benchmark reporting rules
+
+No performance claim may be added to `README.md` or commit messages without an
+attached report recording:
+
+- Exact `3fsrs` commit SHA, Rust toolchain version, Cargo profile/feature flags.
+- Exact upstream `deepseek-ai/3FS` commit SHA (from `upstream/3fs.lock.json`),
+  compiler/CMake flags, and release profile.
+- Machine spec: CPU model/cores, RAM, NVMe drives, NIC/RDMA fabric, Linux
+  kernel version, and filesystem/mount flags.
+- Workload parameters: file/chunk sizes, stripe width, chain replication factor
+  or EC `(k, m)`, concurrency, duration, warmup, and checksum mode.
+- Raw metrics: aggregate throughput (GiB/s), IOPS, and p50/p95/p99/max latency
+  over repeated runs — plus verified data-integrity checks on readback.
+- Explicit scope limits (e.g., loopback TCP vs NVMe+RDMA).

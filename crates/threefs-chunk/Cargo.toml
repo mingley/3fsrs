@@ -1,0 +1,16 @@
+[package]
+name = "threefs-chunk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust chunk engine with 256-slot extent groups and atomic metadata commits"
+
+[dependencies]
+threefs-core.workspace = true
+
+[lints]
+workspace = true

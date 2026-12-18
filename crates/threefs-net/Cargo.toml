@@ -1,0 +1,16 @@
+[package]
+name = "threefs-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Transport abstraction, deterministic network simulator, and TCP/RDMA backends for 3fsrs"
+
+[dependencies]
+threefs-core.workspace = true
+
+[lints]
+workspace = true

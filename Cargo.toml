@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "crates/threefs-core",
+    "crates/threefs-proto",
+    "crates/threefs-net",
+    "crates/threefs-chunk",
+    "crates/threefs-mgmtd",
+    "crates/threefs-storage",
+    "crates/threefs-meta",
+    "crates/threefs-ec",
+    "crates/threefs-gc",
+    "crates/threefs-client",
+    "crates/threefs-cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Michael Ingley <michael.ingley@gmail.com>"]
+repository = "https://github.com/mingley/3fsrs"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+threefs-core = { path = "crates/threefs-core" }
+threefs-proto = { path = "crates/threefs-proto" }
+threefs-net = { path = "crates/threefs-net" }
+threefs-chunk = { path = "crates/threefs-chunk" }
+threefs-mgmtd = { path = "crates/threefs-mgmtd" }
+threefs-storage = { path = "crates/threefs-storage" }
+threefs-meta = { path = "crates/threefs-meta" }
+threefs-ec = { path = "crates/threefs-ec" }
+threefs-gc = { path = "crates/threefs-gc" }
+threefs-client = { path = "crates/threefs-client" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

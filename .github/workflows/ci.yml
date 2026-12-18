@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pinned stable Rust
+        shell: bash
+        run: rustup show active-toolchain
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets --all-features --locked
+      - name: Build release workspace
+        run: cargo build --workspace --release --locked
+      - name: Verify bootstrap CLI behavior
+        shell: bash
+        run: |
+          target/release/threefs --version
+          target/release/threefs --help
+          target/release/threefs status
+          if target/release/threefs mgmtd; then
+            echo "An unimplemented daemon command incorrectly succeeded" >&2
+            exit 1
+          fi

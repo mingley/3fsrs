@@ -1,0 +1,86 @@
+# 3fsrs
+
+An experimental **clean-room, Rust-native** port of the
+[Fire-Flyer File System (3FS)](https://github.com/deepseek-ai/3FS) targeting the
+upstream `vnext` architecture (CRAQ disaggregated storage, stateless POSIX
+metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
+and high-throughput FUSE/USRBIO I/O).
+
+**Current state: specification, porting plans, and workspace bootstrap only.**
+No networking, chunk storage, CRAQ replication, metadata transactions, erasure
+coding, KVCache, BlobKV, GC worker, or FUSE/USRBIO runtime is implemented yet.
+Every unimplemented subsystem explicitly returns `StatusCode::Unimplemented`,
+and the bootstrap CLI rejects daemon/data commands with a non-zero exit code.
+Passing bootstrap CI makes no claim about 3FS functional parity or performance.
+
+## Documentation
+
+| Document | Purpose |
+| --- | --- |
+| [Specification](docs/SPEC.md) | Scope, clean-room Rust rules, consistency invariants, portability matrix, performance gates |
+| [Architecture](docs/ARCHITECTURE.md) | Upstream `3FS` (`vnext`) to `threefs-*` crate mapping, data flows, and Rust design boundaries |
+| [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
+| [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
+| [Cloud handoff](docs/CLOUD_HANDOFF.md) | Starting state and concrete Phase 1 assignment for remote/RDev implementation |
+| [Agent instructions](AGENTS.md) | Working agreement for implementation agents |
+
+## Workspace layout
+
+Cargo crate names cannot start with a digit, so workspace packages use the
+`threefs-*` prefix under `crates/`:
+
+| Crate | Role |
+| --- | --- |
+| `threefs-core` | Core strong IDs, error/status taxonomy, checksum traits, cluster configuration types |
+| `threefs-proto` | Rust-native RPC framing, versioning, and service trait contracts |
+| `threefs-net` | Transport abstraction: deterministic simulator first, TCP second, opt-in Linux RDMA later |
+| `threefs-chunk` | Pure-Rust chunk engine (256-slot extent groups, atomic metadata store, `Arc<Chunk>` isolation) |
+| `threefs-mgmtd` | Cluster manager: primary leases, heartbeats, monotonic `RoutingInfo`, chain tables, CR/EC mappings |
+| `threefs-storage` | Storage server: CRAQ chain replication, chunk locks, resync/verify workers, QoS fair queuing |
+| `threefs-meta` | Stateless POSIX metadata over transactional KV: inodes, dentries, layouts, sessions, lazy EOF |
+| `threefs-ec` | Pure-Rust Reed-Solomon (`k+m`) erasure coding and background CR-to-EC conversion/resync worker |
+| `threefs-gc` | Three-phase chain GC worker (`LISTING` -> `MERGING` -> `EVICTING`) with LRU/TTL and hotspot stats |
+| `threefs-client` | Async FS client, KVCache chunk-direct SDK, BlobKV client, USRBIO ring buffer, and FUSE boundary |
+| `threefs-cli` | Bootstrap `threefs` binary (`--version`, `--help`, `status`, and daemon/admin entrypoint stubs) |
+
+## Local setup
+
+Rust **1.100.1** (edition 2024) is pinned in `rust-toolchain.toml`. The Phase 0
+workspace has zero third-party Cargo dependencies and builds cleanly on macOS
+and Linux.
+
+```sh
+git clone https://github.com/mingley/3fsrs.git
+cd 3fsrs
+git config user.name "Michael Ingley"
+git config user.email "michael.ingley@gmail.com"
+rustup show active-toolchain
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-targets --all-features --locked
+cargo run -p threefs-cli -- status
+```
+
+To fetch the pinned read-only upstream reference checkout into `.cache/3fs/source`:
+
+```sh
+python3 scripts/fetch_reference.py
+```
+
+## Upstream reference
+
+The architectural reference is [`deepseek-ai/3FS`](https://github.com/deepseek-ai/3FS)
+branch `vnext`, commit `690c46a99e692b3ed167db959214253db160feb0` (verified
+2026-12-18). The machine-readable pin lives in [upstream/3fs.lock.json](upstream/3fs.lock.json).
+
+`3fsrs` is a **clean-room Rust-native** implementation: it preserves 3FS's
+distributed algorithms, consistency model, storage hierarchy, and AI workload
+interfaces while using a Rust-native binary RPC protocol rather than maintaining
+wire-level compatibility with C++ `hf3fs::serde`.
+
+## License and provenance
+
+`3fsrs` is licensed under the [MIT License](LICENSE). Design inspiration and
+architectural specifications reference DeepSeek's open-source 3FS project (MIT
+License) and the 3FS architecture paper (`docs/3fs_paper.pdf` in upstream).
+Upstream C++ source is never compiled into or linked by `3fsrs` runtime crates.

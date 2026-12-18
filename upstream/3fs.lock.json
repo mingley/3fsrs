@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/deepseek-ai/3FS.git",
+  "branch": "vnext",
+  "commit": "690c46a99e692b3ed167db959214253db160feb0",
+  "commit_date": "2026-12-18T15:43:30Z",
+  "license": "MIT",
+  "verified_on": "2026-12-18",
+  "paper_path": "docs/3fs_paper.pdf",
+  "notes": "Targets deepseek-ai/3FS vnext (CRAQ storage, stateless POSIX metadata, mgmtd, erasure coding + ec_worker, KVCache client, BlobKV, meta_cache_directory, gc_worker, FUSE/USRBIO). Historical main commit on verification date: e23f2af4a0c39a4270888737a35a7327a5e59a5d."
+}

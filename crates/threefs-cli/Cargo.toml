@@ -1,0 +1,29 @@
+[package]
+name = "threefs-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bootstrap CLI and daemon launcher for 3fsrs"
+
+[[bin]]
+name = "threefs"
+path = "src/main.rs"
+
+[dependencies]
+threefs-chunk.workspace = true
+threefs-client.workspace = true
+threefs-core.workspace = true
+threefs-ec.workspace = true
+threefs-gc.workspace = true
+threefs-meta.workspace = true
+threefs-mgmtd.workspace = true
+threefs-net.workspace = true
+threefs-proto.workspace = true
+threefs-storage.workspace = true
+
+[lints]
+workspace = true
