@@ -62,6 +62,25 @@ cargo test --workspace --all-targets --all-features --locked
 cargo run -p threefs-cli -- status
 ```
 
+### Try the local chunk store
+
+The CLI accepts up to 64 KiB of binary input per key. A put creates the
+store if needed. The version must increase for each replacement. A get
+returns the verified bytes on standard output.
+
+```sh
+cargo build --release --locked -p threefs-cli
+store=$(mktemp -d)
+printf 'checkpoint-1' | target/release/threefs chunk put "$store" model 1
+target/release/threefs chunk list "$store"
+target/release/threefs chunk get "$store" model
+```
+
+Run `target/release/threefs chunk --help` for deletion and compaction.
+The store is local to its directory and has no replicas.
+
+### Check RPC
+
 Run a checked echo benchmark with 10,000 calls, 4 KiB payloads and eight
 concurrent callers on one connection:
 

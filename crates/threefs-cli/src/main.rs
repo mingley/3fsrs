@@ -1,8 +1,10 @@
-//! Bootstrap CLI and daemon entrypoint for `3fsrs`.
+//! Local chunk CLI and daemon entrypoint for `3fsrs`.
 //!
 //! `threefs` reports version, usage, and honest subsystem status,
 //! and explicitly rejects unimplemented daemon or client operations with a
 //! non-zero exit code.
+
+mod chunk;
 
 use std::env;
 use std::io::{self, Write};
@@ -19,6 +21,7 @@ USAGE:
     threefs <COMMAND>
 
 COMMANDS:
+    chunk        Work with a local chunk store (see threefs chunk --help)
     status       Print pinned upstream reference and honest subsystem readiness
     mgmtd        [unimplemented] Run the cluster management daemon (Phase 3)
     storage      [unimplemented] Run a CRAQ storage server (Phase 4)
@@ -64,6 +67,13 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
             );
             0
         }
+        Some("chunk") => match chunk::run(&args[1..], stdout) {
+            Ok(()) => 0,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                2
+            }
+        },
         Some("status") => {
             let _ = writeln!(stdout, "3fsrs {VERSION} — workspace status");
             let _ = writeln!(
