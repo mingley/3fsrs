@@ -10,6 +10,9 @@ publish.workspace = true
 description = "Transport abstraction, deterministic network simulator, and TCP/RDMA backends for 3fsrs"
 
 [dependencies]
+bytes.workspace = true
+threefs-proto.workspace = true
+tokio.workspace = true
 threefs-core.workspace = true
 
 [lints]

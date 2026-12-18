@@ -126,3 +126,46 @@ Application process                      3fsrs FUSE/USRBIO daemon
    `io_uring`, `O_DIRECT`, FUSE (`/dev/fuse`), USRBIO shared memory, and
    `ibverbs` RDMA live behind opt-in Cargo features and `#[cfg(target_os = "linux")]`
    modules so macOS development and portable CI never break.
+
+## 5. RPC boundaries in the Rust implementation
+
+The common failure case to design around is a write that completed at the
+server just before the reply was lost. A timeout leaves the outcome unknown.
+Transport correlation answers which call a reply belongs to. It cannot tell a
+storage head whether to apply a retried mutation. That requires the stable
+client, channel and sequence identifiers in §3.2 of the specification.
+
+* **Wire format.** [The header table](../crates/threefs-proto/src/lib.rs)
+  defines all 64 bytes in network order. The fixed header has its own CRC32C
+  and includes the full payload CRC32C. A cached body can be reused with a new
+  correlation ID without another pass over its bytes. Large snapshots can be
+  compressed once with LZ4. The receiver caps both encoded and decoded bodies
+  at 8 MiB per RPC. Larger objects will need segmentation. CRCs detect
+  corruption and provide no peer authentication.
+* **Lifetimes.** Portable buffer owners expose immutable subranges backed by
+  shared bytes. The 4 KiB alignment applies at the start of the parent buffer.
+  A subslice can have any offset. TCP writes header and payload with vectored
+  I/O, and uncompressed decoding shares the receive allocation. Typed encoding
+  still copies variable fields. Device registration remains a separate step.
+* **Simulation.** Drive one event queue from a deterministic single-threaded
+  workload. Queue a batch with `start_call` before stepping to see overtaking.
+  Arrival time and then insertion order determine delivery. A stale process
+  generation cannot execute work queued for an old incarnation. Seeded
+  workload decisions and per-hop faults draw from separate streams. A bounded
+  trace retains events in replay order. The handler runs synchronously at
+  delivery. A test that consults wall time or races host threads breaks the
+  replay contract.
+* **TCP.** Each peer connection allocates fresh wire IDs and checks response
+  metadata before returning the original caller ID. Cancellation removes a
+  waiter without truncating an in-progress frame. The client uses a monotonic
+  clock for admission, queueing and response time. The server can derive a
+  relative budget from the sender's timestamp and deadline, but transit time
+  and scheduling prevent a guarantee of remote cancellation. Per-connection
+  limits and a shared server semaphore bound outstanding work. These endpoints
+  are intended for trusted development networks.
+
+The five [typed queries](../crates/threefs-proto/src/services.rs) exercise
+version checking and dispatch without depending on a storage backend.
+The deterministic simulator and the TCP server share the envelope. A future
+nested async server simulation will also need deterministic scheduling of
+handler futures and explicit disk completion events.

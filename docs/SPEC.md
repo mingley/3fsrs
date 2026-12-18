@@ -1,6 +1,6 @@
 # Specification: clean-room Rust-native 3FS (`vnext`)
 
-Status: accepted direction for implementation; Phase 0 workspace bootstrap only.
+Status: implementation in progress. See [evidence](EVIDENCE.md) for current coverage.
 Owner: Michael Ingley (`michael.ingley@gmail.com`).
 Upstream reference: `deepseek-ai/3FS`, branch `vnext`, pinned in
 `upstream/3fs.lock.json`.

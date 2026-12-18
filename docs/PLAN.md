@@ -21,7 +21,7 @@ Acceptance:
 - `threefs status` prints subsystem status honestly; unimplemented daemon
   commands exit non-zero.
 
-## Phase 1 — core types, Rust-native RPC protocol, and simulated + TCP transport
+## Phase 1 — core types, Rust-native RPC protocol, and simulated + TCP transport (implemented)
 
 Crates: `threefs-core`, `threefs-proto`, `threefs-net`.
 

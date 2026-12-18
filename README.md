@@ -6,11 +6,12 @@ upstream `vnext` architecture (CRAQ disaggregated storage, stateless POSIX
 metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
 and high-throughput FUSE/USRBIO I/O).
 
-**Phase 1 is underway.** The core library provides strong identifiers, user
-identities, storage feature flags, stable error codes and portable CRC32C.
-Run `threefs status` for per-crate progress. Storage, metadata and the cluster
-daemons are still unimplemented. Their CLI commands fail explicitly. See
-[the evidence log](docs/EVIDENCE.md) for what has been tested.
+**The RPC and simulation layer is available.** You can replay packet loss,
+reordering, directed partitions and process restarts, or run the same typed
+echo over a multiplexed TCP connection. The protocol is specific to this Rust
+project. The storage, metadata and cluster daemons remain unimplemented.
+Run `threefs status` for per-crate progress and see the
+[evidence log](docs/EVIDENCE.md) for test coverage.
 
 ## Documentation
 
@@ -18,6 +19,7 @@ daemons are still unimplemented. Their CLI commands fail explicitly. See
 | --- | --- |
 | [Specification](docs/SPEC.md) | Scope, clean-room Rust rules, consistency invariants, portability matrix, performance gates |
 | [Architecture](docs/ARCHITECTURE.md) | Upstream `3FS` (`vnext`) to `threefs-*` crate mapping, data flows, and Rust design boundaries |
+| [Systems research and experiments](docs/RESEARCH.md) | Consistency, replication repair, load control and prefix-cache trace replay |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
 | [Cloud handoff](docs/CLOUD_HANDOFF.md) | Starting state and concrete Phase 1 assignment for remote/RDev implementation |
@@ -58,6 +60,18 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
 cargo run -p threefs-cli -- status
 ```
+
+Run a checked echo benchmark with 10,000 calls, 4 KiB payloads and eight
+concurrent callers on one connection:
+
+```sh
+cargo run --release --locked -p threefs-net --example rpc_bench -- 10000 4096 8
+```
+
+Both rows measure elapsed wall time on this machine. The simulation row
+measures how quickly the test runs. The loopback row includes both endpoints,
+frame checksums, serialization and payload verification. Neither exercises a
+disk or RDMA device.
 
 To fetch the pinned read-only upstream reference checkout into `.cache/3fs/source`:
 

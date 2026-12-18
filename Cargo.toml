@@ -26,6 +26,7 @@ publish = false
 [workspace.dependencies]
 bytes = "1"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 threefs-core = { path = "crates/threefs-core" }
 threefs-proto = { path = "crates/threefs-proto" }
 threefs-net = { path = "crates/threefs-net" }

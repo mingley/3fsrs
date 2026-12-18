@@ -13,7 +13,7 @@ tests exist and pass.
 
 | Upstream `deepseek-ai/3FS` (`vnext`) test suite | Target `3fsrs` crate(s) | Planned phase | Current status |
 | --- | --- | --- | --- |
-| `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `unimplemented` |
+| `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `unimplemented` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `unimplemented` |
 | `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `unimplemented` |
@@ -46,6 +46,25 @@ test generates 4,096 round trips and exercises malformed compressed input after
 recomputing the CRCs. The typed service tests check request and response
 schemas, routing, correlation, dispatch and error propagation for one method
 per family. They do not exercise the actual storage or metadata daemons.
+
+### Transport and replay
+
+Run `cargo test --locked -p threefs-net --all-targets`. The simulator suite
+compares complete traces under seeds 0, 119 and 18446744073709551615. It
+covers asymmetric partitions, overtaking, dropped replies after execution,
+deadline ties, node incarnations and retries. The integration test in
+`tests/echo.rs` drives identical typed requests over both transports, including
+a compressed slice, errors and ID reuse. TCP tests exercise out-of-order
+replies, cancellation and disconnects on loopback.
+
+Run `cargo run --release --locked -p threefs-net --example rpc_bench -- 10000 4096 8`
+to reproduce the Phase 1 smoke benchmark. The CSV reports closed-loop wall
+latency in microseconds (nearest-rank percentiles), RPCs per second and
+application payload in both directions, excluding headers. Every response is
+checked. A single-threaded runtime drives one client connection and one server
+with up to eight outstanding calls. There is no target offered arrival rate,
+so this cannot establish queueing behavior under overload. No cross-system
+performance comparison has been made.
 
 ## 2. Verification layers
 
