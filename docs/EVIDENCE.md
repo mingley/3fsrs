@@ -134,6 +134,15 @@ using real on-disk records. Opening the cluster completes all pending writes
 before the first read and rejects a pending middle without a head intent.
 The transport suite checks that the local socket pairs reject other clients.
 
+The scrub tests exercise malformed manifests, maximum-width keys, a warm
+cache over a corrupted disk, and two different valid images with the same
+length, version and CRC32C. Both verification and repair reject their distinct
+SHA-256 digests. Run
+`cargo run --release --locked -p threefs-storage --example scrub_bench`
+for request and reply counts and payload bytes for a complete sweep. The
+benchmark uses three disk-backed simulated nodes and checks every repaired
+image, including the receipt table.
+
 ### Local cluster process interruption
 
 Run the optional [restart test](../scripts/check_chain_restart.py) on Linux

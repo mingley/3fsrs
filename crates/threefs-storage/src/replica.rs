@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use bytes::Bytes;
-use threefs_chunk::{Chunk, ChunkEngine};
+use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, SyncPage};
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
 };
 use threefs_proto::MessagePacket;
 
-use crate::wire::{Image, Reply, Request, View};
+use crate::wire::{Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, Reply, Request, Summary, View};
 
 #[derive(Default)]
 struct KeyLocks(Mutex<BTreeMap<ChunkId, Arc<RwLock<()>>>>);
@@ -147,18 +147,22 @@ impl Replica {
             return Err(mismatch("wrong chain or routing epoch"));
         }
         let reply = match request {
+            Request::Scrub { start } => {
+                let page = self.clean_page(start.as_ref(), MAX_PAGE)?;
+                // Each physical image is dropped before reading the next
+                // one. Only summaries live for the duration of the page.
+                let rows = page
+                    .entries
+                    .into_iter()
+                    .map(|entry| self.summarize(entry.meta))
+                    .collect::<Result<_>>()?;
+                Reply::Manifest(Manifest {
+                    rows,
+                    next: page.next,
+                })
+            }
             Request::Scan { start, limit } => {
-                let page =
-                    self.engine
-                        .sync_page(&[], start.as_ref(), usize::from(limit), 1 << 20)?;
-                // Maintenance requires a clean cut even for pending-only
-                // keys that have not reached the authoritative tail.
-                if page.entries.iter().any(|entry| entry.pending) {
-                    return Err(ThreeFsError::new(
-                        StatusCode::TransactionConflict,
-                        "recover pending writes before maintenance",
-                    ));
-                }
+                let page = self.clean_page(start.as_ref(), limit)?;
                 Reply::Page {
                     ids: page
                         .entries
@@ -204,6 +208,57 @@ impl Replica {
             Request::Commit(version) => self.locks.run(&id, false, || self.commit(&id, version))?,
         };
         reply.packet(&packet)
+    }
+
+    fn clean_page(&self, start: Option<&ChunkId>, limit: u16) -> Result<SyncPage> {
+        let page = self
+            .engine
+            .sync_page(&[], start, usize::from(limit), 1 << 20)?;
+        // Maintenance requires a clean cut even for pending-only keys
+        // that have not reached the authoritative tail.
+        if page.entries.iter().any(|entry| entry.pending) {
+            return Err(ThreeFsError::new(
+                StatusCode::TransactionConflict,
+                "recover pending writes before maintenance",
+            ));
+        }
+        Ok(page)
+    }
+
+    fn summarize(&self, meta: ChunkMeta) -> Result<Summary> {
+        if meta.len as usize > MAX_IMAGE || meta.id.as_bytes().len() > MAX_KEY {
+            return Err(ThreeFsError::new(
+                StatusCode::ChecksumMismatch,
+                "oversized persisted record",
+            ));
+        }
+        let digest = self.locks.run(&meta.id, false, || {
+            let chunk = self.engine.get(&meta.id)?;
+            let current = chunk.meta();
+            // Local compaction can change an extent's physical address.
+            // A different logical generation invalidates the page.
+            if self.engine.pending(&meta.id).is_some()
+                || current.version != meta.version
+                || current.len != meta.len
+                || current.checksum != meta.checksum
+            {
+                return Err(ThreeFsError::new(
+                    StatusCode::TransactionConflict,
+                    "record changed during scrub",
+                ));
+            }
+            let image = Image {
+                version: meta.version,
+                bytes: self.cache.read(&chunk, true)?,
+            };
+            crate::value::read(&image)?;
+            Ok(image.digest())
+        })?;
+        Ok(Summary {
+            id: meta.id,
+            version: meta.version,
+            digest,
+        })
     }
 
     fn committed(&self, id: &ChunkId) -> Result<Option<Arc<Chunk>>> {
@@ -506,10 +561,71 @@ mod tests {
             .write(true)
             .open(path)?
             .write_all_at(b"!", offset)?;
-        for request in [Request::Verify, Request::Inspect] {
+        for request in [
+            Request::Scrub { start: None },
+            Request::Read,
+            Request::Verify,
+            Request::Inspect,
+        ] {
             assert_eq!(
                 run(&r, request).unwrap_err().code(),
                 StatusCode::ChecksumMismatch
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equal_versions_lengths_and_crcs_cannot_hide_divergence() -> Result<()> {
+        use crate::{Chain, Mutation, RequestId, value};
+        use threefs_core::{ChannelId, ChannelSeqNum, ClientId, FeatureFlags, NodeId};
+        use threefs_net::SimNetwork;
+
+        // Equal-length values with the same CRC32C (0x19667885) also have
+        // equal CRCs after prepending the same serialized value header.
+        let values = [0x2b69_e79a_1db3_0736_u64, 0xbf94_ed5f_c742_a664];
+        let net = SimNetwork::new(7, Default::default())?;
+        let client = net.bind(NodeId(0), |_| Err(ThreeFsError::unimplemented("client")))?;
+        let peers = [NodeId(1), NodeId(2)];
+        let chain = Chain::new(CHAIN, EPOCH, peers.to_vec(), client)?;
+        let disks = [Disk::new(), Disk::new()];
+        let id = ChunkId::new(b"collision");
+        let mut checksums = Vec::new();
+        for ((disk, value), node) in disks.iter().zip(values).zip(peers) {
+            let replica = disk.open(node == peers[1]);
+            let write = Mutation::Write {
+                offset: 0,
+                data: value.to_be_bytes().to_vec().into(),
+            };
+            let request = RequestId {
+                client: ClientId(5),
+                channel: ChannelId(0),
+                sequence: ChannelSeqNum(1),
+            };
+            let value::Outcome::Update(image) =
+                value::apply(None, request, &write, FeatureFlags::SKIP_DEDUPLICATION)?
+            else {
+                unreachable!()
+            };
+            let chunk = replica
+                .engine
+                .put(id.clone(), image.version, &image.bytes)?;
+            checksums.push(chunk.meta().checksum);
+            net.bind(node, move |msg| replica.handle(msg))?;
+        }
+        assert_eq!(checksums[0], checksums[1]);
+        assert_eq!(
+            chain.verify().await.unwrap_err().code(),
+            StatusCode::ChecksumMismatch
+        );
+        assert_eq!(
+            chain.resync(peers[0]).await.unwrap_err().code(),
+            StatusCode::ChecksumMismatch
+        );
+        for (node, value) in peers.into_iter().zip(values) {
+            assert_eq!(
+                chain.read(node, &id).await?.unwrap().as_ref(),
+                value.to_be_bytes()
             );
         }
         Ok(())

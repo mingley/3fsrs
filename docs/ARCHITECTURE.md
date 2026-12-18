@@ -268,8 +268,8 @@ peers. A matching chain ID and version are routing checks, not authentication.
    publication. A dirty replica returns only its version floor (six bytes
    including the schema and tag, two for a new key). It reads neither local
    extent. The reader fetches the visible image from the tail, failing on
-   unreachability or version regression. Full byte comparison is a scrub
-   operation. The caller must keep stale or missing disks out of service.
+   unreachability or version regression. Scrubbing compares digests of the
+   complete stored images. The caller must keep stale or missing disks out of service.
 4. A write, truncate, extend or remove stores the value and retry decision
    in the same image. A deletion is a tombstone. The high-water mark is per
    key, client and channel. Serialize requests within a channel. Reuse the same
@@ -282,8 +282,12 @@ peers. A matching chain ID and version are routing checks, not authentication.
 
 Scrub and resync quiesce writes and reads through the coordinator. They scan
 at most 256 ordered IDs per page and bypass the hot cache when reading data.
-Compare the full image, including tombstones and retry decisions. Equal key
-counts after checking every tail key rule out extra records. Resync may fill
+Each member checks the CRC, parses the value and hashes the complete image
+with SHA-256, including tombstones and retry decisions. Verification compares
+ordered pages of keys, versions, digests and continuation cursors. Resync
+merges independent page streams, fetching and rechecking the full tail image
+only to install a missing or older record. Equal key counts after checking
+every tail key rule out extra records. Resync may fill
 a gap or advance an older copy. It refuses to replace the tail, roll back,
 clear pending state or overwrite a checksum error. Drain prior handlers and
 recover outstanding writes before changing disks. Resync preflights the

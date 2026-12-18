@@ -11,7 +11,7 @@ use threefs_proto::MessagePacket;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::value::{self, Mutation, Outcome, RequestId};
-use crate::wire::{Image, MAX_PAGE, Reply, Request, View};
+use crate::wire::{Image, MAX_PAGE, Manifest, Reply, Request, Summary, View};
 
 /// A single coordinator for an ordered set of durable replicas. Share this
 /// instance between writers. Never attach an empty or stale disk as a serving
@@ -217,11 +217,43 @@ impl<T: Transport> Chain<T> {
         Ok((ids, next))
     }
 
-    /// Scrub physical data on all replicas, including tombstones and retry
-    /// receipts. A dirty key requires recovery before a clean scrub can pass.
+    async fn manifest(&self, peer: NodeId, start: Option<&ChunkId>) -> Result<Manifest> {
+        let scan = Request::Scrub {
+            start: start.cloned(),
+        };
+        let Reply::Manifest(page) = self.rpc(peer, &ChunkId::new(b"_"), scan).await? else {
+            return Err(invalid("expected scrub page"));
+        };
+        if let Some(first) = start
+            && page.rows.front().map(|row| &row.id) != Some(first)
+        {
+            return Err(conflict("scrub cursor changed during maintenance"));
+        }
+        Ok(page)
+    }
+
+    /// Read and CRC-check the physical data on every replica. Compare SHA-256
+    /// digests of complete images, including tombstones and retry receipts.
+    /// A dirty key requires recovery before a clean scrub can pass.
     pub async fn verify(&self) -> Result<usize> {
         let _maintenance = self.maintenance.write().await;
-        self.reconcile(None).await
+        let mut count = 0;
+        let mut start = None;
+        loop {
+            let canonical = self.manifest(self.tail(), start.as_ref()).await?;
+            for &peer in &self.peers[..self.peers.len() - 1] {
+                // Page boundaries depend only on the ordered keys. Matching
+                // rows and the next cursor also rules out extra records.
+                if self.manifest(peer, start.as_ref()).await? != canonical {
+                    return Err(diverged());
+                }
+            }
+            count += canonical.rows.len();
+            start = canonical.next;
+            if start.is_none() {
+                return Ok(count);
+            }
+        }
     }
 
     /// Install missing or older records from the authoritative tail.
@@ -238,7 +270,7 @@ impl<T: Transport> Chain<T> {
         for &peer in &self.peers[..self.peers.len() - 1] {
             self.count_clean(peer).await?;
         }
-        self.reconcile(Some(at)).await
+        self.reconcile(at).await
     }
 
     async fn count_clean(&self, peer: NodeId) -> Result<usize> {
@@ -252,51 +284,70 @@ impl<T: Transport> Chain<T> {
         }
     }
 
-    async fn reconcile(&self, repair: Option<NodeId>) -> Result<usize> {
+    async fn install(&self, at: NodeId, expected: Summary) -> Result<()> {
+        // Re-read only missing or older images. Check the fetched bytes
+        // against the manifest before installing a possibly newer version.
+        let image = self
+            .view(self.tail(), &expected.id, Request::Verify)
+            .await?
+            .committed
+            .ok_or_else(diverged)?;
+        if image.version != expected.version || image.digest() != expected.digest {
+            return Err(conflict("tail image changed during repair"));
+        }
+        let install = Request::Install(image).packet(self.chain, self.epoch, &expected.id, 0)?;
+        self.ack(at, install).await
+    }
+
+    async fn reconcile(&self, at: NodeId) -> Result<usize> {
+        // The destination may be sparse. Merge two separately paged, sorted
+        // streams. All installs land strictly before the destination's next
+        // unconsumed key and cannot reappear later in the scan.
+        let mut local = self.manifest(at, None).await?;
         let mut start = None;
-        let mut count = 0;
         let mut installed = 0;
-        let targets = &self.peers[..self.peers.len() - 1];
-        let targets = || {
-            targets
-                .iter()
-                .copied()
-                .filter(|peer| repair.is_none_or(|at| *peer == at))
-        };
+        let mut count = 0;
         loop {
-            let (ids, next) = self.page(self.tail(), start).await?;
-            count += ids.len();
-            for id in ids {
-                let canonical = self
-                    .view(self.tail(), &id, Request::Verify)
-                    .await?
-                    .committed
-                    .ok_or_else(diverged)?;
-                value::read(&canonical)?;
-                for peer in targets() {
-                    let current = self.view(peer, &id, Request::Verify).await?;
-                    if current.pending.is_none() && current.committed.as_ref() == Some(&canonical) {
-                        continue;
-                    }
-                    if repair.is_none() {
+            let source = self.manifest(self.tail(), start.as_ref()).await?;
+            count += source.rows.len();
+            for row in source.rows {
+                if local.rows.is_empty()
+                    && let Some(cursor) = &local.next
+                {
+                    local = self.manifest(at, Some(cursor)).await?;
+                }
+                if let Some(current) = local.rows.front() {
+                    if current.id < row.id {
                         return Err(diverged());
                     }
-                    let install = Request::Install(canonical.clone())
-                        .packet(self.chain, self.epoch, &id, 0)?;
-                    self.ack(peer, install).await?;
-                    installed += 1;
+                    if current.id == row.id {
+                        if current.version > row.version {
+                            return Err(ThreeFsError::new(
+                                StatusCode::VersionMismatch,
+                                "refusing to roll back a newer replica",
+                            ));
+                        }
+                        if current.version == row.version {
+                            if current.digest != row.digest {
+                                return Err(diverged());
+                            }
+                            local.rows.pop_front();
+                            continue;
+                        }
+                        local.rows.pop_front();
+                    }
                 }
+                self.install(at, row).await?;
+                installed += 1;
             }
-            let Some(cursor) = next else { break };
-            start = Some(cursor);
-        }
-        // Every tail key was checked. Equal cardinality rules out extra keys
-        // without retaining the complete key set in memory.
-        for peer in targets() {
-            if self.count_clean(peer).await? != count {
-                return Err(diverged());
+            start = source.next;
+            if start.is_none() {
+                break;
             }
         }
-        Ok(if repair.is_some() { installed } else { count })
+        if !local.rows.is_empty() || local.next.is_some() || self.count_clean(at).await? != count {
+            return Err(diverged());
+        }
+        Ok(installed)
     }
 }

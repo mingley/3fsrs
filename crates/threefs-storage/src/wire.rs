@@ -5,8 +5,13 @@
 //! shares its immutable frame allocation. The outer RPC supplies both CRCs.
 //! Read replies carry a one-byte tag. Bit 1 marks a dirty replica, bit 0
 //! indicates a committed version. Only a clean hit includes image bytes.
+//! Scrub pages return sorted IDs, u32 versions and 32-byte SHA-256 hashes.
+//! The next ID is the first unreturned key and is inclusive on resume.
+
+use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use sha2::{Digest, Sha256};
 use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_proto::{MessagePacket, ServiceId};
 
@@ -22,6 +27,11 @@ const SCAN: u16 = 104;
 const VERIFY: u16 = 105;
 const READ: u16 = 106;
 const PUBLISH: u16 = 107;
+const SCRUB: u16 = 108;
+
+// Schema, count, the largest possible rows, and an inclusive cursor.
+const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
+const _: () = assert!(MAX_MANIFEST <= threefs_proto::MAX_PAYLOAD_LEN);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -35,6 +45,9 @@ pub enum Request {
     Scan {
         start: Option<ChunkId>,
         limit: u16,
+    },
+    Scrub {
+        start: Option<ChunkId>,
     },
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
@@ -53,12 +66,35 @@ pub struct View {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub id: ChunkId,
+    pub version: ChunkVer,
+    pub digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub rows: VecDeque<Summary>,
+    pub next: Option<ChunkId>,
+}
+
+impl Manifest {
+    fn check(&self) -> Result<()> {
+        if self.rows.iter().any(|entry| entry.version.get() == 0) {
+            return Err(invalid());
+        }
+        check_page(self.rows.iter().map(|entry| &entry.id), self.next.as_ref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     /// Clean hit or absent key.
     Visible(Option<Image>),
     /// The highest committed version here, if any. Never carries a value.
     Dirty(Option<ChunkVer>),
     View(View),
+    Manifest(Manifest),
     Ack,
     /// Sorted IDs, with the first unreturned ID as the inclusive cursor.
     Page {
@@ -74,7 +110,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=PUBLISH).contains(&header.method_id)
+        || !(INSPECT..=SCRUB).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -123,6 +159,12 @@ fn get_id(input: &mut Bytes) -> Result<Option<ChunkId>> {
 }
 
 impl Image {
+    /// Hash the entire persisted representation, including all retry receipts.
+    /// ID and version are compared independently as fields of each row.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
+    }
+
     /// The header selects the destination role. Immutable bodies, including
     /// the cached wire CRC, are identical across the entire forward pass.
     pub fn packets(
@@ -202,6 +244,10 @@ impl Request {
                 out.put_u32(version.get());
                 COMMIT
             }
+            Self::Scrub { start } => {
+                put_id(&mut out, start.as_ref())?;
+                SCRUB
+            }
             Self::Scan { start, limit } => {
                 if !(1..=MAX_PAGE).contains(limit) {
                     return Err(invalid());
@@ -241,6 +287,9 @@ impl Request {
             PUBLISH => Self::Publish(Image::read(&mut input)?),
             INSTALL => Self::Install(Image::read(&mut input)?),
             COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
+            SCRUB => Self::Scrub {
+                start: get_id(&mut input)?,
+            },
             SCAN => {
                 let start = get_id(&mut input)?;
                 let limit = input.try_get_u16().map_err(|_| invalid())?;
@@ -258,11 +307,21 @@ impl Request {
     }
 }
 
-fn check_page(ids: &[ChunkId], next: Option<&ChunkId>) -> Result<()> {
-    if ids.len() > MAX_PAGE as usize
-        || !ids.is_sorted_by(|a, b| a < b)
-        || next.is_some_and(|key| ids.last().is_none_or(|last| key <= last))
-    {
+fn check_page<'a>(
+    ids: impl ExactSizeIterator<Item = &'a ChunkId>,
+    next: Option<&ChunkId>,
+) -> Result<()> {
+    if ids.len() > MAX_PAGE as usize {
+        return Err(invalid());
+    }
+    let mut last = None;
+    for id in ids {
+        if last.is_some_and(|previous| previous >= id) {
+            return Err(invalid());
+        }
+        last = Some(id);
+    }
+    if next.is_some_and(|key| last.is_none_or(|last| key <= last)) {
         return Err(invalid());
     }
     Ok(())
@@ -307,8 +366,23 @@ impl Reply {
                     image.write(&mut out)?;
                 }
             }
+            (Self::Manifest(page), Request::Scrub { start }) => {
+                page.check()?;
+                if let Some(start) = start
+                    && page.rows.front().map(|entry| &entry.id) != Some(&start)
+                {
+                    return Err(invalid());
+                }
+                out.put_u16(page.rows.len() as u16);
+                for entry in &page.rows {
+                    put_id(&mut out, Some(&entry.id))?;
+                    out.put_u32(entry.version.get());
+                    out.extend_from_slice(&entry.digest);
+                }
+                put_id(&mut out, page.next.as_ref())?;
+            }
             (Self::Page { ids, next }, Request::Scan { start, limit }) => {
-                check_page(ids, next.as_ref())?;
+                check_page(ids.iter(), next.as_ref())?;
                 if ids.len() > limit as usize
                     || ids
                         .first()
@@ -354,6 +428,32 @@ impl Reply {
                         .transpose()?,
                 })
             }
+            SCRUB => {
+                let n = input.try_get_u16().map_err(|_| invalid())?;
+                if n > MAX_PAGE {
+                    return Err(invalid());
+                }
+                let mut rows = VecDeque::with_capacity(n as usize);
+                for _ in 0..n {
+                    let id = get_id(&mut input)?.ok_or_else(invalid)?;
+                    let version = ChunkVer(input.try_get_u32().map_err(|_| invalid())?);
+                    let mut digest = [0; 32];
+                    input
+                        .try_copy_to_slice(&mut digest)
+                        .map_err(|_| invalid())?;
+                    rows.push_back(Summary {
+                        id,
+                        version,
+                        digest,
+                    });
+                }
+                let page = Manifest {
+                    rows,
+                    next: get_id(&mut input)?,
+                };
+                page.check()?;
+                Self::Manifest(page)
+            }
             SCAN => {
                 let n = input.try_get_u16().map_err(|_| invalid())?;
                 if n > MAX_PAGE {
@@ -363,7 +463,7 @@ impl Reply {
                     .map(|_| get_id(&mut input)?.ok_or_else(invalid))
                     .collect::<Result<Vec<_>>>()?;
                 let next = get_id(&mut input)?;
-                check_page(&ids, next.as_ref())?;
+                check_page(ids.iter(), next.as_ref())?;
                 Self::Page { ids, next }
             }
             _ => return Err(invalid()),
@@ -437,6 +537,19 @@ mod tests {
             (Request::Stage(image.clone()), Reply::Ack),
             (Request::Publish(image.clone()), Reply::Ack),
             (Request::Commit(image.version), Reply::Ack),
+            (
+                Request::Scrub {
+                    start: Some(key.clone()),
+                },
+                Reply::Manifest(Manifest {
+                    rows: VecDeque::from([Summary {
+                        id: key.clone(),
+                        version: image.version,
+                        digest: image.digest(),
+                    }]),
+                    next: Some(ChunkId::new([3])),
+                }),
+            ),
             (Request::Install(image), Reply::Ack),
             (scan, page),
         ] {
@@ -541,6 +654,59 @@ mod tests {
         inspect.header.service = ServiceId::Storage;
         inspect.header.method_id = 12;
         assert!(Request::decode(&inspect).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn manifests_bound_keys_rows_and_resume_cursors() -> Result<()> {
+        let key = |n: u16| {
+            let mut id = vec![0; MAX_KEY];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            ChunkId::new(id)
+        };
+        let entry = |n| Summary {
+            id: key(n),
+            version: ChunkVer(1),
+            digest: [0xff; 32],
+        };
+        let mut page = Manifest {
+            rows: (0..MAX_PAGE).map(entry).collect(),
+            next: Some(key(MAX_PAGE)),
+        };
+        let req = packet(Request::Scrub { start: None })?;
+        let body = Reply::Manifest(page.clone()).packet(&req)?;
+        assert_eq!(body.payload.bytes().len(), MAX_MANIFEST);
+        assert_eq!(Reply::decode(&body)?, Reply::Manifest(page.clone()));
+
+        let resume = packet(Request::Scrub {
+            start: Some(key(1)),
+        })?;
+        assert!(Reply::Manifest(page.clone()).packet(&resume).is_err());
+        page.rows.push_back(entry(MAX_PAGE));
+        page.next = None;
+        assert!(Reply::Manifest(page).packet(&req).is_err());
+        assert!(Reply::decode(&req.response(vec![SCHEMA, 1, 1])).is_err());
+
+        let row = Summary {
+            id: ChunkId::new([7]),
+            version: ChunkVer(1),
+            digest: [0; 32],
+        };
+        let bad = |rows, next| {
+            Reply::Manifest(Manifest { rows, next })
+                .packet(&req)
+                .is_err()
+        };
+        assert!(bad(VecDeque::new(), Some(row.id.clone())));
+        assert!(bad(VecDeque::from([row.clone()]), Some(row.id.clone())));
+        assert!(bad(VecDeque::from([row.clone(), row.clone()]), None));
+        assert!(bad(
+            VecDeque::from([Summary {
+                version: ChunkVer(0),
+                ..row
+            }]),
+            None
+        ));
         Ok(())
     }
 
