@@ -68,6 +68,9 @@ performance comparison has been made.
 
 ### Local chunk storage
 
+See the [repair scan experiment](REPAIR_EXPERIMENT.md) for the local control,
+raw timings and the effect of page size and pending writes.
+
 `cargo test -p threefs-chunk --locked --all-targets` checks the allocator,
 log, repair pages, and concurrent readers, writers and compaction on real
 files. The scanner test covers 65,536 pending entries in 1,024 byte-limited
