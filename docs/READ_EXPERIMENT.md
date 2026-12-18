@@ -70,7 +70,7 @@ precision on the size of the effect.
 | Full 4 KiB | 6,127 | 295 | 2,307 | 3,070 | 3,995 | 3,858 |
 | Full 128 KiB | 3,278 | 845 | 2,870 | 4,163 | 5,369 | 4,890 |
 | Random 4 KiB | 5,844 | 301 | 2,514 | 3,538 | 4,358 | 3,353 |
-| Hot overlapping 4 KiB | 6,823 | 261 | 1,920 | 3,154 | 3,904 | 3,270 |
+| Hot overlapping 4 KiB | 6,823 | 261 | 1,919 | 3,154 | 3,904 | 3,270 |
 
 Compute each rate from 400 logical ranges including duplicates. Each
 latency column is a median of per-process nearest ranks for whole waves.
@@ -153,10 +153,13 @@ for study in read-study read-crc; do
     done
   done
 done
+python3 scripts/summarize_reads.py "$work"
 ```
 
-For each workload and variant, divide `wall_ns` by 1,000,000 and take
-the median across files for that build. For paired changes use
+The [summary script](../scripts/summarize_reads.py) checks the order,
+workload and sample counts before rendering all three timing tables.
+For each workload and variant, divide the median `wall_ns` across files
+for that build by 1,000,000. For paired changes use
 `100 × (candidate_wall_ns / control_wall_ns − 1)` per index before taking
 the median. Keep each study separate.
 
