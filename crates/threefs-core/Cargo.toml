@@ -9,5 +9,8 @@ license.workspace = true
 publish.workspace = true
 description = "Core identifiers, status codes, and shared primitives for 3fsrs"
 
+[dependencies]
+serde.workspace = true
+
 [lints]
 workspace = true

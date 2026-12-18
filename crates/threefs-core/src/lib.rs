@@ -3,6 +3,7 @@
 //! This crate intentionally has zero internal crate dependencies so every other
 //! workspace crate can depend on a single set of strongly typed IDs and errors.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
 
@@ -18,7 +19,7 @@ pub const UPSTREAM_COMMIT: &str = "690c46a99e692b3ed167db959214253db160feb0";
 macro_rules! strong_id {
     ($(#[$meta:meta])* $name:ident($inner:ty)) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
         pub struct $name(pub $inner);
 
         impl $name {
@@ -191,7 +192,7 @@ impl ChunkId {
 }
 
 /// Public replication state of a storage target within a CRAQ chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PublicTargetState {
     /// Serving reads and participating in chain writes.
     Serving,
@@ -206,7 +207,7 @@ pub enum PublicTargetState {
 }
 
 /// State reported by a storage target, independent of its public routing state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LocalTargetState {
     Online,
     Offline,

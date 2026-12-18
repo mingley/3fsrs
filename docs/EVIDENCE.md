@@ -15,7 +15,7 @@ tests exist and pass.
 | --- | --- | --- | --- |
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
-| `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `unimplemented` |
+| `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority and relay, distributed consensus `unimplemented` |
 | `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
@@ -84,6 +84,18 @@ measures allocation with durable put, copy-on-write replacement, relocation
 and warm buffered read. Each replacement forces one move back into the first
 group. The workload verifies bytes and versions after each move and after
 reopen. Timing includes sync calls on writes and CRC checks on reads.
+
+### Management
+
+`cargo test --locked -p threefs-mgmtd --all-targets` tests single-winner
+elections at expiration, durable epoch fencing across restart, ambiguous
+sync failures, routing and mapping invariants, and shared cached replies
+under concurrent calls. The simulated managers exchange RPCs through a
+test adapter using leases on one authority. A delayed mutation crosses a
+failover boundary and must be fenced. The seeded test compares snapshots
+and packet traces across 384 steps for each seed (0, 1013 and u64::MAX).
+The loopback relay tests exercise the real typed routing RPC. No independent
+quorum, authenticated admin control plane or multi-machine election is tested.
 
 ## 2. Verification layers
 

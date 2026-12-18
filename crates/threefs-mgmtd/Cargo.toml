@@ -11,6 +11,14 @@ description = "Cluster management daemon: primary leases, heartbeats, RoutingInf
 
 [dependencies]
 threefs-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+threefs-net.workspace = true
+threefs-proto.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

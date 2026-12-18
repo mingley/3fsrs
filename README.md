@@ -6,11 +6,11 @@ upstream `vnext` architecture (CRAQ disaggregated storage, stateless POSIX
 metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
 and high-throughput FUSE/USRBIO I/O).
 
-**Local chunk storage and RPC are available.** You can replay packet loss,
+**Local chunk storage, RPC and routing management are available.** You can replay packet loss,
 reordering, directed partitions and process restarts, or run the same typed
 echo over a multiplexed TCP connection. The protocol is specific to this Rust
 project. The local engine persists checksummed chunks, stages updates and replays its
-metadata log. The distributed storage, metadata and cluster daemons remain unimplemented.
+metadata log. Distributed file I/O and the POSIX metadata server remain unimplemented.
 Run `threefs status` for per-crate progress and see the
 [evidence log](docs/EVIDENCE.md) for test coverage.
 
@@ -23,7 +23,7 @@ Run `threefs status` for per-crate progress and see the
 | [Systems research and experiments](docs/RESEARCH.md) | Consistency, replication repair, load control and prefix-cache trace replay |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
-| [Cloud handoff](docs/CLOUD_HANDOFF.md) | Starting state and concrete Phase 1 assignment for remote/RDev implementation |
+| [Cloud handoff](docs/CLOUD_HANDOFF.md) | Status, command reference and remaining work |
 | [Agent instructions](AGENTS.md) | Working agreement for implementation agents |
 
 ## Workspace layout
@@ -43,7 +43,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | `threefs-ec` | Pure-Rust Reed-Solomon (`k+m`) erasure coding and background CR-to-EC conversion/resync worker |
 | `threefs-gc` | Three-phase chain GC worker (`LISTING` -> `MERGING` -> `EVICTING`) with LRU/TTL and hotspot stats |
 | `threefs-client` | Async FS client, KVCache chunk-direct SDK, BlobKV client, USRBIO ring buffer, and FUSE boundary |
-| `threefs-cli` | Bootstrap `threefs` binary (`--version`, `--help`, `status`, and daemon/admin entrypoint stubs) |
+| `threefs-cli` | Local `threefs` binary for chunk operations, management and subsystem status |
 
 ## Local setup
 
@@ -78,6 +78,23 @@ target/release/threefs chunk get "$store" model
 
 Run `target/release/threefs chunk --help` for deletion and compaction.
 The store is local to its directory and has no replicas.
+
+### Serve a local routing snapshot
+
+Build the release CLI as above. Configure a node in a fresh management
+directory, then start a read-only loopback service. Port zero asks the OS
+to choose a free port.
+
+```sh
+manager=$(mktemp -d)
+printf '%s' '{"Register":7}' | target/release/threefs mgmtd apply "$manager"
+target/release/threefs mgmtd serve "$manager" 127.0.0.1:0
+```
+
+In another terminal, run `target/release/threefs mgmtd routing ADDR` using
+the printed address. Check that node 7 is online at routing version 1.
+Stop the server before applying further commands. See the
+[authority model](docs/ARCHITECTURE.md#7-management-authority) for limits.
 
 ### Check RPC
 

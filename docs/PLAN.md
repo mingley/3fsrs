@@ -69,7 +69,7 @@ Acceptance:
 - Corrupted on-disk bytes always surface explicit checksum errors.
 - Local microbenchmarks record allocation, write, read, and compaction latency.
 
-## Phase 3 — management daemon (`threefs-mgmtd`)
+## Phase 3 — management daemon (`threefs-mgmtd`, shared local authority)
 
 Deliverables:
 - Persistent mgmtd store trait + durable local implementation.

@@ -209,3 +209,35 @@ complete records fail closed. Losing an entire valid suffix is undetectable
 without a second durable witness. The log currently grows with writes, and
 reopen time grows with history. A local deletion forgets the key's version.
 Distributed deletes will require replicated tombstones and retry identities.
+
+## 7. Management authority
+
+All candidates in a deployment must share **one** linearizable authority.
+The current implementation supports a single process with memory or local
+disk persistence. Using a different directory on each host would permit two
+primaries. A replicated transactional backend is necessary before independent
+hosts can safely elect a primary.
+
+The authority alone reads a monotonic clock. A lease binds node ID, epoch and
+an exclusive end time. Acquisition persists the next epoch before returning a
+token. On restart the last epoch survives, but no token or clock reading does.
+Every mutation rechecks fencing under the same lock used to publish state.
+An I/O failure with an uncertain result stops further elections and writes
+until recovery. A local commit syncs a checksummed snapshot, renames it over
+the previous revision and syncs the directory. This favors a simple recovery
+model at the cost of rewriting the graph on changes.
+
+A heartbeat from an online node only updates its last-seen time. A change
+to membership, public target state, replica order, a table or a mapping
+publishes a new immutable routing version. A changed chain also gets a new
+chain version. A returning node must report synchronization progress under
+the correct chain ID and version. If all replicas go offline, one last
+authority is retained. The state machine never promotes a waiting copy just
+because the old head is unreachable.
+
+A relay checks for a live primary on each query. One caller serializes and
+compresses the versioned snapshot on a cache miss. Other callers share those
+bytes but get distinct response headers. Reconfirming after a cold fill
+prevents a long serialization from masking an expired lease. The simulation
+models candidate partitions using a shared authority. It does not model
+replication of the authority itself.

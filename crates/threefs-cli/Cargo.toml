@@ -14,6 +14,8 @@ name = "threefs"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
+tokio.workspace = true
 threefs-chunk.workspace = true
 threefs-client.workspace = true
 threefs-core.workspace = true

@@ -5,6 +5,7 @@
 //! non-zero exit code.
 
 mod chunk;
+mod management;
 
 use std::env;
 use std::io::{self, Write};
@@ -23,7 +24,7 @@ USAGE:
 COMMANDS:
     chunk        Work with a local chunk store (see threefs chunk --help)
     status       Print pinned upstream reference and honest subsystem readiness
-    mgmtd        [unimplemented] Run the cluster management daemon (Phase 3)
+    mgmtd        Manage local routing snapshots (see threefs mgmtd --help)
     storage      [unimplemented] Run a CRAQ storage server (Phase 4)
     meta         [unimplemented] Run a stateless POSIX metadata server (Phase 5)
     ec-worker    [unimplemented] Run the CR-to-EC background worker (Phase 7)
@@ -67,7 +68,11 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
             );
             0
         }
-        Some("chunk") => match chunk::run(&args[1..], stdout) {
+        Some(cmd @ ("chunk" | "mgmtd")) => match if cmd == "chunk" {
+            chunk::run(&args[1..], stdout)
+        } else {
+            management::run(&args[1..], stdout)
+        } {
             Ok(()) => 0,
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");
@@ -99,11 +104,10 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
             0
         }
         Some(
-            cmd @ ("mgmtd" | "storage" | "meta" | "ec-worker" | "gc-worker" | "fuse" | "fs"
-            | "kvcache" | "blobkv"),
+            cmd @ ("storage" | "meta" | "ec-worker" | "gc-worker" | "fuse" | "fs" | "kvcache"
+            | "blobkv"),
         ) => {
             let err = match cmd {
-                "mgmtd" => threefs_mgmtd::MgmtdServer::start().unwrap_err(),
                 "storage" => threefs_storage::StorageServer::start().unwrap_err(),
                 "meta" => threefs_meta::MetaServer::start().unwrap_err(),
                 "ec-worker" => threefs_ec::EcWorker::start().unwrap_err(),
