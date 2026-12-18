@@ -46,7 +46,7 @@ Acceptance:
 - Echo/ping RPC benchmark and integration tests pass over both `SimNetwork` and
   loopback `TcpTransport`.
 
-## Phase 2 — pure-Rust chunk engine (`threefs-chunk`)
+## Phase 2 — pure-Rust chunk engine (`threefs-chunk`, local implementation)
 
 Deliverables:
 - 256-slot extent-group allocator (`[u64; 4]` bitsets, `active_groups` /

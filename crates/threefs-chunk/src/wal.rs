@@ -1,0 +1,477 @@
+//! One durable record per metadata transaction, replayed under the engine lock.
+//! All integers are little endian. The file header binds the slot geometry.
+//! Each record carries its own byte offset and two CRC32Cs. The fixed header's
+//! CRC protects the key length, operation and body CRC, so a damaged length
+//! cannot turn a complete record into an apparently incomplete final append.
+//!
+//! The recovery model is a prefix of the append stream. Complete corrupt
+//! records fail closed. Detecting the loss of an entire valid suffix would
+//! require an independent durable high-water mark.
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
+
+use crate::{ChunkMeta, Position};
+
+const MAGIC: &[u8; 8] = b"3FSWAL\0\x01";
+pub(crate) const FILE_HEADER: usize = 20; // magic/version, slot size, group count, CRC
+const RECORD_HEADER: usize = 19; // offset, op, ID length, body CRC, header CRC
+const META_LEN: usize = 17; // chunk version, group, slot, length, data CRC
+
+const PUT: u8 = 1;
+const STAGE: u8 = 2;
+const COMMIT: u8 = 3;
+const DISCARD: u8 = 4;
+const REMOVE: u8 = 5;
+const MOVE: u8 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Record {
+    Put(ChunkMeta),
+    Stage(ChunkMeta),
+    Commit(ChunkId),
+    Discard(ChunkId),
+    Remove(ChunkId),
+    Move(ChunkMeta),
+}
+
+fn corrupt(offset: u64) -> ThreeFsError {
+    ThreeFsError::new(
+        StatusCode::ChecksumMismatch,
+        format!("corrupt metadata WAL at byte {offset}"),
+    )
+}
+
+fn file_header(slot_size: u32, groups: u32) -> [u8; FILE_HEADER] {
+    let mut header = [0; FILE_HEADER];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&slot_size.to_le_bytes());
+    header[12..16].copy_from_slice(&groups.to_le_bytes());
+    let crc = crc32c(&header[..16]);
+    header[16..].copy_from_slice(&crc.to_le_bytes());
+    header
+}
+
+impl Record {
+    fn encode(&self, offset: u64, out: &mut Vec<u8>) -> Result<()> {
+        let (op, id, meta) = match self {
+            Self::Put(m) => (PUT, &m.id, Some(m)),
+            Self::Stage(m) => (STAGE, &m.id, Some(m)),
+            Self::Move(m) => (MOVE, &m.id, Some(m)),
+            Self::Commit(id) => (COMMIT, id, None),
+            Self::Discard(id) => (DISCARD, id, None),
+            Self::Remove(id) => (REMOVE, id, None),
+        };
+        let id = id.as_bytes();
+        if !(1..=u16::MAX as usize).contains(&id.len()) {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "invalid WAL chunk ID length",
+            ));
+        }
+
+        out.clear();
+        out.reserve(RECORD_HEADER + id.len() + META_LEN);
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.push(op);
+        out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+        out.resize(RECORD_HEADER, 0);
+        out.extend_from_slice(id);
+        if let Some(meta) = meta {
+            out.extend_from_slice(&meta.version.get().to_le_bytes());
+            out.extend_from_slice(&meta.position.group.to_le_bytes());
+            out.push(meta.position.slot);
+            out.extend_from_slice(&meta.len.to_le_bytes());
+            out.extend_from_slice(&meta.checksum.to_le_bytes());
+        }
+        let body_crc = crc32c(&out[RECORD_HEADER..]);
+        out[11..15].copy_from_slice(&body_crc.to_le_bytes());
+        let header_crc = crc32c(&out[..15]);
+        out[15..19].copy_from_slice(&header_crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// A short suffix is recoverable only when the available header fields
+    /// are consistent. A read error before the observed EOF is a hard error.
+    fn read(input: &mut impl Read, offset: u64, remaining: u64) -> Result<Option<(Self, u64)>> {
+        let n = remaining.min(RECORD_HEADER as u64) as usize;
+        let mut header = [0; RECORD_HEADER];
+        input.read_exact(&mut header[..n])?;
+        if header[..n.min(8)] != offset.to_le_bytes()[..n.min(8)] {
+            return Err(corrupt(offset));
+        }
+        if n <= 8 {
+            return Ok(None);
+        }
+        let op = header[8];
+        let extra = match op {
+            PUT | STAGE | MOVE => META_LEN,
+            COMMIT | DISCARD | REMOVE => 0,
+            _ => return Err(corrupt(offset)),
+        };
+        if n < 11 {
+            return Ok(None);
+        }
+        let id_len = u16::from_le_bytes([header[9], header[10]]) as usize;
+        if id_len == 0 {
+            return Err(corrupt(offset));
+        }
+        if n > 15 && header[15..n] != crc32c(&header[..15]).to_le_bytes()[..n - 15] {
+            return Err(corrupt(offset));
+        }
+        let record_len = (RECORD_HEADER + id_len + extra) as u64;
+        if remaining < record_len {
+            return Ok(None);
+        }
+
+        // At most 65,535 bytes plus the fixed metadata, even for hostile input.
+        // Reuse the allocation for the ID retained by the metadata index.
+        let mut body = vec![0; id_len + extra];
+        input.read_exact(&mut body)?;
+        if header[11..15] != crc32c(&body).to_le_bytes() {
+            return Err(corrupt(offset));
+        }
+        let mut fields = [0; META_LEN];
+        if extra != 0 {
+            fields.copy_from_slice(&body[id_len..]);
+            body.truncate(id_len);
+        }
+        let id = ChunkId::new(body);
+        let meta = |id| ChunkMeta {
+            id,
+            version: ChunkVer(u32::from_le_bytes(fields[..4].try_into().unwrap())),
+            position: Position {
+                group: u32::from_le_bytes(fields[4..8].try_into().unwrap()),
+                slot: fields[8],
+            },
+            len: u32::from_le_bytes(fields[9..13].try_into().unwrap()),
+            checksum: u32::from_le_bytes(fields[13..17].try_into().unwrap()),
+        };
+        let record = match op {
+            PUT => Self::Put(meta(id)),
+            STAGE => Self::Stage(meta(id)),
+            COMMIT => Self::Commit(id),
+            DISCARD => Self::Discard(id),
+            REMOVE => Self::Remove(id),
+            MOVE => Self::Move(meta(id)),
+            _ => return Err(corrupt(offset)),
+        };
+        Ok(Some((record, record_len)))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Wal {
+    file: File,
+    offset: u64,
+    frame: Vec<u8>,
+    poisoned: bool,
+    #[cfg(test)]
+    fail_sync: bool,
+}
+
+impl Wal {
+    pub(crate) fn open(
+        root: &Path,
+        slot_size: u32,
+        groups: u32,
+        mut replay: impl FnMut(Record) -> Result<()>,
+    ) -> Result<Self> {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("metadata.wal"))?;
+        let len = file.metadata()?.len();
+        let expected = file_header(slot_size, groups);
+        let mut actual = [0; FILE_HEADER];
+        let n = len.min(FILE_HEADER as u64) as usize;
+        file.read_exact(&mut actual[..n])?;
+        if n < FILE_HEADER {
+            // The first sync may have been interrupted. Never overwrite a
+            // partial file whose bytes disagree with the requested geometry.
+            if actual[..n] != expected[..n] {
+                return Err(corrupt(0));
+            }
+            file.write_all(&expected[n..])?;
+        } else if actual[16..] != crc32c(&actual[..16]).to_le_bytes() {
+            return Err(corrupt(0));
+        } else if actual[..8] != MAGIC[..] {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "unsupported metadata WAL format",
+            ));
+        } else if actual != expected {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "metadata WAL geometry mismatch",
+            ));
+        }
+
+        let mut offset = FILE_HEADER as u64;
+        let mut reader = BufReader::new(&file);
+        while offset < len {
+            let Some((record, size)) = Record::read(&mut reader, offset, len - offset)? else {
+                file.set_len(offset)?;
+                break;
+            };
+            replay(record)?;
+            offset += size;
+        }
+        // A complete final append may only exist in the kernel page cache
+        // after a process crash. Persist the recovered prefix before permitting
+        // reuse of any data extent it made free.
+        file.sync_all()?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Self {
+            file,
+            offset,
+            frame: Vec::new(),
+            poisoned: false,
+            #[cfg(test)]
+            fail_sync: false,
+        })
+    }
+
+    /// Check before reserving or overwriting any data slots. A failed sync
+    /// might have published a new extent that only recovery can identify.
+    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(ThreeFsError::new(
+                StatusCode::Unavailable,
+                "metadata WAL requires reopen after failed append",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append(&mut self, record: &Record) -> Result<()> {
+        self.ensure_healthy()?;
+        record.encode(self.offset, &mut self.frame)?;
+        self.poisoned = true;
+        #[cfg(not(test))]
+        self.file.write_all(&self.frame)?;
+        #[cfg(test)]
+        {
+            self.file.write_all(&self.frame[..RECORD_HEADER])?;
+            crate::crash_tests::cut("wal_partial");
+            self.file.write_all(&self.frame[RECORD_HEADER..])?;
+            crate::crash_tests::cut("wal_written");
+        }
+        #[cfg(test)]
+        if self.fail_sync {
+            return Err(ThreeFsError::new(
+                StatusCode::Internal,
+                "injected metadata sync failure",
+            ));
+        }
+        self.file.sync_all()?;
+        self.offset += self.frame.len() as u64;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync(&mut self) {
+        self.fail_sync = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LogDir(PathBuf);
+
+    impl LogDir {
+        fn new() -> Self {
+            static SERIAL: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "threefs-wal-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("metadata.wal")
+        }
+
+        fn open(&self) -> Result<(Wal, Vec<Record>)> {
+            let mut replayed = Vec::new();
+            let wal = Wal::open(&self.0, 4096, 4, |record| {
+                replayed.push(record);
+                Ok(())
+            })?;
+            Ok((wal, replayed))
+        }
+    }
+
+    impl Drop for LogDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn sample() -> ChunkMeta {
+        ChunkMeta {
+            id: ChunkId::new([0, 5, 0xff, 7]),
+            version: ChunkVer(123),
+            position: Position {
+                group: 3,
+                slot: 255,
+            },
+            len: 2048,
+            checksum: 0x1234abcd,
+        }
+    }
+
+    #[test]
+    fn every_prefix_recovers_complete_records_and_can_append_again() {
+        let dir = LogDir::new();
+        let m = sample();
+        let records = [
+            Record::Put(m.clone()),
+            Record::Stage(m.clone()),
+            Record::Commit(m.id.clone()),
+            Record::Discard(m.id.clone()),
+            Record::Move(m.clone()),
+            Record::Remove(m.id.clone()),
+        ];
+        let (mut wal, _) = dir.open().unwrap();
+        let mut boundaries = vec![FILE_HEADER];
+        for record in &records {
+            wal.append(record).unwrap();
+            boundaries.push(wal.offset as usize);
+        }
+        drop(wal);
+        let path = dir.path();
+        let complete = fs::read(&path).unwrap();
+        let sentinel = Record::Remove(ChunkId::new([42]));
+        for cut in 0..=complete.len() {
+            fs::write(&path, &complete[..cut]).unwrap();
+            let committed = boundaries[1..].partition_point(|end| *end <= cut);
+            let (mut wal, mut seen) = dir.open().unwrap();
+            assert_eq!(seen, records[..committed], "cut={cut}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                &complete[..boundaries[committed]],
+                "cut={cut}"
+            );
+            wal.append(&sentinel).unwrap();
+            drop(wal);
+            seen.push(sentinel.clone());
+            assert_eq!(dir.open().unwrap().1, seen, "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn corrupted_headers_lengths_and_bodies_are_never_trimmed() {
+        let dir = LogDir::new();
+        let (mut wal, _) = dir.open().unwrap();
+        wal.append(&Record::Put(sample())).unwrap();
+        wal.append(&Record::Remove(sample().id)).unwrap();
+        drop(wal);
+        let path = dir.path();
+        let original = fs::read(&path).unwrap();
+        for byte in 0..original.len() {
+            let mut changed = original.clone();
+            changed[byte] ^= 0x80;
+            fs::write(&path, &changed).unwrap();
+            assert_eq!(
+                dir.open().unwrap_err().code(),
+                StatusCode::ChecksumMismatch,
+                "byte={byte}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), changed);
+        }
+
+        // A valid record copied to a different position still fails.
+        let mut repeated = original.clone();
+        repeated.extend_from_slice(&original[FILE_HEADER..]);
+        fs::write(&path, &repeated).unwrap();
+        assert_eq!(dir.open().unwrap_err().code(), StatusCode::ChecksumMismatch);
+        fs::write(&path, b"wrong").unwrap();
+        assert_eq!(dir.open().unwrap_err().code(), StatusCode::ChecksumMismatch);
+        assert_eq!(fs::read(&path).unwrap(), b"wrong");
+    }
+
+    #[test]
+    fn geometry_and_replay_errors_preserve_the_file() {
+        let dir = LogDir::new();
+        dir.open()
+            .unwrap()
+            .0
+            .append(&Record::Put(sample()))
+            .unwrap();
+        let bytes = fs::read(dir.path()).unwrap();
+        for (slot_size, groups) in [(8192, 4), (4096, 2)] {
+            let error =
+                Wal::open(&dir.0, slot_size, groups, |_| panic!("wrong geometry")).unwrap_err();
+            assert_eq!(error.code(), StatusCode::InvalidArgument);
+        }
+        let error = Wal::open(&dir.0, 4096, 4, |_| {
+            Err(ThreeFsError::new(StatusCode::AlreadyExists, "duplicate"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), StatusCode::AlreadyExists);
+        assert_eq!(fs::read(dir.path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn failed_write_or_sync_poison_until_reopen() {
+        let dir = LogDir::new();
+        let record = Record::Stage(sample());
+        for fail_write in [true, false] {
+            let (mut wal, _) = dir.open().unwrap();
+            if fail_write {
+                wal.file = File::open(dir.path()).unwrap(); // read-only
+            } else {
+                wal.fail_next_sync();
+            }
+            assert!(wal.append(&record).is_err());
+            assert_eq!(
+                wal.ensure_healthy().unwrap_err().code(),
+                StatusCode::Unavailable
+            );
+            assert_eq!(
+                wal.append(&record).unwrap_err().code(),
+                StatusCode::Unavailable
+            );
+            drop(wal);
+            let (healthy, replayed) = dir.open().unwrap();
+            healthy.ensure_healthy().unwrap();
+            if fail_write {
+                assert!(replayed.is_empty());
+            } else {
+                assert_eq!(replayed, std::slice::from_ref(&record));
+            }
+        }
+    }
+
+    #[test]
+    fn key_length_is_bounded_before_io() {
+        let dir = LogDir::new();
+        let (mut wal, _) = dir.open().unwrap();
+        for len in [0, u16::MAX as usize + 1] {
+            let err = wal
+                .append(&Record::Commit(ChunkId::new(vec![0; len])))
+                .unwrap_err();
+            assert_eq!(err.code(), StatusCode::InvalidArgument);
+            wal.ensure_healthy().unwrap();
+        }
+        let largest = Record::Remove(ChunkId::new(vec![0x42; u16::MAX as usize]));
+        wal.append(&largest).unwrap();
+        drop(wal);
+        assert_eq!(dir.open().unwrap().1, [largest]);
+    }
+}

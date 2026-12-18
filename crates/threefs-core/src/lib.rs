@@ -171,15 +171,16 @@ impl std::ops::BitOr for FeatureFlags {
     }
 }
 
-/// Variable-length chunk identifier within a storage target.
+/// Variable-length chunk identifier within a storage target. Cloning shares
+/// the key bytes between the forward index, reverse index and read handles.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct ChunkId(Vec<u8>);
+pub struct ChunkId(std::sync::Arc<[u8]>);
 
 impl ChunkId {
     /// Creates a `ChunkId` from raw bytes.
     #[must_use]
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
-        Self(bytes.into())
+        Self(bytes.into().into())
     }
 
     /// Returns the raw byte slice.

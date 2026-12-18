@@ -169,3 +169,43 @@ version checking and dispatch without depending on a storage backend.
 The deterministic simulator and the TCP server share the envelope. A future
 nested async server simulation will also need deterministic scheduling of
 handler futures and explicit disk completion events.
+
+## 6. Local engine and recovery model
+
+A directory holds one size class, with power-of-two slots through 64 MiB.
+Each sparse group contains 256 slots. A bitmap records live allocations,
+including retired slots still pinned by readers. Memory for unused groups
+is allocated lazily. File growth reserves logical space only. Space exhaustion
+can still surface when writing or syncing a new extent.
+
+The local implementation serializes writers. It holds a short index lock
+to publish each change, and readers release their index guard before I/O.
+An owned read handle carries its lease and the locked file descriptor.
+A second engine cannot start reusing slots while a handle from an earlier
+engine still exists. CRC32C covers exactly the logical bytes returned.
+Compaction walks high groups in bounded batches, rewrites into lower holes
+and truncates the tail only after the last lease leaves those groups.
+
+1. Reserve a fresh slot and sync the data file. An interruption here can
+   leave unreachable bytes, but the old committed mapping is intact.
+2. Append and sync one metadata record binding the ID, version, position,
+   length and checksum. Replay reconstructs both indexes and the allocator
+   from that single decision. A failed log sync fences writes until reopen.
+3. Publish under the index lock. Staged writes enter a separate ordered
+   index. Only an explicit commit promotes a staged version. Discard leaves
+   the previous committed value unchanged. Recovery reports unresolved
+   writes by prefix. The storage service must supply the chain decision.
+
+Both indexes use the same raw byte order. The repair page merge seeks each
+index once and bounds the combined row count and logical metadata bytes.
+Pending rows shadow committed ones. Each call covers a consistent interval.
+Later pages see new state, so a repair protocol must capture concurrent
+mutations behind the cursor. This is the local scan mechanism from
+[the research notes](RESEARCH.md), without a network repair worker yet.
+
+The log assumes an ordered durable prefix and a filesystem honoring sync and
+exclusive advisory locks. An incomplete last append is trimmed. Corrupt
+complete records fail closed. Losing an entire valid suffix is undetectable
+without a second durable witness. The log currently grows with writes, and
+reopen time grows with history. A local deletion forgets the key's version.
+Distributed deletes will require replicated tombstones and retry identities.

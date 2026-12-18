@@ -1,0 +1,275 @@
+//! Process crashes leave the kernel's page cache intact. These tests exercise
+//! reopen and WAL replay without destructors, including a torn final record.
+//! They cannot simulate a power cut that loses unsynced writes.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use threefs_core::{ChunkId, ChunkVer, StatusCode, crc32c};
+
+use crate::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig, Position};
+
+const CRASH: i32 = 73;
+static EXIT_AT: OnceLock<String> = OnceLock::new();
+
+pub(super) fn cut(name: &str) {
+    if EXIT_AT.get().is_some_and(|point| point == name) {
+        process::exit(CRASH);
+    }
+}
+
+const OLD: &[u8] = b"previous contents";
+const NEW: &[u8] = &[0xbc; 64];
+const HOLE: u8 = 94;
+const CONFIG: EngineConfig = EngineConfig {
+    slot_size: 64,
+    groups: 2,
+};
+
+fn key() -> ChunkId {
+    ChunkId::new(b"subject")
+}
+
+fn open(root: &Path) -> ChunkEngine {
+    ChunkEngine::open_with_config(root, CONFIG).unwrap()
+}
+
+// Run only in the subprocess. Set the hook *after* replay so an early exit
+// cannot be mistaken for a crash inside the operation under test.
+fn run_child(op: &str) -> ! {
+    let point = env::var("THREEFS_CRASH_POINT").unwrap();
+    let root = env::var_os("THREEFS_CRASH_ROOT").unwrap();
+    let db = open(Path::new(&root));
+    EXIT_AT.set(point.clone()).unwrap();
+    match op {
+        "put" => {
+            db.put(key(), ChunkVer(2), NEW).unwrap();
+        }
+        "stage" => {
+            db.stage(key(), ChunkVer(2), NEW).unwrap();
+        }
+        "commit" => {
+            db.commit(&key(), ChunkVer(2)).unwrap();
+        }
+        "discard" => db.discard(&key(), ChunkVer(2)).unwrap(),
+        "remove" => db.remove(&key()).unwrap(),
+        "compact" => {
+            db.compact_once().unwrap();
+        }
+        _ => panic!("unexpected operation {op}"),
+    }
+    panic!("{op} missed cut at {point}");
+}
+
+fn prepare(root: &Path, op: &str) {
+    fs::create_dir(root).unwrap();
+    let db = open(root);
+    if op == "compact" {
+        // One live chunk in the second group and just one possible destination.
+        for i in 0..=u8::MAX {
+            db.put(ChunkId::new([i]), ChunkVer(1), &[i]).unwrap();
+        }
+    }
+    db.put(key(), ChunkVer(1), OLD).unwrap();
+    if op == "compact" {
+        db.remove(&ChunkId::new([HOLE])).unwrap();
+    } else if matches!(op, "commit" | "discard") {
+        db.stage(key(), ChunkVer(2), NEW).unwrap();
+    }
+}
+
+fn check_value(db: &ChunkEngine, removed: bool, replaced: bool) {
+    if removed {
+        let error = db.get(&key()).expect_err("removed chunk reappeared");
+        assert_eq!(error.code(), StatusCode::NotFound);
+    } else {
+        let chunk = db.get(&key()).unwrap();
+        let (version, bytes) = if replaced { (2, NEW) } else { (1, OLD) };
+        assert_eq!(chunk.meta().version, ChunkVer(version));
+        assert_eq!(chunk.read().unwrap(), bytes);
+    }
+}
+
+fn check_replay(root: &Path, op: &str, point: &str) {
+    // A completed write, even before fsync, is visible across process death.
+    // A short append must be trimmed back to the last complete transaction.
+    let truncated = matches!(point, "truncated" | "truncate_synced");
+    let applied = truncated || matches!(point, "wal_written" | "wal_synced" | "published");
+    let removed = op == "remove" && applied;
+    let replaced = matches!(op, "put" | "commit") && applied;
+    let staged = matches!(
+        (op, applied),
+        ("stage", true) | ("commit" | "discard", false)
+    );
+    let db = open(root);
+    check_value(&db, removed, replaced);
+    if op == "compact" {
+        let groups = if truncated { 1 } else { 2 };
+        assert_eq!(
+            fs::metadata(root.join("extents.bin")).unwrap().len(),
+            groups * CONFIG.group_bytes()
+        );
+        let expected = if applied {
+            Position {
+                group: 0,
+                slot: HOLE,
+            }
+        } else {
+            Position { group: 1, slot: 0 }
+        };
+        assert_eq!(db.get(&key()).unwrap().meta().position, expected);
+        assert_eq!(db.used_slots(), CHUNKS_PER_GROUP);
+        for i in (0..=u8::MAX).filter(|&i| i != HOLE) {
+            assert_eq!(db.get(&ChunkId::new([i])).unwrap().read().unwrap(), [i]);
+        }
+    } else {
+        assert_eq!(db.used_slots(), usize::from(!removed) + usize::from(staged));
+    }
+    let pending = db.handle_uncommitted_chunks(&[]);
+    assert_eq!(pending.len(), usize::from(staged));
+    if staged {
+        assert_eq!(pending[0].id, key());
+        assert_eq!(pending[0].version, ChunkVer(2));
+        assert_eq!(pending[0].checksum, crc32c(NEW));
+        assert_eq!(db.commit(&key(), ChunkVer(2)).unwrap().read().unwrap(), NEW);
+    }
+
+    // Append after recovery. A stale append offset or leaked/aliased slot
+    // can survive a single reopen and only manifest after another write.
+    let probe = ChunkId::new(b"probe");
+    db.put(probe.clone(), ChunkVer(1), b"after").unwrap();
+    drop(db);
+    let db = open(root);
+    check_value(&db, removed, replaced || staged);
+    assert_eq!(db.get(&probe).unwrap().read().unwrap(), b"after");
+    assert!(db.handle_uncommitted_chunks(&[]).is_empty());
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(test: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("{test}-{}-{nonce}", process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn recovered_state_at_each_cut() {
+    if let Ok(op) = env::var("THREEFS_CRASH_OP") {
+        run_child(&op);
+    }
+    let exe = env::current_exe().unwrap();
+    let scratch = Scratch::new("crash");
+    let data = ["allocated", "data_written", "data_synced"];
+    let metadata = ["wal_partial", "wal_written", "wal_synced", "published"];
+    let truncation = ["truncated", "truncate_synced"];
+    for op in ["put", "stage", "commit", "discard", "remove", "compact"] {
+        let baseline = scratch.0.join(op);
+        prepare(&baseline, op);
+        let writes_data = matches!(op, "put" | "stage" | "compact");
+        let points = data
+            .iter()
+            .filter(|_| writes_data)
+            .chain(&metadata)
+            .chain(truncation.iter().filter(|_| op == "compact"));
+        for &point in points {
+            eprintln!("testing {op} at {point}");
+            // Copy a closed engine so every crash sees the same durable prefix.
+            let root = scratch.0.join(format!("{op}-{point}"));
+            fs::create_dir(&root).unwrap();
+            for entry in fs::read_dir(&baseline).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), root.join(entry.file_name())).unwrap();
+            }
+            let output = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "crash_tests::recovered_state_at_each_cut",
+                    "--nocapture",
+                ])
+                .env("THREEFS_CRASH_OP", op)
+                .env("THREEFS_CRASH_POINT", point)
+                .env("THREEFS_CRASH_ROOT", &root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(CRASH),
+                "{op} at {point}: {output:?}"
+            );
+            check_replay(&root, op, point);
+        }
+    }
+}
+
+#[test]
+fn ambiguous_sync_blocks_reuse_and_truncation_until_replay() {
+    let scratch = Scratch::new("sync");
+    let db = open(&scratch.0);
+    db.writer.lock().unwrap().fail_next_sync();
+    let error = db.put(key(), ChunkVer(1), OLD).unwrap_err();
+    assert_eq!(error.code(), StatusCode::Internal);
+    let other = ChunkId::new(b"other");
+    let blocked = db.put(other.clone(), ChunkVer(1), NEW).unwrap_err();
+    assert_eq!(blocked.code(), StatusCode::Unavailable);
+    assert_eq!(
+        db.compact_once().unwrap_err().code(),
+        StatusCode::Unavailable
+    );
+    drop(db);
+
+    // The failed sync followed a complete append. Replaying it must keep
+    // that slot reserved even though the original put returned an error.
+    let db = open(&scratch.0);
+    check_value(&db, false, false);
+    db.put(other.clone(), ChunkVer(1), NEW).unwrap();
+    drop(db);
+    let db = open(&scratch.0);
+    check_value(&db, false, false);
+    assert_eq!(db.get(&other).unwrap().read().unwrap(), NEW);
+    assert_eq!(db.used_slots(), 2);
+}
+
+#[test]
+fn live_extents_preclude_partial_wal_header_repair() {
+    let scratch = Scratch::new("header");
+    let wal = scratch.0.join("metadata.wal");
+    let db = open(&scratch.0);
+    let header = fs::read(&wal).unwrap();
+    assert!(!header.is_empty());
+    db.put(key(), ChunkVer(1), OLD).unwrap();
+    drop(db);
+
+    // Initial WAL creation must have finished before data writes began.
+    // Finishing a partial header now would silently forget committed data.
+    for n in 0..header.len() {
+        fs::write(&wal, &header[..n]).unwrap();
+        let error = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap_err();
+        assert_eq!(
+            error.code(),
+            StatusCode::ChecksumMismatch,
+            "header length {n}"
+        );
+        assert_eq!(fs::read(&wal).unwrap(), header[..n]);
+    }
+}

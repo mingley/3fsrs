@@ -14,7 +14,7 @@ tests exist and pass.
 | Upstream `deepseek-ai/3FS` (`vnext`) test suite | Target `3fsrs` crate(s) | Planned phase | Current status |
 | --- | --- | --- | --- |
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
-| `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `unimplemented` |
+| `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `unimplemented` |
 | `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
@@ -65,6 +65,25 @@ checked. A single-threaded runtime drives one client connection and one server
 with up to eight outstanding calls. There is no target offered arrival rate,
 so this cannot establish queueing behavior under overload. No cross-system
 performance comparison has been made.
+
+### Local chunk storage
+
+`cargo test -p threefs-chunk --locked --all-targets` checks the allocator,
+log, repair pages, and concurrent readers, writers and compaction on real
+files. The scanner test covers 65,536 pending entries in 1,024 byte-limited
+pages. Recovery checks all byte prefixes of a six-record log, per-byte
+corruption, conflicting geometry, missing header bytes and failed sync.
+The crash harness exits a child process without running destructors in 35
+operation and interruption combinations, including during relocation and
+truncation. It verifies data and slot ownership after reopening and writing
+again. These are process-crash tests with a live kernel page cache. They do
+not establish hardware power-loss guarantees.
+
+`cargo run --release --locked -p threefs-chunk --example chunk_bench -- 128 4096`
+measures allocation with durable put, copy-on-write replacement, relocation
+and warm buffered read. Each replacement forces one move back into the first
+group. The workload verifies bytes and versions after each move and after
+reopen. Timing includes sync calls on writes and CRC checks on reads.
 
 ## 2. Verification layers
 

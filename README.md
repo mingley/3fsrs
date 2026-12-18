@@ -6,10 +6,11 @@ upstream `vnext` architecture (CRAQ disaggregated storage, stateless POSIX
 metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
 and high-throughput FUSE/USRBIO I/O).
 
-**The RPC and simulation layer is available.** You can replay packet loss,
+**Local chunk storage and RPC are available.** You can replay packet loss,
 reordering, directed partitions and process restarts, or run the same typed
 echo over a multiplexed TCP connection. The protocol is specific to this Rust
-project. The storage, metadata and cluster daemons remain unimplemented.
+project. The local engine persists checksummed chunks, stages updates and replays its
+metadata log. The distributed storage, metadata and cluster daemons remain unimplemented.
 Run `threefs status` for per-crate progress and see the
 [evidence log](docs/EVIDENCE.md) for test coverage.
 
