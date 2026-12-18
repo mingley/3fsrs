@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "threefs-chunk"
 version = "0.0.1"
 dependencies = [
@@ -75,6 +87,8 @@ dependencies = [
 name = "threefs-proto"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "lz4_flex",
  "threefs-core",
 ]
 

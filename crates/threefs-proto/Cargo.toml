@@ -10,6 +10,8 @@ publish.workspace = true
 description = "Clean-room Rust-native RPC framing and service contracts for 3fsrs"
 
 [dependencies]
+bytes.workspace = true
+lz4_flex.workspace = true
 threefs-core.workspace = true
 
 [lints]

@@ -1,0 +1,174 @@
+use std::fmt::Debug;
+use std::task::{Context, Poll, Waker};
+
+use threefs_core::StatusCode;
+
+use super::*;
+
+fn round_trip<R>(request: R, response: R::Response)
+where
+    R: RpcRequest + Debug + PartialEq,
+    R::Response: Debug + PartialEq + Clone,
+{
+    let req = request.encode_request(42).unwrap();
+    let req = MessagePacket::decode(req.encode().unwrap()).unwrap();
+    assert_eq!(R::decode_request(&req).unwrap(), request);
+
+    let rsp = R::encode_response(&req, Ok(response.clone())).unwrap();
+    let rsp = MessagePacket::decode(rsp.encode().unwrap()).unwrap();
+    assert_eq!(R::decode_response(42, &rsp).unwrap(), response);
+    assert!(R::decode_response(43, &rsp).is_err());
+    assert!(R::decode_request(&rsp).is_err());
+    assert!(R::decode_response(42, &req).is_err());
+
+    for n in 0..req.payload.as_bytes().len() {
+        let short =
+            MessagePacket::request(R::SERVICE, R::METHOD_ID, 42, req.payload.bytes().slice(..n));
+        assert!(R::decode_request(&short).is_err());
+    }
+    for n in 0..rsp.payload.as_bytes().len() {
+        let short = req.response(rsp.payload.bytes().slice(..n));
+        assert!(R::decode_response(42, &short).is_err());
+    }
+}
+
+#[test]
+fn all_methods_round_trip_and_reject_each_truncation() {
+    round_trip(
+        GetRoutingInfo {
+            known_version: RoutingInfoVersion(3),
+        },
+        RoutingInfo {
+            version: RoutingInfoVersion(4),
+            snapshot: Bytes::from_static(b"cached"),
+        },
+    );
+    round_trip(
+        QueryChunk {
+            chain: ChainId(55),
+            chunk: ChunkId::new([0, 0xff, 1]),
+        },
+        ChunkMetadata {
+            chain_version: ChainVersion(5),
+            committed: ChunkVer(10),
+            updated: ChunkVer(11),
+            size: 1024,
+            crc32c: 0xaabb_ccdd,
+        },
+    );
+    round_trip(
+        Stat {
+            inode: InodeId(u64::MAX),
+        },
+        InodeStat {
+            size: 0,
+            mode: 0o644,
+            version: 123,
+        },
+    );
+    round_trip(
+        EcEcho {
+            message: Bytes::from_static(b"ping"),
+        },
+        EcEchoResponse {
+            message: Bytes::from_static(b"ping"),
+        },
+    );
+    round_trip(
+        GetDiskStatus {
+            node: NodeId(10),
+            disk_index: 3,
+        },
+        DiskStatus {
+            capacity_bytes: 1 << 40,
+            free_bytes: 1 << 30,
+            local_head_chains: 8,
+        },
+    );
+}
+
+#[test]
+fn query_schema_and_bounds() {
+    let query = QueryChunk {
+        chain: ChainId(0x0102_0304),
+        chunk: ChunkId::new([255, 254]),
+    };
+    let mut req = query.encode_request(5).unwrap();
+    assert_eq!(req.payload.as_bytes(), &[1, 1, 2, 3, 4, 0, 2, 255, 254]);
+    assert!(EcEcho::decode_request(&req).is_err());
+    req.header.method_id = 0xffff;
+    assert!(QueryChunk::decode_request(&req).is_err());
+
+    for len in [0, 65536] {
+        let request = QueryChunk {
+            chain: query.chain,
+            chunk: ChunkId::new(vec![0; len]),
+        };
+        assert!(request.encode_request(9).is_err());
+    }
+    for body in [
+        &[1, 0, 0, 0, 1, 0, 0][..],
+        &[1, 0, 0, 0, 1, 255, 255, 0],
+        &[1, 0, 0, 0, 1, 0, 1, 0, 0],
+    ] {
+        let invalid = MessagePacket::request(
+            ServiceId::Storage,
+            QueryChunk::METHOD_ID,
+            1,
+            Bytes::copy_from_slice(body),
+        );
+        assert!(QueryChunk::decode_request(&invalid).is_err());
+    }
+}
+
+#[test]
+fn opaque_fields_share_payload_and_check_version_and_size() {
+    let request = EcEcho {
+        message: Bytes::from_static(b"123"),
+    }
+    .encode_request(1)
+    .unwrap();
+    let echo = EcEcho::decode_request(&request).unwrap();
+    assert_eq!(
+        echo.message.as_ptr(),
+        request.payload.as_bytes()[5..].as_ptr()
+    );
+    let unknown = request.response(Bytes::from_static(&[2, 0, 0, 0, 0]));
+    assert_eq!(
+        EcEcho::decode_response(1, &unknown).unwrap_err().code(),
+        StatusCode::VersionMismatch
+    );
+    let huge = request.response(Bytes::from_static(&[1, 255, 255, 255, 255]));
+    assert!(EcEcho::decode_response(1, &huge).is_err());
+    let too_large = EcEcho {
+        message: Bytes::from(vec![0; crate::MAX_PAYLOAD_LEN - 4]),
+    };
+    assert!(too_large.encode_request(1).is_err());
+}
+
+#[test]
+fn dispatch_returns_correlated_service_error() {
+    struct Missing;
+    impl MetaService for Missing {
+        async fn stat(&self, request: Stat) -> Result<InodeStat> {
+            Err(ThreeFsError::new(
+                StatusCode::NotFound,
+                request.inode.to_string(),
+            ))
+        }
+    }
+
+    let request = Stat {
+        inode: InodeId(123),
+    }
+    .encode_request(4)
+    .unwrap();
+    let mut task = std::pin::pin!(Missing.dispatch(&request));
+    let Poll::Ready(reply) = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("stat unexpectedly suspended")
+    };
+    let reply = MessagePacket::decode(reply.unwrap().encode().unwrap()).unwrap();
+    let error = Stat::decode_response(4, &reply).unwrap_err();
+    assert_eq!(error.code(), StatusCode::NotFound);
+    assert_eq!(error.message(), "InodeId(123)");
+}

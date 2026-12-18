@@ -37,6 +37,16 @@ with standard vectors, an independent bit-by-bit implementation, unaligned
 slices, incremental updates and checksum combination at every split point.
 These checks cover only part of the upstream common suite.
 
+### Version 1 RPC
+
+`cargo test --locked -p threefs-proto --all-targets` checks the golden frame,
+truncation at every byte and single-bit corruption on both plain and compressed
+examples, checksummed malformed frames, and the 8 MiB limit. The fixed-seed
+test generates 4,096 round trips and exercises malformed compressed input after
+recomputing the CRCs. The typed service tests check request and response
+schemas, routing, correlation, dispatch and error propagation for one method
+per family. They do not exercise the actual storage or metadata daemons.
+
 ## 2. Verification layers
 
 1. **Unit & property tests**: pure algorithmic invariants (CRC32C vectors,

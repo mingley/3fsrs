@@ -1,54 +1,399 @@
-//! Clean-room Rust-native binary RPC framing and service contracts for `3fsrs`.
+//! Rust-native RPC envelope and service contracts. Version 1 uses network byte
+//! order. The 64-byte header is independent of Rust struct layout.
 //!
-//! Phase 1 will define the length-prefixed wire envelope, payload compression /
-//! pre-serialized `RawPayload` splicing, and versioned RPC schemas for `mgmtd`,
-//! `storage`, `meta`, `ec_worker`, and `gc_worker`.
+//! | Offset | Bytes | Field |
+//! |------:|------:|-------|
+//! | 0 | 4 | Byte count after this field |
+//! | 4 | 4 | Magic `3FRS` |
+//! | 8 | 2 | Protocol major, minor (one byte each) |
+//! | 10 | 2 | Flags (bit 0 response, bit 1 LZ4 block) |
+//! | 12 | 8 | Service, method, status (0 success), reserved (0), each u16 |
+//! | 20 | 8 | Request ID |
+//! | 28 | 8 | Deadline in microseconds (0 absent) |
+//! | 36 | 8 | Trace ID |
+//! | 44 | 8 | Client timestamp in microseconds |
+//! | 52 | 4 | Decoded payload length |
+//! | 56 | 4 | CRC32C of the payload as transmitted |
+//! | 60 | 4 | CRC32C of the preceding 60 bytes, including the payload CRC |
+//!
+//! A fixed header lets a sender change correlation fields while reusing a
+//! snapshot's serialized bytes, compression and checksum. Both checksums detect
+//! accidental corruption only. Authentication belongs to a secure transport.
 
-use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
+pub mod services;
 
-/// Protocol magic and version placeholder for the Rust-native RPC framing.
-pub const PROTOCOL_MAJOR_VERSION: u8 = 0;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use threefs_core::{ImplementationState, Result, StatusCode, SubsystemInfo, ThreeFsError, crc32c};
+
+const MAGIC: &[u8; 4] = b"3FRS";
+pub const PROTOCOL_MAJOR_VERSION: u8 = 1;
+pub const PROTOCOL_MINOR_VERSION: u8 = 0;
+pub const HEADER_LEN: usize = 64;
+/// Individual RPCs are bounded on **both** sides of compression. Larger data
+/// transfers must be split or use a separate bulk transfer mechanism.
+pub const MAX_PAYLOAD_LEN: usize = 8 * 1024 * 1024;
+/// Total encoded length, including the four-byte length prefix.
+pub const MAX_FRAME_LEN: usize = HEADER_LEN + MAX_PAYLOAD_LEN;
+const MAX_DIAGNOSTIC_LEN: usize = 4096;
+const RESPONSE: u16 = 1;
+const LZ4: u16 = 2;
+
+fn invalid(reason: &'static str) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::InvalidArgument, reason)
+}
 
 /// Logical RPC service identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum ServiceId {
-    /// Cluster management daemon (`threefs-mgmtd`).
     Mgmtd = 1,
-    /// Stateless POSIX metadata service (`threefs-meta`).
     Meta = 2,
-    /// CRAQ storage server (`threefs-storage`).
     Storage = 3,
-    /// Background erasure-coding worker (`threefs-ec`).
     EcWorker = 4,
-    /// Background chain GC worker (`threefs-gc`).
     GcWorker = 5,
 }
 
-/// Placeholder encoder entrypoint; fails explicitly until Phase 1.
-pub fn encode_frame(_service: ServiceId, _method_id: u16, _payload: &[u8]) -> Result<Vec<u8>> {
-    Err(ThreeFsError::unimplemented("threefs_proto::encode_frame"))
+impl TryFrom<u16> for ServiceId {
+    type Error = ThreeFsError;
+
+    fn try_from(id: u16) -> Result<Self> {
+        match id {
+            1 => Ok(Self::Mgmtd),
+            2 => Ok(Self::Meta),
+            3 => Ok(Self::Storage),
+            4 => Ok(Self::EcWorker),
+            5 => Ok(Self::GcWorker),
+            _ => Err(invalid("unknown RPC service")),
+        }
+    }
 }
 
-/// Returns subsystem metadata for `threefs-proto`.
+/// Application-visible fields. Version, compression flags, lengths and CRCs
+/// are derived from the codec and immutable payload, never supplied by callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageHeader {
+    pub service: ServiceId,
+    pub method_id: u16,
+    pub request_id: u64,
+    pub is_response: bool,
+    /// Only error responses carry a status. Their payload is a UTF-8 diagnostic.
+    pub status: Option<StatusCode>,
+    /// Absolute time on the agreed RPC clock. Zero disables deadline checking.
+    pub deadline_micros: u64,
+    /// Opaque caller-supplied trace context, echoed in responses.
+    pub trace_id: u64,
+    /// Optional client timestamp, on the same clock as the deadline.
+    pub trace_micros: u64,
+}
+
+impl MessageHeader {
+    #[must_use]
+    pub fn is_expired(&self, now_micros: u64) -> bool {
+        self.deadline_micros != 0 && now_micros >= self.deadline_micros
+    }
+
+    #[must_use]
+    pub fn is_response_to(&self, request: &Self) -> bool {
+        self.is_response
+            && !request.is_response
+            && *self
+                == Self {
+                    is_response: true,
+                    status: self.status,
+                    ..*request
+                }
+    }
+
+    fn validate(&self, decoded_len: usize) -> Result<()> {
+        if decoded_len > MAX_PAYLOAD_LEN {
+            return Err(invalid("RPC payload exceeds size limit"));
+        }
+        if self.status.is_some() && (!self.is_response || decoded_len > MAX_DIAGNOSTIC_LEN) {
+            return Err(invalid("invalid RPC error envelope"));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable serialized content. Cloning shares the logical bytes and optional
+/// compressed bytes. Neither a new request ID nor a new deadline requires
+/// re-checksumming the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawPayload {
+    plain: Bytes,
+    compressed: Option<Bytes>,
+    wire_crc: u32,
+}
+
+impl<T: Into<Bytes>> From<T> for RawPayload {
+    fn from(value: T) -> Self {
+        let plain = value.into();
+        Self {
+            wire_crc: crc32c(&plain),
+            plain,
+            compressed: None,
+        }
+    }
+}
+
+impl RawPayload {
+    /// Prepare a reusable LZ4 block. Keep the original representation if the
+    /// compressed block would not save any bytes.
+    pub fn compressed(value: impl Into<Bytes>) -> Result<Self> {
+        let plain = value.into();
+        if plain.len() > MAX_PAYLOAD_LEN {
+            return Err(invalid("RPC payload exceeds size limit"));
+        }
+        let compressed = lz4_flex::block::compress(&plain);
+        if compressed.len() >= plain.len() {
+            return Ok(Self::from(plain));
+        }
+        Ok(Self {
+            wire_crc: crc32c(&compressed),
+            plain,
+            compressed: Some(compressed.into()),
+        })
+    }
+
+    #[must_use]
+    pub fn is_compressed(&self) -> bool {
+        self.compressed.is_some()
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> &Bytes {
+        &self.plain
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.plain
+    }
+
+    fn wire_bytes(&self) -> &[u8] {
+        self.compressed.as_ref().unwrap_or(&self.plain)
+    }
+
+    fn decode(wire: Bytes, compressed: bool, len: usize, wire_crc: u32) -> Result<Self> {
+        if crc32c(&wire) != wire_crc {
+            return Err(ThreeFsError::new(
+                StatusCode::ChecksumMismatch,
+                "RPC payload CRC32C mismatch",
+            ));
+        }
+        if !compressed {
+            if len != wire.len() {
+                return Err(invalid("incorrect uncompressed RPC length"));
+            }
+            return Ok(Self {
+                plain: wire,
+                compressed: None,
+                wire_crc,
+            });
+        }
+        // Version 1 only sends beneficial compression. Reject impossible LZ4
+        // ratios before allocating (a match-length byte adds at most 255).
+        if len <= wire.len() || len > wire.len() * 255 {
+            return Err(invalid("invalid RPC compression lengths"));
+        }
+        let mut plain = vec![0; len];
+        let written = lz4_flex::block::decompress_into(&wire, &mut plain)
+            .map_err(|_| invalid("malformed LZ4 payload"))?;
+        if written != len {
+            return Err(invalid("incorrect decompressed RPC length"));
+        }
+        Ok(Self {
+            plain: plain.into(),
+            compressed: Some(wire),
+            wire_crc,
+        })
+    }
+}
+
+/// One complete RPC request or response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessagePacket {
+    pub header: MessageHeader,
+    pub payload: RawPayload,
+}
+
+impl MessagePacket {
+    pub fn request(
+        service: ServiceId,
+        method_id: u16,
+        request_id: u64,
+        payload: impl Into<RawPayload>,
+    ) -> Self {
+        Self {
+            header: MessageHeader {
+                service,
+                method_id,
+                request_id,
+                is_response: false,
+                status: None,
+                deadline_micros: 0,
+                trace_id: 0,
+                trace_micros: 0,
+            },
+            payload: payload.into(),
+        }
+    }
+
+    /// Echo the correlation and timing fields from the original request.
+    #[must_use]
+    pub fn response(&self, payload: impl Into<RawPayload>) -> Self {
+        Self {
+            header: MessageHeader {
+                is_response: true,
+                status: None,
+                ..self.header
+            },
+            payload: payload.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn error_response(&self, error: &ThreeFsError) -> Self {
+        let message = error.message();
+        let cut = message.floor_char_boundary(MAX_DIAGNOSTIC_LEN);
+        let mut response = self.response(Bytes::copy_from_slice(&message.as_bytes()[..cut]));
+        response.header.status = Some(error.code());
+        response
+    }
+
+    /// Turn an error reply back into a structured error after correlation.
+    pub fn into_result(self) -> Result<Self> {
+        match self.header.status {
+            None => Ok(self),
+            Some(code) => Err(ThreeFsError::new(code, self.diagnostic()?)),
+        }
+    }
+
+    fn diagnostic(&self) -> Result<&str> {
+        std::str::from_utf8(self.payload.as_bytes())
+            .map_err(|_| invalid("non-UTF-8 RPC error message"))
+    }
+
+    /// Encode only the fixed-size header. The second slice can be passed
+    /// directly to a vectored writer, even for cached compressed snapshots.
+    pub fn encode_parts(&self) -> Result<([u8; HEADER_LEN], &[u8])> {
+        let h = self.header;
+        let wire = self.payload.wire_bytes();
+        let len = self.payload.as_bytes().len();
+        h.validate(len)?;
+        if h.status.is_some() {
+            self.diagnostic()?;
+        }
+        let mut header = [0; HEADER_LEN];
+        let mut out = &mut header[..];
+        out.put_u32((HEADER_LEN - 4 + wire.len()) as u32);
+        out.put_slice(MAGIC);
+        out.put_u8(PROTOCOL_MAJOR_VERSION);
+        out.put_u8(PROTOCOL_MINOR_VERSION);
+        let mut flags = if h.is_response { RESPONSE } else { 0 };
+        if self.payload.is_compressed() {
+            flags |= LZ4;
+        }
+        out.put_u16(flags);
+        out.put_u16(h.service as u16);
+        out.put_u16(h.method_id);
+        out.put_u16(h.status.map_or(0, u16::from));
+        out.put_u16(0);
+        out.put_u64(h.request_id);
+        out.put_u64(h.deadline_micros);
+        out.put_u64(h.trace_id);
+        out.put_u64(h.trace_micros);
+        out.put_u32(len as u32);
+        out.put_u32(self.payload.wire_crc);
+        let checksum = crc32c(&header[..HEADER_LEN - 4]);
+        header[HEADER_LEN - 4..].copy_from_slice(&checksum.to_be_bytes());
+        Ok((header, wire))
+    }
+
+    /// Coalesce a packet for transports requiring a contiguous frame.
+    pub fn encode(&self) -> Result<Bytes> {
+        let (header, body) = self.encode_parts()?;
+        let mut frame = BytesMut::with_capacity(HEADER_LEN + body.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(body);
+        Ok(frame.freeze())
+    }
+
+    /// Decode exactly one length-prefixed frame. The header is checked before
+    /// decompression. An uncompressed payload borrows the frame's allocation.
+    pub fn decode(frame: Bytes) -> Result<Self> {
+        if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
+            return Err(invalid("RPC frame outside length limits"));
+        }
+        let mut input = &frame[..HEADER_LEN];
+        if input.get_u32() as usize != frame.len() - 4
+            || input.get_u32() != u32::from_be_bytes(*MAGIC)
+        {
+            return Err(invalid("invalid RPC length or magic"));
+        }
+        if input.get_u8() != PROTOCOL_MAJOR_VERSION || input.get_u8() != PROTOCOL_MINOR_VERSION {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "unsupported RPC protocol version",
+            ));
+        }
+        let flags = input.get_u16();
+        let service = ServiceId::try_from(input.get_u16())?;
+        let method_id = input.get_u16();
+        let status = match input.get_u16() {
+            0 => None,
+            code => Some(StatusCode::try_from(code)?),
+        };
+        if flags & !(RESPONSE | LZ4) != 0 || input.get_u16() != 0 {
+            return Err(invalid("unsupported RPC flags or reserved bits"));
+        }
+        let header = MessageHeader {
+            service,
+            method_id,
+            is_response: flags & RESPONSE != 0,
+            status,
+            request_id: input.get_u64(),
+            deadline_micros: input.get_u64(),
+            trace_id: input.get_u64(),
+            trace_micros: input.get_u64(),
+        };
+        let len = input.get_u32() as usize;
+        let wire_crc = input.get_u32();
+        if input.get_u32() != crc32c(&frame[..HEADER_LEN - 4]) {
+            return Err(ThreeFsError::new(
+                StatusCode::ChecksumMismatch,
+                "RPC header CRC32C mismatch",
+            ));
+        }
+        header.validate(len)?;
+        let payload =
+            RawPayload::decode(frame.slice(HEADER_LEN..), flags & LZ4 != 0, len, wire_crc)?;
+        let packet = Self { header, payload };
+        if status.is_some() {
+            packet.diagnostic()?;
+        }
+        Ok(packet)
+    }
+}
+
+/// Encode a one-off request with the default correlation ID (0).
+pub fn encode_frame(service: ServiceId, method_id: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(invalid("RPC payload exceeds size limit"));
+    }
+    Ok(
+        MessagePacket::request(service, method_id, 0, Bytes::copy_from_slice(payload))
+            .encode()?
+            .into(),
+    )
+}
+
 #[must_use]
 pub const fn subsystem_info() -> SubsystemInfo {
     SubsystemInfo {
         crate_name: "threefs-proto",
         upstream_path: "src/common/serde, src/fbs/*",
         target_phase: "Phase 1",
-        state: ImplementationState::BootstrapStub,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use threefs_core::StatusCode;
-
-    #[test]
-    fn encode_frame_is_explicitly_unimplemented() {
-        let err = encode_frame(ServiceId::Storage, 1, &[]).unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
+        state: ImplementationState::Implemented,
     }
 }
