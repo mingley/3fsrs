@@ -30,6 +30,13 @@ Status vocabulary: `pass`, `fail`, `unimplemented`, `blocked`, `not_run`.
 Never collapse `unimplemented` or `blocked` suites into passes or delete rows
 from this table.
 
+### Core primitives
+
+`cargo test --locked -p threefs-core` covers the portable CRC32C implementation
+with standard vectors, an independent bit-by-bit implementation, unaligned
+slices, incremental updates and checksum combination at every split point.
+These checks cover only part of the upstream common suite.
+
 ## 2. Verification layers
 
 1. **Unit & property tests**: pure algorithmic invariants (CRC32C vectors,

@@ -6,12 +6,11 @@ upstream `vnext` architecture (CRAQ disaggregated storage, stateless POSIX
 metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
 and high-throughput FUSE/USRBIO I/O).
 
-**Current state: specification, porting plans, and workspace bootstrap only.**
-No networking, chunk storage, CRAQ replication, metadata transactions, erasure
-coding, KVCache, BlobKV, GC worker, or FUSE/USRBIO runtime is implemented yet.
-Every unimplemented subsystem explicitly returns `StatusCode::Unimplemented`,
-and the bootstrap CLI rejects daemon/data commands with a non-zero exit code.
-Passing bootstrap CI makes no claim about 3FS functional parity or performance.
+**Phase 1 is underway.** The core library provides strong identifiers, user
+identities, storage feature flags, stable error codes and portable CRC32C.
+Run `threefs status` for per-crate progress. Storage, metadata and the cluster
+daemons are still unimplemented. Their CLI commands fail explicitly. See
+[the evidence log](docs/EVIDENCE.md) for what has been tested.
 
 ## Documentation
 
@@ -45,9 +44,8 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 
 ## Local setup
 
-Rust **1.100.1** (edition 2024) is pinned in `rust-toolchain.toml`. The Phase 0
-workspace has zero third-party Cargo dependencies and builds cleanly on macOS
-and Linux.
+Rust **1.100.1** (edition 2024) is pinned in `rust-toolchain.toml`. The workspace
+targets Linux and macOS. Use the committed lockfile for reproducible builds.
 
 ```sh
 git clone https://github.com/mingley/3fsrs.git

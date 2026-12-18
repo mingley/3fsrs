@@ -1,6 +1,6 @@
 //! Bootstrap CLI and daemon entrypoint for `3fsrs`.
 //!
-//! In Phase 0, `threefs` reports version, usage, and honest subsystem status,
+//! `threefs` reports version, usage, and honest subsystem status,
 //! and explicitly rejects unimplemented daemon or client operations with a
 //! non-zero exit code.
 
@@ -59,13 +59,13 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
         Some("-V" | "--version") => {
             let _ = writeln!(
                 stdout,
-                "threefs {VERSION} (3fsrs bootstrap; upstream deepseek-ai/3FS {UPSTREAM_BRANCH}@{})",
+                "threefs {VERSION} (3fsrs; upstream deepseek-ai/3FS {UPSTREAM_BRANCH}@{})",
                 &UPSTREAM_COMMIT[..10]
             );
             0
         }
         Some("status") => {
-            let _ = writeln!(stdout, "3fsrs {VERSION} — Phase 0 workspace bootstrap");
+            let _ = writeln!(stdout, "3fsrs {VERSION} — workspace status");
             let _ = writeln!(
                 stdout,
                 "Upstream reference: deepseek-ai/3FS {UPSTREAM_BRANCH}@{UPSTREAM_COMMIT}"
@@ -154,18 +154,19 @@ mod tests {
     }
 
     #[test]
-    fn status_lists_all_subsystems_as_bootstrap_stubs() {
+    fn status_reports_each_subsystems_actual_state() {
         let (code, out, err) = run(&["status"]);
         assert_eq!(code, 0);
         assert!(err.is_empty());
         assert!(out.contains(UPSTREAM_COMMIT));
         for info in all_subsystems() {
-            assert!(
-                out.contains(info.crate_name),
-                "missing crate {}",
-                info.crate_name
-            );
-            assert!(out.contains("unimplemented (bootstrap stub)"));
+            let row = out
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some(info.crate_name))
+                .expect("missing subsystem");
+            assert!(row.contains(&info.state.to_string()), "{row}");
+            assert!(row.contains(info.target_phase), "{row}");
+            assert!(row.ends_with(info.upstream_path), "{row}");
         }
     }
 
