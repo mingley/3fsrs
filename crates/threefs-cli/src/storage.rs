@@ -1,12 +1,13 @@
 //! Run one operation on a persistent three-replica chain over loopback TCP.
 
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::str::FromStr;
 
 use threefs_core::{
-    ChannelId, ChannelSeqNum, ChunkId, ClientId, FeatureFlags, NodeId, Result, StatusCode,
-    ThreeFsError,
+    ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, FeatureFlags, NodeId, Result,
+    StatusCode, ThreeFsError,
 };
 use threefs_storage::{LocalChain, MAX_KEY, MAX_VALUE, Mutation, RequestId};
 use tokio::runtime::Builder;
@@ -20,12 +21,17 @@ Usage: threefs storage write DIR KEY CLIENT CHANNEL SEQUENCE OFFSET < file
        threefs storage verify DIR
        threefs storage recover DIR KEY
        threefs storage resync DIR NODE
+       threefs storage route DIR
+       threefs storage rotate DIR EXPECTED_EPOCH
 
 Write initializes an empty local chain. Offsets and sizes are in bytes.
 Use unsigned decimal client, channel and sequence numbers. Increase the
 sequence for each mutation on a key and channel. Retry with identical inputs.
 Opening a complete cluster first finishes pending writes.
-Read from node 1, 2 or 3. Resync repairs node 1 or 2 from the tail (3).";
+Read from node 1, 2 or 3. Resync repairs the head or middle from the tail.
+Route prints the current epoch and node order. Rotate moves the head to the
+tail and increments the epoch only if EXPECTED_EPOCH matches. After a lost
+reply, check the route before requesting another rotation.";
 
 enum Operation {
     Update(ChunkId, RequestId, Mutation),
@@ -33,6 +39,8 @@ enum Operation {
     Verify,
     Recover(ChunkId),
     Resync(NodeId),
+    Route,
+    Rotate(ChainVersion),
 }
 
 fn invalid(reason: &str) -> ThreeFsError {
@@ -60,10 +68,10 @@ fn size(value: &str) -> Result<u32> {
     Ok(n)
 }
 
-fn node(value: &str, last: u32) -> Result<NodeId> {
+fn node(value: &str) -> Result<NodeId> {
     let n = number(value, "NODE")?;
-    if !(1..=last).contains(&n) {
-        return Err(invalid(&format!("expected NODE in 1..={last}")));
+    if !(1..=3).contains(&n) {
+        return Err(invalid("expected NODE in 1..=3"));
     }
     Ok(NodeId(n))
 }
@@ -72,10 +80,15 @@ fn node(value: &str, last: u32) -> Result<NodeId> {
 // any replica. Even a read can trigger recovery when a store is opened.
 fn parse(op: &str, args: &[String], input: impl Read) -> Result<Operation> {
     match (op, args) {
-        ("read", [id, at]) => Ok(Operation::Read(key(id)?, node(at, 3)?)),
+        ("read", [id, at]) => Ok(Operation::Read(key(id)?, node(at)?)),
         ("verify", []) => Ok(Operation::Verify),
         ("recover", [id]) => Ok(Operation::Recover(key(id)?)),
-        ("resync", [at]) => Ok(Operation::Resync(node(at, 2)?)),
+        ("resync", [at]) => Ok(Operation::Resync(node(at)?)),
+        ("route", []) => Ok(Operation::Route),
+        ("rotate", [expected]) => {
+            let epoch: NonZeroU32 = number(expected, "EXPECTED_EPOCH")?;
+            Ok(Operation::Rotate(ChainVersion(epoch.get())))
+        }
         ("write" | "truncate" | "extend" | "remove", [id, client, channel, seq, rest @ ..]) => {
             let id = key(id)?;
             let request = RequestId {
@@ -173,6 +186,23 @@ fn run_with_input(args: &[String], input: impl Read, stdout: &mut impl Write) ->
                 let count = LocalChain::resync(root, node).await?;
                 writeln!(stdout, "installed={count}")?;
             }
+            Operation::Route | Operation::Rotate(_) => {
+                let mut local = LocalChain::open(root).await?;
+                let route = if let Operation::Rotate(expected) = operation {
+                    local.rotate(expected).await?
+                } else {
+                    local.route()
+                };
+                let [head, middle, tail] = route.peers;
+                writeln!(
+                    stdout,
+                    "epoch={} head={} middle={} tail={}",
+                    route.epoch.get(),
+                    head.get(),
+                    middle.get(),
+                    tail.get()
+                )?;
+            }
         }
         stdout.flush()?;
         Ok(())
@@ -191,7 +221,13 @@ mod tests {
         for (command, code) in [
             ("read key 0", StatusCode::InvalidArgument),
             ("read key 4", StatusCode::InvalidArgument),
-            ("resync 3", StatusCode::InvalidArgument),
+            ("resync 4", StatusCode::InvalidArgument),
+            ("rotate", StatusCode::InvalidArgument),
+            ("rotate 0", StatusCode::InvalidArgument),
+            ("rotate -1", StatusCode::InvalidArgument),
+            ("rotate 4294967296", StatusCode::InvalidArgument),
+            ("rotate 1 2", StatusCode::InvalidArgument),
+            ("route 1", StatusCode::InvalidArgument),
             ("write key bad 1 1 0", StatusCode::InvalidArgument),
             ("write key 1 65536 1 0", StatusCode::InvalidArgument),
             ("write key 1 0 -1 0", StatusCode::InvalidArgument),
@@ -204,6 +240,9 @@ mod tests {
             ("remove key 1 0 1", StatusCode::NotFound),
             ("recover key", StatusCode::NotFound),
             ("resync 1", StatusCode::NotFound),
+            ("resync 3", StatusCode::NotFound),
+            ("route", StatusCode::NotFound),
+            ("rotate 1", StatusCode::NotFound),
         ] {
             let mut args: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
             args.insert(1, dir.to_owned());

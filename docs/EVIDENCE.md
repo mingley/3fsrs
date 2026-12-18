@@ -143,6 +143,23 @@ for request and reply counts and payload bytes for a complete sweep. The
 benchmark uses three disk-backed simulated nodes and checks every repaired
 image, including the receipt table.
 
+### Local epoch transitions
+
+Run `cargo test --locked -p threefs-storage -p threefs-cli --test rotation`
+for local rotation, including duplicate sequence numbers across a return to
+the same order, disk swaps, replay in a new order, changing the repair source
+and reopening after a failed scrub. A full cycle returns to the same order
+with a higher epoch. An older disk with that same role is still rejected.
+
+Run `cargo test --locked -p threefs-storage --lib` for the session and route
+tests. One pauses an admitted tail publication, cancels the waiting caller,
+queues a retirement and delivers a late read. It checks that the detached
+task finishes, the late read fails, and the same write survives a rotation
+and retry. The route tests interrupt 16 initializations, 15 rotations and
+15 replacements around file sync, rename and directory sync. The injected
+errors exercise recovery from surviving files. Simultaneous host loss and
+filesystem rollback remain outside this evidence.
+
 ### Local cluster process interruption
 
 Run the optional [restart test](../scripts/check_chain_restart.py) on Linux

@@ -1,11 +1,13 @@
-//! Fixed-epoch chain replication over the same RPCs in simulation and TCP.
+//! Epoch-fenced chain replication over the same RPCs in simulation and TCP.
 //! A trusted coordinator serializes each key. Each replica owns a dedicated
-//! chunk store. Membership changes and failover require external fencing.
+//! chunk store. Local rotation requires one exclusive store authority.
 
 mod chain;
 mod local;
 mod qos;
 mod replica;
+mod route;
+mod session;
 mod value;
 mod wire;
 
@@ -13,6 +15,7 @@ pub use chain::Chain;
 pub use local::LocalChain;
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;
+pub use route::LocalRoute;
 pub use value::{MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId};
 pub use wire::MAX_KEY;
 

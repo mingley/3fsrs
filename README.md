@@ -7,7 +7,7 @@ metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
 and high-throughput FUSE/USRBIO I/O).
 
 **You can run three disk-backed replicas over TCP or deterministic simulation.**
-The [fixed-epoch chain](docs/ARCHITECTURE.md#8-fixed-epoch-replication)
+The [local chain](docs/RECONFIGURATION.md) rotates three healthy replicas and
 supports recoverable writes, reads from any serving member, durable retries,
 checksums and repair. The CLI also exposes a local chunk store and a routing
 service. Run `cargo test --locked -p threefs-storage` to exercise lost replies,
@@ -22,6 +22,7 @@ Run `threefs status` for per-crate progress and see the
 | --- | --- |
 | [Specification](docs/SPEC.md) | Scope, clean-room Rust rules, consistency invariants, portability matrix, performance gates |
 | [Architecture](docs/ARCHITECTURE.md) | Upstream `3FS` (`vnext`) to `threefs-*` crate mapping, data flows, and Rust design boundaries |
+| [Role changes and recovery](docs/RECONFIGURATION.md) | Safety argument, upstream comparison and limits of local authority |
 | [Systems research and experiments](docs/RESEARCH.md) | Consistency, replication repair, load control and prefix-cache trace replay |
 | [Repair scans](docs/REPAIR_EXPERIMENT.md) and [dirty reads](docs/DIRTY_READ_EXPERIMENT.md) | Local experiments, pinned inputs, controls and raw measurements |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
@@ -96,8 +97,29 @@ resulting version.
 For a missing head or middle on an otherwise clean chain, use
 `storage resync DIR NODE`. A persistent repair marker blocks normal use until
 the repair and a full scrub succeed. Losing the tail needs operator recovery.
-This is a local development cluster. It provides no independent failure
-domains, membership changes or POSIX mount.
+The cluster runs on one host. Independent failover and POSIX mounts are
+still planned.
+
+### Rotate three healthy replicas
+
+Continue with the cluster above. Rotation requires every disk and temporarily
+pauses serving. The expected epoch prevents a retried command from changing
+the order twice.
+
+```sh
+"$bin" storage route "$cluster"       # epoch=1 head=1 middle=2 tail=3
+"$bin" storage rotate "$cluster" 1    # epoch=2 head=2 middle=3 tail=1
+"$bin" storage read "$cluster" model 3
+"$bin" storage verify "$cluster"
+```
+
+If a reply is lost, inspect the route before rotating again. The new tail
+is node 1, so only nodes 2 and 3 can be rebuilt by resync at epoch 2.
+
+**Store upgrade.** The first open of a legacy local chain writes identity
+records and advances the format marker. Older CLIs will refuse the upgraded
+directory. Keep a consistent offline copy first if you need to use the old
+binary. Single-disk `threefs chunk` stores are unaffected.
 
 ### Try the local chunk store
 

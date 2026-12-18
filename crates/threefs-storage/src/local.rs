@@ -5,19 +5,19 @@
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use threefs_chunk::{ChunkEngine, EngineConfig};
-use threefs_core::{ChainId, ChainVersion, NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{TcpMesh, TcpServer};
+use threefs_core::{ChainVersion, NodeId, Result, StatusCode, ThreeFsError};
+use threefs_net::TcpMesh;
 
-use crate::{Chain, Replica};
+use crate::session::{Disks, Session};
+use crate::{Chain, LocalRoute};
 
 const PEERS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
-const CHAIN: ChainId = ChainId(1);
-const EPOCH: ChainVersion = ChainVersion(1);
 const FORMAT: &[u8] = b"3fsrs-local-chain-v1\n";
+const ROUTED_FORMAT: &[u8] = b"3fsrs-local-chain-v2\n";
 const GEOMETRY: EngineConfig = EngineConfig {
     slot_size: 1 << 20,
     groups: 16,
@@ -69,10 +69,10 @@ fn acquire(root: &Path, repair: Option<NodeId>) -> Result<(Guard, bool)> {
     if fresh {
         lock.write_all(FORMAT)?;
         lock.sync_all()?;
-    } else if fs::read(&path)? != FORMAT {
+    } else if !matches!(fs::read(&path)?.as_slice(), FORMAT | ROUTED_FORMAT) {
         return Err(invalid("unknown local chain format"));
     }
-    for node in &PEERS[..2] {
+    for node in &PEERS {
         let marker = root.join(format!("repair-{}", node.get()));
         if marker.try_exists()? && (regular(&marker)? != 0 || Some(*node) != repair) {
             return Err(ThreeFsError::new(
@@ -108,8 +108,10 @@ fn check_disk(dir: &Path, create: bool) -> Result<()> {
 /// A loopback cluster with a single writer coordinator. Do not modify the
 /// replica directories outside this API or share them across machines.
 pub struct LocalChain {
-    chain: Chain<TcpMesh>,
-    _servers: Vec<TcpServer>,
+    session: Session,
+    disks: Disks,
+    root: PathBuf,
+    route: LocalRoute,
     _guard: Guard,
 }
 
@@ -121,18 +123,48 @@ impl LocalChain {
     }
 
     pub fn chain(&self) -> &Chain<TcpMesh> {
-        &self.chain
+        &self.session.chain
+    }
+
+    /// Last installed routing order on this local handle.
+    pub fn route(&self) -> LocalRoute {
+        self.route
+    }
+
+    /// Rotate the head to the tail using an expected-epoch compare and swap.
+    /// All three disks must be present. Once draining begins, an interrupted
+    /// or failed transition requires reopening the chain before serving.
+    pub async fn rotate(&mut self, expected: ChainVersion) -> Result<LocalRoute> {
+        if self.route.epoch != expected || expected.get() == u32::MAX {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "stale or exhausted rotation epoch",
+            ));
+        }
+        // An exclusive borrow alone cannot drain detached blocking tasks.
+        // Permanently retire the old gate, then recover using new, private
+        // endpoints in the old order. No client can issue calls through them.
+        self.session.retire().await?;
+        let recovery = Session::start(&self.disks, self.route).await?;
+        replay(&self.disks, self.route, &recovery.chain).await?;
+        recovery.chain.verify().await?;
+        recovery.retire().await?;
+        // Keep the root lock and all extent locks through the durable
+        // decision. If binding the new session fails, reopen from that record.
+        self.route = self.route.rotate(&self.root, expected)?;
+        self.session = Session::start(&self.disks, self.route).await?;
+        Ok(self.route)
     }
 
     /// Rebuild one non-tail member. Persist the admission barrier until a
     /// full scrub succeeds. The caller cannot issue reads during this step.
     pub async fn resync(root: &Path, node: NodeId) -> Result<usize> {
-        if !PEERS[..2].contains(&node) {
+        if !PEERS.contains(&node) {
             return Err(invalid("expected a non-tail replica"));
         }
         let local = Self::start(root, Some(node)).await?;
-        let count = local.chain.resync(node).await?;
-        local.chain.verify().await?;
+        let count = local.chain().resync(node).await?;
+        local.chain().verify().await?;
         fs::remove_file(root.join(format!("repair-{}", node.get())))?;
         File::open(root)?.sync_all()?;
         Ok(count)
@@ -140,6 +172,11 @@ impl LocalChain {
 
     async fn start(root: &Path, repair: Option<NodeId>) -> Result<Self> {
         let (guard, fresh) = acquire(root, repair)?;
+        if let Some(target) = repair
+            && target == LocalRoute::tail(root)?
+        {
+            return Err(invalid("cannot replace the current tail"));
+        }
         for node in PEERS {
             check_disk(
                 &root.join(node.get().to_string()),
@@ -148,7 +185,7 @@ impl LocalChain {
         }
         // Open surviving members first. Check for outstanding intents before
         // creating a replacement or marking a complete cluster as offline.
-        let mut disks = Vec::new();
+        let mut disks = Disks::new();
         for node in PEERS.into_iter().filter(|node| repair != Some(*node)) {
             let disk = ChunkEngine::open_with_config(&root.join(node.get().to_string()), GEOMETRY)?;
             if repair.is_some() && !disk.handle_uncommitted_chunks(&[]).is_empty() {
@@ -157,7 +194,7 @@ impl LocalChain {
                     "recover pending updates before resync",
                 ));
             }
-            disks.push((node, disk));
+            disks.insert(node, Arc::new(disk));
         }
         if let Some(node) = repair {
             let dir = root.join(node.get().to_string());
@@ -177,59 +214,47 @@ impl LocalChain {
             if !marker.try_exists()? {
                 File::create_new(&marker)?.sync_all()?;
             }
-            disks.push((node, disk));
+            disks.insert(node, Arc::new(disk));
         }
         if fresh || repair.is_some() {
             File::open(root)?.sync_all()?;
         }
 
-        // All three files are locked before discovery. Scan the pending
-        // indexes only. At most 4,096 slots exist per local store. A reverse
-        // commit may have cleaned the middle already, never the head first.
-        let mut intents = std::collections::BTreeMap::new();
+        let route = LocalRoute::load(root, repair)?;
+        let session = Session::start(&disks, route).await?;
         if repair.is_none() {
-            for (node, disk) in &disks {
-                for entry in disk.handle_uncommitted_chunks(&[]) {
-                    let signature = (entry.version, entry.len, entry.checksum);
-                    if *node == PEERS[0] {
-                        intents.insert(entry.id, signature);
-                    } else if *node == PEERS[2] || intents.get(&entry.id) != Some(&signature) {
-                        return Err(ThreeFsError::new(
-                            StatusCode::TransactionConflict,
-                            "pending record outside a valid replication prefix",
-                        ));
-                    }
-                }
-            }
-        }
-
-        let mut servers = Vec::new();
-        let mut endpoints = Vec::new();
-        for (node, disk) in disks {
-            let replica = Arc::new(Replica::new(Arc::new(disk), CHAIN, EPOCH, node == PEERS[2]));
-            let (endpoint, server) = TcpServer::pair(NodeId(4), node, move |packet| {
-                let replica = Arc::clone(&replica);
-                async move {
-                    tokio::task::spawn_blocking(move || replica.handle(packet))
-                        .await
-                        .map_err(|_| {
-                            ThreeFsError::new(StatusCode::Internal, "replica task aborted")
-                        })?
-                }
-            })
-            .await?;
-            endpoints.push(endpoint);
-            servers.push(server);
-        }
-        let mesh = TcpMesh::from_connections(endpoints)?;
-        let chain = Chain::new(CHAIN, EPOCH, PEERS.to_vec(), mesh)?;
-        for id in intents.keys() {
-            chain.recover(id).await?;
+            replay(&disks, route, &session.chain).await?;
         }
         Ok(Self {
-            chain,
-            _servers: servers,
+            session,
+            route,
+            disks,
+            root: root.canonicalize()?,
             _guard: guard,
         })
     }
+}
+
+/// Check the prefix before changing anything. A dirty middle can only be
+/// explained by a matching head intent, regardless of numeric node order.
+/// At most 4,096 slots exist per store. Only metadata is materialized here.
+async fn replay(disks: &Disks, route: LocalRoute, chain: &Chain<TcpMesh>) -> Result<()> {
+    let mut intents = std::collections::BTreeMap::new();
+    for node in route.peers {
+        for entry in disks[&node].handle_uncommitted_chunks(&[]) {
+            let signature = (entry.version, entry.len, entry.checksum);
+            if node == route.peers[0] {
+                intents.insert(entry.id, signature);
+            } else if node == route.peers[2] || intents.get(&entry.id) != Some(&signature) {
+                return Err(ThreeFsError::new(
+                    StatusCode::TransactionConflict,
+                    "pending record outside a valid replication prefix",
+                ));
+            }
+        }
+    }
+    for id in intents.keys() {
+        chain.recover(id).await?;
+    }
+    Ok(())
 }

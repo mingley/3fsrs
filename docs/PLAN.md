@@ -92,8 +92,9 @@ Acceptance:
 ## Phase 4 — storage server and CRAQ replication (`threefs-storage`, in progress)
 
 The [fixed-epoch implementation](ARCHITECTURE.md#8-fixed-epoch-replication)
-exercises replication, retries and quiescent repair. Remaining work includes
-lease-fenced reconfiguration, online repair, read batching, peer forwarding
+now supports [local role rotation](RECONFIGURATION.md) under one exclusive
+authority, retries, paged scrubbing and quiescent repair. Remaining work
+includes multi-host fencing, online repair, read batching, peer forwarding
 and integration of the queue with disk dispatch.
 
 Deliverables:

@@ -250,8 +250,8 @@ The coordinator sends each RPC itself, so a three-member write moves three
 full images across the coordinator's link. It serializes and checksums the
 body once and assigns a fresh header and request ID at each hop. A stage
 requires a predecessor. Only the designated tail accepts the distinct publish
-method. A wrong role fails before the write. Direct peer forwarding and
-membership changes are future work. Private replica RPCs require trusted
+method. A wrong role fails before the write. The local wrapper can rotate three healthy
+members between sessions. Independent hosts still need a shared authority. Private replica RPCs require trusted
 peers. A matching chain ID and version are routing checks, not authentication.
 
 ### Commit and recovery
@@ -294,10 +294,10 @@ recover outstanding writes before changing disks. Resync preflights the
 non-tail indexes for pending writes, even for keys absent from the tail. A failed resync may have
 installed a prefix. Keep the disk out of service until the retry succeeds.
 
-The epoch is fixed for the lifetime of these endpoints. Do not start a second
-writer coordinator or change membership while an earlier chain can still
-serve requests. A future protocol must fence the old authority and resolve
-pending writes before advertising new members through management. The
+The epoch is fixed for each endpoint session. The [rotation protocol](RECONFIGURATION.md)
+drains all admitted handlers and blocks further traffic through old endpoints
+before recovering, verifying and publishing a different order. A remote
+deployment still needs independent fencing of disconnected readers and writers. The
 standalone deficit round robin queue currently measures selection order
 under contention. Integration with disk dispatch is pending.
 
@@ -322,5 +322,15 @@ a replacement for the head or middle of a clean chain. A synced marker
 blocks future serving across interruption, including when a replacement is
 only partly populated. Only successful repair plus verification of all three
 stores clears the marker. Restore damaged files from trusted backups if
-pending writes and disk loss coincide. The local wrapper assumes operators
-do not roll back or substitute intact-looking member directories.
+pending writes and disk loss coincide. Local membership records bind the
+cluster, member number, disk generation and routing epoch. They catch swaps
+and stale role records. Restoring the entire cluster to an older state or
+rolling back data beneath unchanged membership records is outside the model.
+
+The first open upgrades the lock marker from v1 to v2 on its original inode.
+This blocks older clients after the change. On a fresh root the authority
+records a random 128-bit cluster ID. The role files are 52 bytes each and
+have independent CRC32C checks. A synced transitional root is the durable
+decision, followed by member stamps and a stable root. Replay accepts only
+the exact predecessor and successor of that decision. Interruption before
+rename may leave unused temporary files.
