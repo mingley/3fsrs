@@ -25,6 +25,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --all-features --locked
+      - name: Check the portable CRC path without CPU acceleration
+        run: cargo test --locked -p threefs-core --lib --no-default-features
       - name: Build release workspace
         run: cargo build --workspace --release --locked
       - name: Verify bootstrap CLI behavior

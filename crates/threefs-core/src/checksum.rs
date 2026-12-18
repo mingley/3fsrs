@@ -1,4 +1,4 @@
-//! Portable CRC32C (Castagnoli). All public values are finalized, so zero
+//! CRC32C (Castagnoli). All public values are finalized, so zero
 //! identifies an empty stream and a stored checksum can be extended directly.
 
 use crate::{Result, StatusCode, ThreeFsError};
@@ -68,9 +68,32 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_extend(0, bytes)
 }
 
+// The RPC header covers 60 bytes. Retain the table path below that
+// observed crossover, including 4-byte keys and 15-byte WAL headers.
+#[cfg(all(
+    feature = "accelerated-crc",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const MIN_ACCELERATED_BYTES: usize = 60;
+
 /// CRC32C of the stream with checksum `previous` followed by `bytes`.
 #[must_use]
+#[inline]
 pub fn crc32c_extend(previous: u32, bytes: &[u8]) -> u32 {
+    // The dependency also checks the instruction set. Explicit selection
+    // keeps our portable implementation in use on unsupported CPUs.
+    #[cfg(all(feature = "accelerated-crc", target_arch = "x86_64"))]
+    if bytes.len() >= MIN_ACCELERATED_BYTES && std::is_x86_feature_detected!("sse4.2") {
+        return crc32c::crc32c_append(previous, bytes);
+    }
+    #[cfg(all(feature = "accelerated-crc", target_arch = "aarch64"))]
+    if bytes.len() >= MIN_ACCELERATED_BYTES && std::arch::is_aarch64_feature_detected!("crc") {
+        return crc32c::crc32c_append(previous, bytes);
+    }
+    portable(previous, bytes)
+}
+
+fn portable(previous: u32, bytes: &[u8]) -> u32 {
     let mut crc = !previous;
     let (blocks, tail) = bytes.as_chunks::<8>();
     for block in blocks {
@@ -177,9 +200,47 @@ mod tests {
             for len in (0..=64).chain([255, 256, 1023, 4095, 4096, 4097]) {
                 let slice = &data[offset..][..len];
                 for start in [0, 0xdead_beef, u32::MAX] {
-                    assert_eq!(crc32c_extend(start, slice), bitwise(start, slice));
+                    let expected = bitwise(start, slice);
+                    assert_eq!(portable(start, slice), expected);
+                    assert_eq!(crc32c_extend(start, slice), expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn three_lane_boundaries_match_portable_for_every_alignment_and_split_stream() {
+        // The accelerated code aligns to eight-byte words and folds three
+        // independent lanes of 256 or 8192 bytes. Cover both sides of each
+        // transition, including a varying leading alignment and trailing bytes.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut draw = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let data: Vec<_> = (0..=1 << 20).map(|_| draw() as u8).collect();
+        for offset in 0..8 {
+            for boundary in [3 * 256, 3 * 8192, 3 * (8192 + 256), 6 * 8192] {
+                for len in boundary - 8..boundary + 16 {
+                    let start = draw();
+                    let bytes = &data[offset..offset + len];
+                    let expected = portable(start, bytes);
+                    let (a, b) = bytes.split_at(draw() as usize % len);
+                    assert_eq!(crc32c_extend(start, bytes), expected);
+                    assert_eq!(crc32c_extend(crc32c_extend(start, a), b), expected);
+                    assert_eq!(
+                        crc32c_combine(crc32c_extend(start, a), crc32c(b), b.len() as u64),
+                        expected
+                    );
+                }
+            }
+        }
+        for len in [3 * 256, 3 * 8192, 1 << 20] {
+            let start = draw();
+            let bytes = &data[1..=len];
+            assert_eq!(crc32c_extend(start, bytes), bitwise(start, bytes));
         }
     }
 

@@ -9,8 +9,15 @@ license.workspace = true
 publish.workspace = true
 description = "Core identifiers, status codes, and shared primitives for 3fsrs"
 
+[features]
+default = ["accelerated-crc"]
+accelerated-crc = ["dep:crc32c"]
+
 [dependencies]
 serde.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+crc32c = { version = "0.6.9", optional = true }
 
 [lints]
 workspace = true
