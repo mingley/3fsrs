@@ -262,8 +262,11 @@ peers. A matching chain ID and version are routing checks, not authentication.
    anywhere in this sequence leaves the outcome unknown.
 3. A clean read linearizes at the selected replica. That replica cannot be
    clean and behind a completed tail write because staging precedes tail
-   publication. A dirty read consults the tail and fails if it cannot reach
-   it. The caller must keep stale or missing disks out of service.
+   publication. A dirty replica returns only its version floor (six bytes
+   including the schema and tag, two for a new key). It reads neither local
+   extent. The reader fetches the visible image from the tail, failing on
+   unreachability or version regression. Full byte comparison is a scrub
+   operation. The caller must keep stale or missing disks out of service.
 4. A write, truncate, extend or remove stores the value and retry decision
    in the same image. A deletion is a tombstone. The high-water mark is per
    key, client and channel. Serialize requests within a channel. Reuse the same

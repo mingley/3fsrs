@@ -168,6 +168,23 @@ impl Replica {
                     next: page.next,
                 }
             }
+            Request::Read => self.locks.run(&id, true, || {
+                // A dirty replica cannot answer a read. Return the version
+                // floor without reading or serializing either local extent.
+                let committed = self.committed(&id)?;
+                if self.engine.pending(&id).is_some() {
+                    return Ok(Reply::Dirty(committed.map(|c| c.meta().version)));
+                }
+                let image = if let Some(chunk) = committed {
+                    Some(Image {
+                        version: chunk.meta().version,
+                        bytes: self.cache.read(&chunk, false)?,
+                    })
+                } else {
+                    None
+                };
+                Ok(Reply::Visible(image))
+            })?,
             Request::Inspect => self.locks.run(&id, true, || self.inspect(&id, false))?,
             // Exclude cache fills during a scrub, including on CRC failure.
             Request::Verify => self.locks.run(&id, false, || self.inspect(&id, true))?,
@@ -365,6 +382,39 @@ mod tests {
         run(&r, Request::Install(image(5, b"five")))?;
         assert!(run(&r, Request::Install(image(4, b"four"))).is_err());
         assert_eq!(r.engine.used_slots(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_read_does_not_access_either_extent_but_scrub_still_does() -> Result<()> {
+        let disk = Disk::new();
+        let replica = disk.open(false);
+        assert_eq!(run(&replica, Request::Read)?, Reply::Visible(None));
+        run(&replica, Request::Stage(image(1, b"old")))?;
+        assert_eq!(run(&replica, Request::Read)?, Reply::Dirty(None));
+        run(&replica, Request::Commit(ChunkVer(1)))?;
+        run(&replica, Request::Stage(image(2, b"new")))?;
+        // Corrupt both versions after staging. Dirty reads should ask the
+        // tail, while scrub and recovery must check actual disk contents.
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(disk.0.join("extents.bin"))?;
+        for slot in 0..2 {
+            file.write_all_at(
+                b"!",
+                slot * u64::from(threefs_chunk::EngineConfig::default().slot_size),
+            )?;
+        }
+        assert_eq!(
+            run(&replica, Request::Read)?,
+            Reply::Dirty(Some(ChunkVer(1)))
+        );
+        for op in [Request::Verify, Request::Inspect] {
+            assert_eq!(
+                run(&replica, op).unwrap_err().code(),
+                StatusCode::ChecksumMismatch
+            );
+        }
         Ok(())
     }
 

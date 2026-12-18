@@ -3,6 +3,8 @@
 //! IDs have a u16 byte count. Zero is reserved for an absent scan cursor.
 //! Images are a u32 version, a u32 length and the bytes. Decoding an image
 //! shares its immutable frame allocation. The outer RPC supplies both CRCs.
+//! Read replies carry a one-byte tag. Bit 1 marks a dirty replica, bit 0
+//! indicates a committed version. Only a clean hit includes image bytes.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
@@ -18,9 +20,12 @@ const COMMIT: u16 = 102;
 const INSTALL: u16 = 103;
 const SCAN: u16 = 104;
 const VERIFY: u16 = 105;
+const READ: u16 = 106;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    /// Resolve at the tail when the selected replica has a pending version.
+    Read,
     Inspect,
     Stage(Image),
     Commit(ChunkVer),
@@ -47,6 +52,10 @@ pub struct View {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    /// Clean hit or absent key.
+    Visible(Option<Image>),
+    /// The highest committed version here, if any. Never carries a value.
+    Dirty(Option<ChunkVer>),
     View(View),
     Ack,
     /// Sorted IDs, with the first unreturned ID as the inclusive cursor.
@@ -63,7 +72,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=VERIFY).contains(&header.method_id)
+        || !(INSPECT..=READ).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -98,14 +107,17 @@ fn put_id(out: &mut BytesMut, id: Option<&ChunkId>) -> Result<()> {
     Ok(())
 }
 
-fn get_id(input: &mut Bytes) -> Result<Option<ChunkId>> {
+fn get_key_bytes(input: &mut Bytes) -> Result<Bytes> {
     let len = input.try_get_u16().map_err(|_| invalid())? as usize;
     if len > MAX_KEY || len > input.len() {
         return Err(invalid());
     }
-    let key = (len != 0).then(|| ChunkId::new(&input[..len]));
-    input.advance(len);
-    Ok(key)
+    Ok(input.split_to(len))
+}
+
+fn get_id(input: &mut Bytes) -> Result<Option<ChunkId>> {
+    let key = get_key_bytes(input)?;
+    Ok((!key.is_empty()).then(|| ChunkId::new(key.as_ref())))
 }
 
 impl Image {
@@ -146,6 +158,7 @@ impl Request {
         out.put_u32(epoch.get());
         put_id(&mut out, Some(id))?;
         let method = match self {
+            Self::Read => READ,
             Self::Inspect => INSPECT,
             Self::Verify => VERIFY,
             Self::Stage(image) => {
@@ -178,11 +191,21 @@ impl Request {
     }
 
     pub fn decode(packet: &MessagePacket) -> Result<(ChainId, ChainVersion, ChunkId, Self)> {
+        let (chain, epoch, key, request) = Self::parse(packet)?;
+        Ok((chain, epoch, ChunkId::new(key.as_ref()), request))
+    }
+
+    // Response validation can check the request without copying its key.
+    fn parse(packet: &MessagePacket) -> Result<(ChainId, ChainVersion, Bytes, Self)> {
         let mut input = body(packet, false)?;
         let chain = ChainId(input.try_get_u32().map_err(|_| invalid())?);
         let epoch = ChainVersion(input.try_get_u32().map_err(|_| invalid())?);
-        let id = get_id(&mut input)?.ok_or_else(invalid)?;
+        let id = get_key_bytes(&mut input)?;
+        if id.is_empty() {
+            return Err(invalid());
+        }
         let request = match packet.header.method_id {
+            READ => Self::Read,
             INSPECT => Self::Inspect,
             VERIFY => Self::Verify,
             STAGE => Self::Stage(Image::read(&mut input)?),
@@ -217,9 +240,31 @@ fn check_page(ids: &[ChunkId], next: Option<&ChunkId>) -> Result<()> {
 
 impl Reply {
     pub fn packet(&self, request: &MessagePacket) -> Result<MessagePacket> {
-        let mut out = BytesMut::with_capacity(32);
+        let op = Request::parse(request)?.3;
+        let capacity = match (self, &op) {
+            (Self::Visible(None), Request::Read) => {
+                return Ok(request.response(Bytes::from_static(&[SCHEMA, 0])));
+            }
+            (Self::Dirty(None), Request::Read) => {
+                return Ok(request.response(Bytes::from_static(&[SCHEMA, 2])));
+            }
+            (Self::Visible(Some(image)), Request::Read) if image.bytes.len() <= MAX_IMAGE => {
+                10 + image.bytes.len()
+            }
+            (Self::Dirty(Some(_)), Request::Read) => 6,
+            _ => 32,
+        };
+        let mut out = BytesMut::with_capacity(capacity);
         out.put_u8(SCHEMA);
-        match (self, Request::decode(request)?.3) {
+        match (self, op) {
+            (Self::Visible(Some(image)), Request::Read) => {
+                out.put_u8(1);
+                image.write(&mut out)?;
+            }
+            (Self::Dirty(Some(version)), Request::Read) => {
+                out.put_u8(3);
+                out.put_u32(version.get());
+            }
             (Self::Ack, Request::Stage(_) | Request::Commit(_) | Request::Install(_)) => {}
             (Self::View(view), Request::Inspect | Request::Verify) => {
                 let mask =
@@ -254,6 +299,13 @@ impl Reply {
     pub fn decode(packet: &MessagePacket) -> Result<Self> {
         let mut input = body(packet, true)?;
         let reply = match packet.header.method_id {
+            READ => match input.try_get_u8().map_err(|_| invalid())? {
+                0 => Self::Visible(None),
+                1 => Self::Visible(Some(Image::read(&mut input)?)),
+                2 => Self::Dirty(None),
+                3 => Self::Dirty(Some(ChunkVer(input.try_get_u32().map_err(|_| invalid())?))),
+                _ => return Err(invalid()),
+            },
             STAGE | INSTALL | COMMIT => Self::Ack,
             INSPECT | VERIFY => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
@@ -343,6 +395,10 @@ mod tests {
             next: Some(ChunkId::new([1])),
         };
         for (req, rsp) in [
+            (Request::Read, Reply::Visible(Some(image.clone()))),
+            (Request::Read, Reply::Visible(None)),
+            (Request::Read, Reply::Dirty(None)),
+            (Request::Read, Reply::Dirty(Some(ChunkVer(1)))),
             (Request::Inspect, view.clone()),
             (Request::Verify, view),
             (Request::Stage(image.clone()), Reply::Ack),
@@ -363,6 +419,31 @@ mod tests {
             malformed(&msg);
             malformed(&answer);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_reads_are_metadata_only_and_strictly_tagged() -> Result<()> {
+        let read = packet(Request::Read)?;
+        let dirty = Reply::Dirty(Some(ChunkVer(0x01020304)));
+        assert_eq!(
+            dirty.packet(&read)?.payload.as_bytes(),
+            &[SCHEMA, 3, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            Reply::Dirty(None).packet(&read)?.payload.as_bytes(),
+            &[SCHEMA, 2]
+        );
+        for tag in 4..=u8::MAX {
+            assert!(Reply::decode(&read.response(vec![SCHEMA, tag])).is_err());
+        }
+        assert!(dirty.packet(&packet(Request::Inspect)?).is_err());
+        assert!(Reply::Ack.packet(&read).is_err());
+        let oversized = Image {
+            version: ChunkVer(9),
+            bytes: Bytes::from(vec![0; MAX_IMAGE + 1]),
+        };
+        assert!(Reply::Visible(Some(oversized)).packet(&read).is_err());
         Ok(())
     }
 

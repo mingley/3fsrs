@@ -170,19 +170,20 @@ impl<T: Transport> Chain<T> {
             return Err(invalid("read outside the serving chain"));
         }
         let _serving = self.maintenance.read().await;
-        let mut view = self.view(at, id, Request::Inspect).await?;
-        if view.pending.is_some() {
-            let tail = self.view(self.tail(), id, Request::Inspect).await?;
-            if let Some(old) = &view.committed
-                && tail.committed.as_ref().is_none_or(|new| {
-                    new.version < old.version || (new.version == old.version && new != old)
-                })
-            {
-                return Err(diverged());
+        let image = match self.rpc(at, id, Request::Read).await? {
+            Reply::Visible(image) => image,
+            Reply::Dirty(minimum) if at != self.tail() => {
+                let Reply::Visible(image) = self.rpc(self.tail(), id, Request::Read).await? else {
+                    return Err(conflict("tail cannot contain pending writes"));
+                };
+                if image.as_ref().map(|current| current.version) < minimum {
+                    return Err(diverged());
+                }
+                image
             }
-            view = tail;
-        }
-        view.committed.as_ref().map_or(Ok(None), value::read)
+            _ => return Err(invalid("expected a clean read or a non-tail redirect")),
+        };
+        image.as_ref().map_or(Ok(None), value::read)
     }
 
     async fn page(
