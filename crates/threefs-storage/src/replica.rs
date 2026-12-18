@@ -14,7 +14,8 @@ use threefs_proto::MessagePacket;
 
 use crate::ReadRange;
 use crate::wire::{
-    Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View,
+    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary,
+    View,
 };
 
 #[derive(Default)]
@@ -184,7 +185,9 @@ impl Replica {
                 ReadState::Dirty(floor) => Reply::Dirty(floor),
                 ReadState::Visible(image) => Reply::Visible(image),
             },
-            Request::ReadBatch(ranges) => Reply::Batch(self.read_batch(&ranges)?),
+            Request::ReadBatch(ranges) => {
+                return Ok(packet.response(self.read_batch(&ranges)?));
+            }
             Request::Inspect => self
                 .locks
                 .run(&id, true, || self.inspect(&id, false, None))?,
@@ -294,44 +297,61 @@ impl Replica {
         })
     }
 
-    fn read_batch(&self, ranges: &[ReadRange]) -> Result<Vec<ReadPart>> {
-        // Group indices so even interleaved reads share one immutable image
-        // per key. Distinct keys have independent linearization points.
+    fn read_batch(&self, ranges: &[ReadRange]) -> Result<Bytes> {
+        let mut encoder = BatchEncoder::new(ranges)?;
+        // The coordinator already groups keys. If a peer supplies interleaved
+        // IDs, restore its order with compact copies. Never pin a full image
+        // for each of many tiny out-of-order results.
         let mut order: Vec<_> = (0..ranges.len()).collect();
-        order.sort_unstable_by_key(|&i| &ranges[i].id);
-        let absent = ReadPart::Clean {
-            version: None,
-            data: None,
-        };
-        let mut parts = vec![absent; ranges.len()];
-        for group in order.chunk_by(|&i, &j| ranges[i].id == ranges[j].id) {
-            let image = match self.read_key(&ranges[group[0]].id)? {
-                ReadState::Visible(Some(image)) => image,
-                ReadState::Visible(None) => continue,
-                ReadState::Dirty(floor) => {
-                    for &i in group {
-                        parts[i] = ReadPart::Dirty(floor);
-                    }
-                    continue;
-                }
-            };
-            let value = crate::value::read(&image)?;
-            for &i in group {
-                let range = &ranges[i];
-                let data = value.as_ref().map(|bytes| {
-                    let start = bytes.len().min(range.offset as usize);
-                    let end = bytes.len().min(start + range.len as usize);
-                    // A tiny slice must not keep a full image alive until
-                    // every other key has been fetched and the reply encoded.
-                    Bytes::copy_from_slice(&bytes[start..end])
-                });
-                parts[i] = ReadPart::Clean {
-                    version: Some(image.version),
-                    data,
+        let mut deferred = if ranges.is_sorted_by_key(|r| &r.id) {
+            None
+        } else {
+            order.sort_unstable_by_key(|&i| &ranges[i].id);
+            Some(vec![
+                ReadPart::Clean {
+                    version: None,
+                    data: None
                 };
+                ranges.len()
+            ])
+        };
+        for group in order.chunk_by(|&i, &j| ranges[i].id == ranges[j].id) {
+            let state = self.read_key(&ranges[group[0]].id)?;
+            let (version, value) = match &state {
+                ReadState::Visible(Some(image)) => {
+                    (Some(image.version), crate::value::read(image)?)
+                }
+                _ => (None, None),
+            };
+            for &i in group {
+                let part = if let ReadState::Dirty(floor) = state {
+                    ReadPart::Dirty(floor)
+                } else {
+                    let range = &ranges[i];
+                    let data = value.as_ref().map(|bytes| {
+                        let start = bytes.len().min(range.offset as usize);
+                        let end = bytes.len().min(start + range.len as usize);
+                        if deferred.is_some() {
+                            Bytes::copy_from_slice(&bytes[start..end])
+                        } else {
+                            bytes.slice(start..end)
+                        }
+                    });
+                    ReadPart::Clean { version, data }
+                };
+                if let Some(parts) = &mut deferred {
+                    parts[i] = part;
+                } else {
+                    encoder.push(&part)?;
+                }
             }
         }
-        Ok(parts)
+        if let Some(parts) = deferred {
+            for part in &parts {
+                encoder.push(part)?;
+            }
+        }
+        encoder.finish()
     }
 
     fn inspect(&self, id: &ChunkId, verify: bool, coverage: Option<u32>) -> Result<Reply> {
@@ -707,6 +727,51 @@ mod tests {
                 clean(Some(1), Some(b"c")),
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_and_permuted_replies_agree_with_individual_reads() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(false);
+        let first = image(1, b"001122");
+        let deleted = update(Some(&first), crate::Mutation::Remove);
+        for (id, value) in [(1, first), (2, deleted), (4, image(1, b"abc"))] {
+            r.engine
+                .put(ChunkId::new([id]), value.version, &value.bytes)?;
+        }
+        r.engine
+            .stage(ChunkId::new([4]), ChunkVer(2), &image(2, b"next").bytes)?;
+        let mut ranges = vec![
+            range(1, 0, 1),
+            range(1, 3, 4),
+            range(2, 0, 9),
+            range(3, 1, 2),
+            range(4, 0, 1),
+            range(4, 2, 1),
+        ];
+        let expected = ranges
+            .iter()
+            .map(|range| {
+                let bytes = r.read_batch(std::slice::from_ref(range))?;
+                let request =
+                    Request::ReadBatch(vec![range.clone()]).packet(CHAIN, EPOCH, &range.id, 7)?;
+                let Reply::Batch(mut parts) = Reply::decode(&request.response(bytes))? else {
+                    unreachable!()
+                };
+                Ok(parts.remove(0))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut parts = expected;
+        for _ in 0..ranges.len() {
+            let packet =
+                Request::ReadBatch(ranges.clone()).packet(CHAIN, EPOCH, &ranges[0].id, 8)?;
+            let reference = Reply::Batch(parts.clone()).packet(&packet)?;
+            let actual = r.handle(packet)?;
+            assert_eq!(actual.encode()?, reference.encode()?);
+            ranges.rotate_left(1);
+            parts.rotate_left(1);
+        }
         Ok(())
     }
 

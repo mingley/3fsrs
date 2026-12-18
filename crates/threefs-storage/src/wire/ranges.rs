@@ -83,28 +83,29 @@ pub(super) fn read_ranges(first: &[u8], input: &mut Bytes) -> Result<Vec<ReadRan
     Ok(ranges)
 }
 
-pub(super) fn encode_reply(parts: &[ReadPart], ranges: &[ReadRange]) -> Result<Bytes> {
-    // The request parser has already checked count and aggregate length.
-    // Check every range before reserving the response allocation.
-    if parts.len() != ranges.len() {
-        return Err(invalid());
+/// Append one reply per validated range directly into the outgoing frame.
+/// A partial frame never leaves the replica, even if the last lookup fails.
+pub struct BatchEncoder<'a> {
+    remaining: &'a [ReadRange],
+    out: BytesMut,
+}
+
+impl<'a> BatchEncoder<'a> {
+    pub fn new(ranges: &'a [ReadRange]) -> Result<Self> {
+        batch::validate(ranges)?;
+        let payload: usize = ranges.iter().map(|r| r.len as usize).sum();
+        let mut out = BytesMut::with_capacity(3 + 9 * ranges.len() + payload);
+        out.put_u8(SCHEMA);
+        out.put_u16(ranges.len() as u16);
+        Ok(Self {
+            remaining: ranges,
+            out,
+        })
     }
-    let mut size = 3 + 9 * parts.len();
-    for (part, range) in parts.iter().zip(ranges) {
-        if let ReadPart::Clean {
-            data: Some(data), ..
-        } = part
-        {
-            if data.len() > range.len as usize || data.len() > MAX_VALUE - range.offset as usize {
-                return Err(invalid());
-            }
-            size += data.len();
-        }
-    }
-    let mut out = BytesMut::with_capacity(size);
-    out.put_u8(SCHEMA);
-    out.put_u16(parts.len() as u16);
-    for part in parts {
+
+    pub fn push(&mut self, part: &ReadPart) -> Result<()> {
+        let (range, rest) = self.remaining.split_first().ok_or_else(invalid)?;
+        let out = &mut self.out;
         let (tag, version, bytes) = match part {
             ReadPart::Dirty(None) => (DIRTY, None, None),
             ReadPart::Dirty(Some(ver)) => (DIRTY_FLOOR, Some(ver), None),
@@ -125,19 +126,32 @@ pub(super) fn encode_reply(parts: &[ReadPart], ranges: &[ReadRange]) -> Result<B
                 data: Some(_),
             } => return Err(invalid()),
         };
+        if let Some(data) = bytes
+            && (data.len() > range.len as usize || data.len() > MAX_VALUE - range.offset as usize)
+        {
+            return Err(invalid());
+        }
+        if version.is_some_and(|ver| ver.get() == 0) {
+            return Err(invalid());
+        }
         out.put_u8(tag);
         if let Some(ver) = version {
-            if ver.get() == 0 {
-                return Err(invalid());
-            }
             out.put_u32(ver.get());
         }
         if let Some(data) = bytes {
             out.put_u32(data.len() as u32);
             out.put_slice(data);
         }
+        self.remaining = rest;
+        Ok(())
     }
-    Ok(out.freeze())
+
+    pub fn finish(self) -> Result<Bytes> {
+        if !self.remaining.is_empty() {
+            return Err(invalid());
+        }
+        Ok(self.out.freeze())
+    }
 }
 
 pub(super) fn decode_reply(input: &mut Bytes) -> Result<Vec<ReadPart>> {

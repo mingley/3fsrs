@@ -9,7 +9,7 @@
 //! The next ID is the first unreturned key and is inclusive on resume.
 
 mod ranges;
-pub use ranges::ReadPart;
+pub use ranges::{BatchEncoder, ReadPart};
 
 use std::collections::VecDeque;
 
@@ -398,7 +398,11 @@ impl Reply {
         let op = Request::parse(request)?.3;
         let capacity = match (self, &op) {
             (Self::Batch(parts), Request::ReadBatch(rows)) => {
-                return Ok(request.response(ranges::encode_reply(parts, rows)?));
+                let mut encoder = BatchEncoder::new(rows)?;
+                for part in parts {
+                    encoder.push(part)?;
+                }
+                return Ok(request.response(encoder.finish()?));
             }
             (Self::Visible(None), Request::Read) => {
                 return Ok(request.response(Bytes::from_static(&[SCHEMA, 0])));
