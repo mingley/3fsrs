@@ -9,7 +9,10 @@ use threefs_core::{
     ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, FeatureFlags, NodeId, Result,
     StatusCode, ThreeFsError,
 };
-use threefs_storage::{LocalChain, MAX_KEY, MAX_VALUE, Mutation, RequestId};
+use threefs_storage::{
+    LocalChain, MAX_BATCH_READS, MAX_KEY, MAX_VALUE, Mutation, ReadRange, RequestId,
+    validate_read_batch,
+};
 use tokio::runtime::Builder;
 
 const USAGE: &str = "\
@@ -17,7 +20,8 @@ Usage: threefs storage write DIR KEY CLIENT CHANNEL SEQUENCE OFFSET < file
        threefs storage truncate DIR KEY CLIENT CHANNEL SEQUENCE SIZE
        threefs storage extend DIR KEY CLIENT CHANNEL SEQUENCE SIZE
        threefs storage remove DIR KEY CLIENT CHANNEL SEQUENCE
-       threefs storage read DIR KEY NODE > file
+       threefs storage read DIR KEY NODE [OFFSET LEN] > file
+       threefs storage readv DIR NODE KEY OFFSET LEN [KEY OFFSET LEN ...] > file
        threefs storage verify DIR
        threefs storage recover DIR KEY
        threefs storage resync DIR NODE
@@ -28,14 +32,25 @@ Write initializes an empty local chain. Offsets and sizes are in bytes.
 Use unsigned decimal client, channel and sequence numbers. Increase the
 sequence for each mutation on a key and channel. Retry with identical inputs.
 Opening a complete cluster first finishes pending writes.
-Read from node 1, 2 or 3. Resync repairs the head or middle from the tail.
+Read from node 1, 2 or 3. Read emits raw bytes, stopping at EOF.
+Use a positive LEN. Readv emits one record per range in request order.
+Each record starts with a 4-byte unsigned big-endian length followed by
+that many bytes. Zero means a live empty result. 0xffffffff means absent
+or deleted and has no payload.
+Resync repairs the head or middle from the tail.
 Route prints the current epoch and node order. Rotate moves the head to the
 tail and increments the epoch only if EXPECTED_EPOCH matches. After a lost
 reply, check the route before requesting another rotation.";
 
+enum ReadFormat {
+    Raw,
+    Framed,
+}
+
 enum Operation {
     Update(ChunkId, RequestId, Mutation),
     Read(ChunkId, NodeId),
+    ReadBatch(NodeId, Vec<ReadRange>, ReadFormat),
     Verify,
     Recover(ChunkId),
     Resync(NodeId),
@@ -76,11 +91,38 @@ fn node(value: &str) -> Result<NodeId> {
     Ok(NodeId(n))
 }
 
+fn range(id: &str, offset: &str, len: &str) -> Result<ReadRange> {
+    Ok(ReadRange {
+        id: key(id)?,
+        offset: number(offset, "OFFSET")?,
+        len: number(len, "LEN")?,
+    })
+}
+
+fn read_batch(at: &str, ranges: Vec<ReadRange>, format: ReadFormat) -> Result<Operation> {
+    validate_read_batch(&ranges)?;
+    Ok(Operation::ReadBatch(node(at)?, ranges, format))
+}
+
 // Validate the complete request, including bounded stdin, before opening
 // any replica. Even a read can trigger recovery when a store is opened.
 fn parse(op: &str, args: &[String], input: impl Read) -> Result<Operation> {
     match (op, args) {
         ("read", [id, at]) => Ok(Operation::Read(key(id)?, node(at)?)),
+        ("read", [id, at, offset, len]) => {
+            read_batch(at, vec![range(id, offset, len)?], ReadFormat::Raw)
+        }
+        ("readv", [at, rest @ ..]) => {
+            let (triples, trailing) = rest.as_chunks::<3>();
+            if !trailing.is_empty() || triples.len() > MAX_BATCH_READS {
+                return Err(invalid(USAGE));
+            }
+            let ranges = triples
+                .iter()
+                .map(|[id, offset, len]| range(id, offset, len))
+                .collect::<Result<_>>()?;
+            read_batch(at, ranges, ReadFormat::Framed)
+        }
         ("verify", []) => Ok(Operation::Verify),
         ("recover", [id]) => Ok(Operation::Recover(key(id)?)),
         ("resync", [at]) => Ok(Operation::Resync(node(at)?)),
@@ -134,7 +176,8 @@ fn run_with_input(args: &[String], input: impl Read, stdout: &mut impl Write) ->
     if matches!(args, [flag] if matches!(flag.as_str(), "help" | "-h" | "--help")) {
         writeln!(
             stdout,
-            "{USAGE}\nMaximum key and value sizes are {MAX_KEY} and {MAX_VALUE} bytes."
+            "{USAGE}\nMaximum key and value sizes are {MAX_KEY} and {MAX_VALUE} bytes.\n\
+             Readv accepts 1 to {MAX_BATCH_READS} ranges totalling at most {MAX_VALUE} requested bytes."
         )?;
         return Ok(());
     }
@@ -176,6 +219,28 @@ fn run_with_input(args: &[String], input: impl Read, stdout: &mut impl Write) ->
                     .await?
                     .ok_or_else(|| ThreeFsError::new(StatusCode::NotFound, "chunk not found"))?;
                 stdout.write_all(&value)?;
+            }
+            Operation::ReadBatch(node, ranges, format) => {
+                let values = LocalChain::open(root)
+                    .await?
+                    .chain()
+                    .read_batch(node, &ranges)
+                    .await?;
+                for value in values {
+                    match format {
+                        ReadFormat::Raw if value.is_none() => {
+                            return Err(ThreeFsError::new(StatusCode::NotFound, "chunk not found"));
+                        }
+                        ReadFormat::Raw => {}
+                        ReadFormat::Framed => {
+                            let len = value.as_ref().map_or(u32::MAX, |data| data.len() as u32);
+                            stdout.write_all(&len.to_be_bytes())?;
+                        }
+                    }
+                    if let Some(data) = value {
+                        stdout.write_all(&data)?;
+                    }
+                }
             }
             Operation::Verify => {
                 let count = LocalChain::open(root).await?.chain().verify().await?;

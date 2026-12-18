@@ -26,6 +26,7 @@ Run `threefs status` for per-crate progress and see the
 | [Role changes and recovery](docs/RECONFIGURATION.md) | Safety argument, upstream comparison and limits of local authority |
 | [Systems research and experiments](docs/RESEARCH.md) | Consistency, replication repair, load control and prefix-cache trace replay |
 | [Repair scans](docs/REPAIR_EXPERIMENT.md), [dirty reads](docs/DIRTY_READ_EXPERIMENT.md) and [scrubs](docs/SCRUB_EXPERIMENT.md) | Local experiments, pinned inputs, controls and raw measurements |
+| [Read design](docs/READ_DESIGN.md) | Bounded range requests, consistency, admission and upstream comparisons |
 | [Write experiment](docs/WRITE_EXPERIMENT.md) | Compare coordinator writes, peer forwarding and compact overwrite replies over loopback TCP |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
@@ -101,6 +102,27 @@ For a missing head or middle on an otherwise clean chain, use
 the repair and a full scrub succeed. Losing the tail needs operator recovery.
 The cluster runs on one host. Independent failover and POSIX mounts are
 still planned.
+
+### Read slices of one or more values
+
+Continue with the `checkpoint` value above. Read five bytes from offset
+five on the middle replica, then request three ranges in one call.
+
+```sh
+"$bin" storage read "$cluster" model 2 5 5    # point
+"$bin" storage readv "$cluster" 2 model 0 5 model 5 5 missing 0 1 | od -An -tx1
+```
+
+`read` returns raw bytes. Each `readv` result starts with a four-byte
+unsigned big-endian length followed by that many bytes. Zero means a
+live empty result, including a read past EOF. A missing or deleted value
+uses `ff ff ff ff` with no data. In the example the three records contain
+`check`, `point` and the missing marker.
+
+The Rust API is `chain.read_batch(node, &ranges).await?`. The
+[read protocol](docs/READ_DESIGN.md) accepts up to 128 positive lengths
+totalling at most 1,032,192 bytes, including overlaps. Ranges of one key
+see one version. Different keys may reflect different instants.
 
 ### Rotate three healthy replicas
 

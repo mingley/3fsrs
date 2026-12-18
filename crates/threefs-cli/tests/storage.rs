@@ -172,6 +172,10 @@ fn startup_finishes_all_valid_prefixes_before_serving_other_keys() {
             }
         }
     }
+    // Invalid ranges must not finish any pending write by opening the chain.
+    store.fails("read first 3 0 0", "INVALID_ARGUMENT");
+    store.fails("readv 3 first 0 1 second 0 0", "INVALID_ARGUMENT");
+    assert!(disk(1).pending(&ChunkId::new(b"first")).is_some());
     store.fails("resync 1", "TRANSACTION_CONFLICT");
     store.ok("read first 3", b"", b"first");
     for node in 1..=3 {
@@ -190,4 +194,56 @@ fn startup_finishes_all_valid_prefixes_before_serving_other_keys() {
     }
     store.fails("read first 3", "TRANSACTION_CONFLICT");
     assert!(disk(2).pending(&id).is_some());
+}
+
+#[test]
+fn ranges_and_framed_batches_follow_rotations() {
+    let store = Store::new("ranges");
+    let bytes: Vec<_> = (0..=255).collect();
+    store.ok("write bin 1 1 1 0", &bytes, b"version=1\n");
+    store.ok("write gone 1 2 1 0", b"x", b"version=1\n");
+    store.ok("remove gone 1 2 2", b"", b"version=2\n");
+    store.ok("read bin 1 254 99", b"", &[254, 255]);
+    store.ok("read bin 3 256 1", b"", b"");
+    store.fails("read gone 2 0 1", "NOT_FOUND");
+    store.ok("readv 2 bin 0 2", b"", b"\0\0\0\x02\0\x01");
+    let expected = [
+        b"\0\0\0\x03\xfd\xfe\xff".as_slice(),
+        b"\xff\xff\xff\xff",
+        b"\0\0\x01\0",
+        &bytes,
+        b"\0\0\0\0",
+        b"\xff\xff\xff\xff",
+        b"\0\0\0\x03\xfd\xfe\xff",
+    ]
+    .concat();
+    let ranges = "bin 253 6 missing 0 1 bin 0 256 bin 999 1 gone 0 1 bin 253 6";
+    store.ok(&format!("readv 3 {ranges}"), b"", &expected);
+    store.ok("rotate 1", b"", b"epoch=2 head=2 middle=3 tail=1\n");
+    store.ok(&format!("readv 1 {ranges}"), b"", &expected);
+    store.ok("read bin 2 0 256", b"", &bytes);
+    store.ok("read bin 1", b"", &bytes);
+}
+
+#[test]
+fn malformed_ranges_fail_before_open() {
+    use threefs_storage::{MAX_BATCH_READS, MAX_VALUE};
+    let store = Store::new("bad-ranges");
+    for command in [
+        "read k 1 0",
+        "read k 1 0 0",
+        "read k 1 -1 1",
+        "read k 3 0 4294967296",
+        "readv 1",
+        "readv 4 k 0 1",
+        "readv 1 k 0 1 k 0",
+        "readv 2 k 0 1 k 0 0",
+        &format!("read k 2 {} 1", MAX_VALUE + 1),
+        &format!("readv 2 k 0 {MAX_VALUE} k 0 1"),
+        &format!("readv 1{}", " k 0 1".repeat(MAX_BATCH_READS + 1)),
+    ] {
+        store.fails(command, "INVALID_ARGUMENT");
+    }
+    store.fails("readv 3 k 0 1", "NOT_FOUND");
+    assert!(!store.0.join("local").exists());
 }

@@ -1,6 +1,7 @@
 //! cargo run --release --locked -p threefs-storage --example read_batch -- 0
-//! Use orders 0 through 5 once each for all permutations of the three variants.
-//! All variants replay the same trace against one warm middle replica over TCP.
+//! Run orders 0 through 3 as a block. Each variant appears once in each
+//! position and follows every other variant once per block.
+//! All variants replay the same trace against the middle replica over TCP.
 //! A sample times a whole four-range wave, including scalar slicing. Wall time
 //! sums those samples. Trace construction, warmup, byte checks and scrub are
 //! untimed. Logical bytes include duplicates. Percentiles use nearest ranks.
@@ -28,18 +29,18 @@ const SAMPLES: usize = 100;
 enum Variant {
     Serial,
     Parallel,
+    Ranged,
     Batch,
 }
 
-use Variant::{Batch, Parallel, Serial};
+use Variant::{Batch, Parallel, Ranged, Serial};
 
-const ORDERS: [[Variant; 3]; 6] = [
-    [Serial, Parallel, Batch],
-    [Serial, Batch, Parallel],
-    [Parallel, Serial, Batch],
-    [Parallel, Batch, Serial],
-    [Batch, Serial, Parallel],
-    [Batch, Parallel, Serial],
+// Four-treatment Williams design. Each process runs one row for every case.
+const ORDERS: [[Variant; 4]; 4] = [
+    [Serial, Parallel, Batch, Ranged],
+    [Parallel, Ranged, Serial, Batch],
+    [Ranged, Batch, Parallel, Serial],
+    [Batch, Serial, Ranged, Parallel],
 ];
 
 struct Wave {
@@ -146,14 +147,23 @@ async fn execute(
             }
             Ok(replies)
         }
-        Parallel => {
+        Parallel | Ranged => {
+            let one = async |range: &ReadRange| -> Result<Option<Bytes>> {
+                if matches!(variant, Ranged) {
+                    let mut reply = chain.read_batch(NODE, std::slice::from_ref(range)).await?;
+                    assert_eq!(reply.len(), 1);
+                    Ok(reply.pop().unwrap())
+                } else {
+                    scalar(chain, range).await
+                }
+            };
             let [a, b, c, d] = ranges;
             let (a, b, c, d) = tokio::try_join!(
                 biased;
-                scalar(chain, a),
-                scalar(chain, b),
-                scalar(chain, c),
-                scalar(chain, d)
+                one(a),
+                one(b),
+                one(c),
+                one(d)
             )?;
             Ok(vec![a, b, c, d])
         }
@@ -180,6 +190,7 @@ async fn run(root: &Path, order: usize) -> Result<()> {
             let name = match variant {
                 Serial => "serial",
                 Parallel => "parallel",
+                Ranged => "ranged",
                 Batch => "batch",
             };
             let mut samples = Vec::with_capacity(SAMPLES);
@@ -236,7 +247,7 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|&i| i < ORDERS.len() && args.next().is_none())
         .ok_or_else(|| {
-            ThreeFsError::new(StatusCode::InvalidArgument, "usage: read_batch [0..5]")
+            ThreeFsError::new(StatusCode::InvalidArgument, "usage: read_batch [0..3]")
         })?;
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts");
     fs::create_dir_all(&artifacts)?;
