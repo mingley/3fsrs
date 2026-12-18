@@ -142,6 +142,12 @@ client, channel and sequence identifiers in §3.2 of the specification.
   compressed once with LZ4. The receiver caps both encoded and decoded bodies
   at 8 MiB per RPC. Larger objects will need segmentation. CRCs detect
   corruption and provide no peer authentication.
+* **Checksums.** [Core](../crates/threefs-core/src/checksum.rs) uses
+  CRC32C for frames and durable bytes. The default `accelerated-crc`
+  feature checks for SSE4.2 on x86-64 or CRC instructions on AArch64 at
+  runtime for inputs of at least 60 bytes. All other inputs use portable
+  slicing by eight. A finalized checksum can seed either path, so a stream
+  can switch paths between calls. The on-disk and wire formats are unchanged.
 * **Lifetimes.** Portable buffer owners expose immutable subranges backed by
   shared bytes. The 4 KiB alignment applies at the start of the parent buffer.
   A subslice can have any offset. TCP writes header and payload with vectored
@@ -283,14 +289,27 @@ private RPCs assume trusted peers and provide no authentication.
    deduplication gives up this guarantee. There are 256 receipts per key,
    with no eviction, and 1,032,192 bytes available for logical data.
 
+### Range reads
+
+[`Chain::read_batch`](READ_DESIGN.md) accepts up to 128 ranges with
+at most 1,032,192 requested bytes in total. Sort by key and offset. Merge
+adjacent and overlapping spans, preserving holes. The selected replica
+uses one immutable image per clean key and copies each merged span directly
+into the grouped reply. A cache miss still requires verifying the full
+stored image. Dirty keys share a second RPC to the tail. Check the version
+floor for each, including tombstones, before slicing replies in caller order.
+Any failed check fails the call. Each key has one visibility point. There
+is no snapshot across keys.
+
 ### Admission and timeouts
 
 Callers can share one [`Dispatcher`](../crates/threefs-storage/src/dispatch.rs)
 per chain. It limits active calls globally and bounds the waiting queue
 per user and overall before any key lock. Deficit round robin charges
 estimated logical bytes with a 4 KiB minimum. Supply a trusted user ID
-and read estimate. Cancelling a queued call removes it before any RPC.
-Cancellation also
+and an estimate for a full-value read. A vector read uses one grant and
+charges each requested range separately with that minimum, even duplicates.
+Cancelling a queued call removes it before any RPC. Cancellation also
 returns a grant during handoff or execution. Direct `Chain` calls bypass
 admission. Physical device queues remain outside the dispatcher's control.
 

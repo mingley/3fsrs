@@ -16,7 +16,7 @@ tests exist and pass.
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority and relay, distributed consensus `unimplemented` |
-| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, rotation, repair and caller admission. Multi-host reconfiguration, online repair and device scheduling are `unimplemented` |
+| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission. Multi-host reconfiguration, online repair and device scheduling are `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
 | `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `unimplemented` |
@@ -32,9 +32,12 @@ from this table.
 
 ### Core primitives
 
-`cargo test --locked -p threefs-core` covers the portable CRC32C implementation
-with standard vectors, an independent bit-by-bit implementation, unaligned
-slices, incremental updates and checksum combination at every split point.
+`cargo test --locked -p threefs-core` checks CRC32C dispatch and the portable
+implementation against standard vectors and an independent bitwise reference.
+Tests cover offsets 0–7, arbitrary starting checksums, split updates, checksum
+combination and the boundaries of the three parallel lanes. CI repeats the
+library suite with `--no-default-features` to force the portable build.
+See [checksum measurements](CRC_EXPERIMENT.md) for the hardware used.
 These checks cover only part of the upstream common suite.
 
 ### Version 1 RPC
@@ -134,6 +137,22 @@ using real on-disk records. Opening the cluster completes all pending writes
 before the first read and rejects a pending middle without a head intent.
 The transport suite checks that the local socket pairs reject other clients.
 
+### Vector reads
+
+[`read_batch.rs`](../crates/threefs-storage/tests/read_batch.rs) uses
+three disk-backed stores. Seeds 0, 17, 1013 and u64::MAX cut the request
+or the reply at tail publication. Clean reads still work with no tail
+link. A mixed call redirects only the dirty spans in one RPC. Seeds 40–42
+cover admission before transport, 128 ranges with duplicates, a missing
+or regressed tail after deletion and disjoint slices racing 16 overwrites.
+The race must observe both old and new values without mixing versions.
+Unit tests compare merging with a byte-level model, reject malformed
+replies and detect a cold extent error outside the requested range.
+The CLI tests check binary framing and reject invalid input before recovery.
+See [the design](READ_DESIGN.md) and [local TCP measurements](READ_EXPERIMENT.md).
+
+### Replica scrubbing
+
 See the [scrub experiment](SCRUB_EXPERIMENT.md) for exact RPC and payload
 counts, paired measurements and controls against the earlier Rust coordinator.
 
@@ -207,6 +226,25 @@ three-store cluster for mixed updates, reads, retries, cancellation and
 scrubbing. A dispatch grant bounds active callers. Detached work from a
 cancelled RPC can still finish, so the test makes no physical latency claim.
 
+Run `cargo test --locked -p threefs-storage --test fairness -- --nocapture`
+to replay seed 73. [The test](../crates/threefs-storage/tests/fairness.rs)
+keeps four checkpoint writes and two inference batches outstanding,
+refilling each stream on completion. A write costs 64 KiB and a read
+requests two 4 KiB ranges of the same key. One active grant, five waiting
+slots and an 8 KiB quantum make completion order observable. A seventh
+request fails before sending traffic.
+
+| Caller IDs | Max writes ahead of a read | Max operations ahead | Writes complete at last read |
+| --- | ---: | ---: | ---: |
+| One shared FIFO | 4 | 5 | 32 |
+| Separate IDs | 1 | 2 | 3 |
+
+In both runs all 36 writes and 16 reads completed. Each read saw the
+latest completed version. All replicas agreed after draining and scrubbing.
+The smaller queue delay for reads shifts work to later writes. These are
+counts for this trace. The simulator models packet jitter and runs disk
+handlers synchronously, so the counts cannot predict device p99 latency.
+
 ### Local cluster process interruption
 
 Run the optional [restart test](../scripts/check_chain_restart.py) on Linux
@@ -242,6 +280,35 @@ left the prior epoch. The remaining cuts showed zero, one, two and three
 updated members in four, four, three and five cases respectively. All 60
 reads, 20 rotation retries, 20 write retries and 40 rotation scrubs passed.
 These runs cover process death with the kernel still running.
+
+### Compatibility after changing checksums
+
+The [compatibility test](../scripts/check_storage_compat.py) alternates
+two release binaries on a fresh store. Each verifies and reads all
+replicas after the other writes, before retrying across a role change.
+The candidate also reads overlapping ranges, EOF, missing data and a
+tombstone. The test covers existing persistent formats. Each process
+opens its own three replicas, so it cannot establish compatibility between
+peers running different protocol versions.
+
+Run in Bash with the baseline commit available locally.
+
+```bash
+set -euo pipefail
+mkdir -p artifacts
+old=$(mktemp -d "$PWD/artifacts/compat.XXXXXXXX")
+git archive 85833bbd1077d5606064e4773941b7daf2000fb2 | tar -xf - -C "$old"
+(cd "$old" && cargo build --locked --release --target-dir target -p threefs-cli)
+cargo build --locked --release --target-dir target -p threefs-cli
+python3 scripts/check_storage_compat.py "$old/target/release/threefs"
+```
+
+The Linux candidate at `c506db82be71fbead296e76777c11149500e73a8`
+passed five alternating writes from 60 to 1,032,192 bytes, five rotations,
+30 full reads, five short reads, 26 framed ranges, six retries including
+deletion and 11 scrubs. Both process interruption harnesses also passed
+on that build. All 24 writers and 20 rotation processes died. The 132
+full reads across restarts and all retries succeeded.
 
 ## 2. Verification layers
 

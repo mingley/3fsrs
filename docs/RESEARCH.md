@@ -1,11 +1,15 @@
 # What to optimize in the Rust 3FS data path
 
-Four local experiments trace costs back to protocol choices. The
+The local experiments trace costs back to protocol choices. The
 [repair scan](REPAIR_EXPERIMENT.md) bounds merged metadata pages.
 [Dirty reads](DIRTY_READ_EXPERIMENT.md) avoid sending data that cannot
 answer a query. [Scrubbing](SCRUB_EXPERIMENT.md) verifies physical bytes
 locally and compares digests across replicas. The [write experiment](WRITE_EXPERIMENT.md)
 measures peer forwarding separately from omitting overwritten data.
+The [range read study](READ_EXPERIMENT.md) separates requesting fewer
+bytes from issuing fewer RPCs. The [checksum study](CRC_EXPERIMENT.md)
+tests the same read workload after changing the CRC32C implementation.
+
 The [upstream engine][engine] already uses Rust, copy-on-write extents and
 reference-counted read handles. The next hot-read experiment is to record
 access statistics without allocating a new chunk handle.

@@ -94,12 +94,15 @@ Acceptance:
 The [local chain](ARCHITECTURE.md#8-fixed-epoch-replication) forwards writes
 through peers and commits in reverse order. It supports durable retries,
 [role rotation](RECONFIGURATION.md) under one exclusive authority, paged
-scrubbing and offline repair. An optional per-user dispatcher bounds caller
-admission. Remaining work includes fencing across hosts, online repair,
-read batching, disk scheduling and testing latency under contention.
+scrubbing and offline repair. [Vector reads](READ_DESIGN.md) merge ranges
+within one call. An optional per-user dispatcher bounds caller admission.
+Remaining work includes fencing across hosts, online repair, guarded
+updates, disk scheduling and measuring latency under contention. Test
+merging across queued calls separately from explicit vector reads.
 
 Deliverables:
-- Per-chunk lock manager (shared read / exclusive write / `READ_LOCK` batching).
+- Per-chunk lock manager (shared read / exclusive write) and conditional
+  batch updates with `READ_LOCK` guards.
 - CRAQ write pipeline (`Head` -> `Middle` -> `Tail` dirty write + reverse commit
   propagation), strictly fenced by `ChainVersion`.
 - Apportioned reads from any `Serving` target with dirty-chunk resolution

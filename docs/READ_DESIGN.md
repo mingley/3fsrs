@@ -1,9 +1,10 @@
 # Bounded range reads in Phase 4
 
 **Read each key at one version and send only the union of its requested
-bytes.** Different keys in one reply can
-reflect different instants. Batching also couples completion times, so a
-large cold read can delay an unrelated small hit.
+bytes.** Different keys in one reply can reflect different instants.
+Batching also couples completion times, so a large cold read can delay an
+unrelated small hit. See the [loopback results](READ_EXPERIMENT.md) for
+the costs of full reads, single ranges and explicit batches.
 
 ## What the pinned implementations do
 
@@ -40,8 +41,10 @@ inline-content conditions. It remains separate from vector reads.
 2. Group by key, retaining caller positions. Merge adjacent and overlapping
    half-open intervals, preserving holes. Send one RPC to the selected
    replica. For each clean key, select one immutable verified image and copy
-   the requested spans into compact storage. This avoids retaining a full
-   backing image per tiny reply. Dirty keys alone share one further tail RPC.
+   the requested spans directly into the grouped reply. This avoids retaining
+   a full backing image per tiny span. An interleaved request from a raw
+   peer uses bounded scratch space to restore order. Dirty keys alone share
+   one further tail RPC.
 3. Check reply shape and each dirty key's version floor before restoring
    caller order. Reject the call on a dirty tail, regression or failed fallback.
    Tombstones carry a version for this check. Both deletion and absence

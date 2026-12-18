@@ -40,6 +40,7 @@ cargo fetch --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
+cargo test --locked -p threefs-core --lib --no-default-features
 cargo build --workspace --release --locked
 target/release/threefs status
 ```
@@ -52,7 +53,8 @@ python3 scripts/fetch_reference.py
 git -C .cache/3fs/source rev-parse HEAD
 ```
 
-Follow the [replicated storage walkthrough](../README.md#try-replicated-storage)
+Follow the [replicated storage walkthrough](../README.md#try-replicated-storage),
+try [binary range reads](../README.md#read-slices-of-one-or-more-values)
 or [serve a local routing snapshot](../README.md#serve-a-local-routing-snapshot).
 Keep test stores, traces and benchmark output in temporary directories or
 ignored `artifacts/`. The management and storage examples are independent.
@@ -74,8 +76,9 @@ Drain old handlers and recover pending writes before scrub or resync.
    scan cursor. Keep the replacement out of reads until it catches up and
    passes verification. Track bytes read and foreground stalls during the
    [repair experiment](REPAIR_EXPERIMENT.md).
-3. Extend admission to disk work and test read batching under competing
-   writers. Use the [research notes](RESEARCH.md) to design controlled
-   load tests. The `chain_write` example checks loopback writes and all
+3. Extend admission to disk work and measure time spent waiting for
+   competing writers. Start from the [read experiments](READ_EXPERIMENT.md)
+   and the [dispatch replay](EVIDENCE.md#user-admission). The
+   `chain_write` example checks loopback writes and all
    replica contents. Upstream comparisons require the matched workloads
    and hardware in [EVIDENCE.md](EVIDENCE.md).
