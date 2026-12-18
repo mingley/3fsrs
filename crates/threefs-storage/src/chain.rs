@@ -7,6 +7,7 @@ use threefs_core::{
     ThreeFsError, crc32c,
 };
 use threefs_net::Transport;
+use threefs_proto::MessagePacket;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::value::{self, Mutation, Outcome, RequestId};
@@ -76,11 +77,15 @@ impl<T: Transport> Chain<T> {
     }
 
     async fn rpc(&self, peer: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {
-        let rpc_id = self
+        let packet = request.packet(self.chain, self.epoch, id, 0)?;
+        self.send(peer, packet).await
+    }
+
+    async fn send(&self, peer: NodeId, mut packet: MessagePacket) -> Result<Reply> {
+        packet.header.request_id = self
             .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| ThreeFsError::new(StatusCode::Unavailable, "chain RPC IDs exhausted"))?;
-        let packet = request.packet(self.chain, self.epoch, id, rpc_id)?;
         let header = packet.header;
         let response = self.transport.call(peer, packet).await?;
         if !response.header.is_response_to(&header) {
@@ -99,8 +104,8 @@ impl<T: Transport> Chain<T> {
         Ok(view)
     }
 
-    async fn ack(&self, at: NodeId, id: &ChunkId, op: Request) -> Result<()> {
-        match self.rpc(at, id, op).await? {
+    async fn ack(&self, at: NodeId, packet: MessagePacket) -> Result<()> {
+        match self.send(at, packet).await? {
             Reply::Ack => Ok(()),
             _ => Err(invalid("expected mutation acknowledgement")),
         }
@@ -109,12 +114,18 @@ impl<T: Transport> Chain<T> {
     // On any ambiguous failure, leave the intent durable at the head. A new
     // writer must finish this exact image before advancing the version.
     async fn propagate(&self, id: &ChunkId, image: &Image, staged_head: bool) -> Result<()> {
-        for &peer in self.peers.iter().skip(usize::from(staged_head)) {
-            self.ack(peer, id, Request::Stage(image.clone())).await?;
+        let (stage, publish) = image.packets(self.chain, self.epoch, id)?;
+        let predecessors = &self.peers[..self.peers.len() - 1];
+        for &peer in predecessors.iter().skip(usize::from(staged_head)) {
+            self.ack(peer, stage.clone()).await?;
         }
         // The atomic put at the tail is the write's linearization point.
-        for &peer in self.peers.iter().rev().skip(1) {
-            self.ack(peer, id, Request::Commit(image.version)).await?;
+        self.ack(self.tail(), publish).await?;
+        if !predecessors.is_empty() {
+            let commit = Request::Commit(image.version).packet(self.chain, self.epoch, id, 0)?;
+            for &peer in predecessors.iter().rev() {
+                self.ack(peer, commit.clone()).await?;
+            }
         }
         Ok(())
     }
@@ -270,8 +281,9 @@ impl<T: Transport> Chain<T> {
                     if repair.is_none() {
                         return Err(diverged());
                     }
-                    self.ack(peer, &id, Request::Install(canonical.clone()))
-                        .await?;
+                    let install = Request::Install(canonical.clone())
+                        .packet(self.chain, self.epoch, &id, 0)?;
+                    self.ack(peer, install).await?;
                     installed += 1;
                 }
             }

@@ -247,7 +247,10 @@ replication of the authority itself.
 The first implementation uses one trusted coordinator for an ordered chain
 of persistent replicas. One engine belongs to one replica of one chain.
 The coordinator sends each RPC itself, so a three-member write moves three
-full images across the coordinator's link. Direct peer forwarding and
+full images across the coordinator's link. It serializes and checksums the
+body once and assigns a fresh header and request ID at each hop. A stage
+requires a predecessor. Only the designated tail accepts the distinct publish
+method. A wrong role fails before the write. Direct peer forwarding and
 membership changes are future work. Private replica RPCs require trusted
 peers. A matching chain ID and version are routing checks, not authentication.
 

@@ -188,9 +188,16 @@ impl Replica {
             Request::Inspect => self.locks.run(&id, true, || self.inspect(&id, false))?,
             // Exclude cache fills during a scrub, including on CRC failure.
             Request::Verify => self.locks.run(&id, false, || self.inspect(&id, true))?,
-            Request::Stage(image) => self
-                .locks
-                .run(&id, false, || self.write(&id, image, false))?,
+            Request::Stage(_) | Request::Install(_) | Request::Commit(_) if self.tail => {
+                return Err(mismatch("tail requires a publish request"));
+            }
+            Request::Publish(_) if !self.tail => {
+                return Err(mismatch("only the tail may publish before commit"));
+            }
+            Request::Stage(image) | Request::Publish(image) => {
+                self.locks
+                    .run(&id, false, || self.write(&id, image, false))?
+            }
             Request::Install(image) => self
                 .locks
                 .run(&id, false, || self.write(&id, image, true))?,
@@ -228,6 +235,7 @@ impl Replica {
     }
 
     fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
+        crate::value::read(&image)?;
         if let Some(staged) = self.engine.pending(id) {
             if staged.meta().version != image.version {
                 return Err(ThreeFsError::new(
@@ -324,15 +332,63 @@ mod tests {
     }
 
     fn image(version: u32, bytes: &'static [u8]) -> Image {
-        Image {
-            version: ChunkVer(version),
-            bytes: Bytes::from_static(bytes),
-        }
+        use crate::{Mutation, RequestId, value};
+        use threefs_core::{ChannelId, ChannelSeqNum, ClientId, FeatureFlags};
+
+        let request = RequestId {
+            client: ClientId(1),
+            channel: ChannelId(1),
+            sequence: ChannelSeqNum(1),
+        };
+        let write = Mutation::Write {
+            offset: 0,
+            data: Bytes::from_static(bytes),
+        };
+        let value::Outcome::Update(mut image) =
+            value::apply(None, request, &write, FeatureFlags::DEFAULT).unwrap()
+        else {
+            unreachable!()
+        };
+        image.version = ChunkVer(version);
+        image
     }
 
     fn run(replica: &Replica, request: Request) -> Result<Reply> {
         let msg = request.packet(CHAIN, EPOCH, &ChunkId::new([1]), 100)?;
         Reply::decode(&replica.handle(msg)?)
+    }
+
+    #[test]
+    fn a_wrong_role_or_invalid_value_cannot_publish() -> Result<()> {
+        for tail in [true, false] {
+            let disk = Disk::new();
+            let r = disk.open(tail);
+            let next = image(1, b"next");
+            let wrong = if tail {
+                Request::Stage(next)
+            } else {
+                Request::Publish(next)
+            };
+            assert_eq!(
+                run(&r, wrong).unwrap_err().code(),
+                StatusCode::VersionMismatch
+            );
+            let bad = Image {
+                version: ChunkVer(1),
+                bytes: Bytes::from_static(b"bad"),
+            };
+            let op = if tail {
+                Request::Publish(bad)
+            } else {
+                Request::Stage(bad)
+            };
+            assert_eq!(
+                run(&r, op).unwrap_err().code(),
+                StatusCode::ChecksumMismatch
+            );
+            assert_eq!(r.engine.used_slots(), 0);
+        }
+        Ok(())
     }
 
     #[test]
@@ -423,8 +479,8 @@ mod tests {
         let disk = Disk::new();
         let r = disk.open(true);
         let first = image(1, b"one");
-        run(&r, Request::Stage(first.clone()))?;
-        run(&r, Request::Stage(first.clone()))?;
+        run(&r, Request::Publish(first.clone()))?;
+        run(&r, Request::Publish(first.clone()))?;
         let clean = Reply::View(View {
             committed: Some(first),
             pending: None,
@@ -432,7 +488,7 @@ mod tests {
         assert_eq!(run(&r, Request::Inspect)?, clean);
         assert_eq!(run(&r, Request::Inspect)?, clean);
         let next = image(2, b"two");
-        run(&r, Request::Stage(next.clone()))?;
+        run(&r, Request::Publish(next.clone()))?;
         assert_eq!(r.engine.used_slots(), 1);
         assert_eq!(
             run(&r, Request::Inspect)?,

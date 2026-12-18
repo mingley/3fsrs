@@ -21,6 +21,7 @@ const INSTALL: u16 = 103;
 const SCAN: u16 = 104;
 const VERIFY: u16 = 105;
 const READ: u16 = 106;
+const PUBLISH: u16 = 107;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -28,6 +29,7 @@ pub enum Request {
     Read,
     Inspect,
     Stage(Image),
+    Publish(Image),
     Commit(ChunkVer),
     Install(Image),
     Scan {
@@ -72,7 +74,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=READ).contains(&header.method_id)
+        || !(INSPECT..=PUBLISH).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -121,6 +123,20 @@ fn get_id(input: &mut Bytes) -> Result<Option<ChunkId>> {
 }
 
 impl Image {
+    /// The header selects the destination role. Immutable bodies, including
+    /// the cached wire CRC, are identical across the entire forward pass.
+    pub fn packets(
+        &self,
+        chain: ChainId,
+        epoch: ChainVersion,
+        id: &ChunkId,
+    ) -> Result<(MessagePacket, MessagePacket)> {
+        let stage = Request::Stage(self.clone()).packet(chain, epoch, id, 0)?;
+        let mut publish = stage.clone();
+        publish.header.method_id = PUBLISH;
+        Ok((stage, publish))
+    }
+
     fn write(&self, out: &mut BytesMut) -> Result<()> {
         if self.bytes.len() > MAX_IMAGE {
             return Err(invalid());
@@ -152,7 +168,16 @@ impl Request {
         id: &ChunkId,
         rpc_id: u64,
     ) -> Result<MessagePacket> {
-        let mut out = BytesMut::with_capacity(32);
+        let capacity = match self {
+            Self::Stage(image) | Self::Publish(image) | Self::Install(image) => {
+                if image.bytes.len() > MAX_IMAGE || id.as_bytes().len() > MAX_KEY {
+                    return Err(invalid());
+                }
+                19 + id.as_bytes().len() + image.bytes.len()
+            }
+            _ => 32,
+        };
+        let mut out = BytesMut::with_capacity(capacity);
         out.put_u8(SCHEMA);
         out.put_u32(chain.get());
         out.put_u32(epoch.get());
@@ -168,6 +193,10 @@ impl Request {
             Self::Install(image) => {
                 image.write(&mut out)?;
                 INSTALL
+            }
+            Self::Publish(image) => {
+                image.write(&mut out)?;
+                PUBLISH
             }
             Self::Commit(version) => {
                 out.put_u32(version.get());
@@ -209,6 +238,7 @@ impl Request {
             INSPECT => Self::Inspect,
             VERIFY => Self::Verify,
             STAGE => Self::Stage(Image::read(&mut input)?),
+            PUBLISH => Self::Publish(Image::read(&mut input)?),
             INSTALL => Self::Install(Image::read(&mut input)?),
             COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
             SCAN => {
@@ -265,7 +295,10 @@ impl Reply {
                 out.put_u8(3);
                 out.put_u32(version.get());
             }
-            (Self::Ack, Request::Stage(_) | Request::Commit(_) | Request::Install(_)) => {}
+            (
+                Self::Ack,
+                Request::Stage(_) | Request::Publish(_) | Request::Commit(_) | Request::Install(_),
+            ) => {}
             (Self::View(view), Request::Inspect | Request::Verify) => {
                 let mask =
                     u8::from(view.committed.is_some()) | (u8::from(view.pending.is_some()) << 1);
@@ -306,7 +339,7 @@ impl Reply {
                 3 => Self::Dirty(Some(ChunkVer(input.try_get_u32().map_err(|_| invalid())?))),
                 _ => return Err(invalid()),
             },
-            STAGE | INSTALL | COMMIT => Self::Ack,
+            STAGE | PUBLISH | INSTALL | COMMIT => Self::Ack,
             INSPECT | VERIFY => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
                 if mask > 3 {
@@ -402,6 +435,7 @@ mod tests {
             (Request::Inspect, view.clone()),
             (Request::Verify, view),
             (Request::Stage(image.clone()), Reply::Ack),
+            (Request::Publish(image.clone()), Reply::Ack),
             (Request::Commit(image.version), Reply::Ack),
             (Request::Install(image), Reply::Ack),
             (scan, page),
@@ -419,6 +453,24 @@ mod tests {
             malformed(&msg);
             malformed(&answer);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn forward_packets_share_one_body_and_preserve_role() -> Result<()> {
+        let image = Image {
+            version: ChunkVer(7),
+            bytes: vec![7; MAX_IMAGE].into(),
+        };
+        let (stage, publish) =
+            image.packets(ChainId(3), ChainVersion(4), &ChunkId::new([0, 0xff]))?;
+        assert_eq!(
+            stage.payload.bytes().as_ptr(),
+            publish.payload.bytes().as_ptr()
+        );
+        assert_ne!(stage.header.method_id, publish.header.method_id);
+        assert_eq!(Request::decode(&stage)?.3, Request::Stage(image.clone()));
+        assert_eq!(Request::decode(&publish)?.3, Request::Publish(image));
         Ok(())
     }
 
