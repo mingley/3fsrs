@@ -16,7 +16,7 @@ tests exist and pass.
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority and relay, distributed consensus `unimplemented` |
-| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `unimplemented` |
+| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for the fixed-epoch tests below. Live reconfiguration and integrated QoS are `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
 | `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `unimplemented` |
@@ -99,6 +99,27 @@ failover boundary and must be fenced. The seeded test compares snapshots
 and packet traces across 384 steps for each seed (0, 1013 and u64::MAX).
 The loopback relay tests exercise the real typed routing RPC. No independent
 quorum, authenticated admin control plane or multi-machine election is tested.
+
+### Fixed-epoch storage
+
+Run `cargo test --locked -p threefs-storage --all-targets`. The history checker
+uses seeds 0, 17, 1013 and u64::MAX. It explores serial orders consistent
+with observed invocation and completion intervals for a single key. Each
+seed includes durable interruption after staging at the head and middle,
+interruption at tail publication, a lost acknowledgement for a deletion,
+asymmetric partitions, and concurrent mutations and reads. Retries resolve
+uncertain outcomes within the original operation interval. A negative
+control checks that the model rejects a read that moves backwards.
+
+The loopback tests run three TCP servers with independent stores and reopen
+them across runtime restarts. They exercise partial writes, truncation,
+extension, retry, deletion, missing and stale data, and physical bit flips.
+A 259-key simulated repair starts from a stale copy, drops the reply at the
+first page boundary and checks that the next pass installs only three images.
+It verifies tombstone replay, refuses an extra key and rejects a stale epoch.
+Crash tests also try to resync before resolving pending writes.
+The queue tests measure waiting in dispatches under mixed load. No device
+latency guarantee, exhaustive proof or independent-host failover is implied.
 
 ## 2. Verification layers
 

@@ -19,6 +19,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{Clock, Transport, validate_response};
 
+mod mesh;
+pub use mesh::TcpMesh;
+
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_CONNECTIONS: usize = 32;
 // Includes connections waiting for their next frame. Leave capacity for

@@ -201,14 +201,14 @@ index once and bounds the combined row count and logical metadata bytes.
 Pending rows shadow committed ones. Each call covers a consistent interval.
 Later pages see new state, so a repair protocol must capture concurrent
 mutations behind the cursor. This is the local scan mechanism from
-[the research notes](RESEARCH.md), without a network repair worker yet.
+[the research notes](RESEARCH.md), used by the fixed-epoch repair protocol below.
 
 The log assumes an ordered durable prefix and a filesystem honoring sync and
 exclusive advisory locks. An incomplete last append is trimmed. Corrupt
 complete records fail closed. Losing an entire valid suffix is undetectable
 without a second durable witness. The log currently grows with writes, and
 reopen time grows with history. A local deletion forgets the key's version.
-Distributed deletes will require replicated tombstones and retry identities.
+The replication layer retains tombstones and retry identities instead.
 
 ## 7. Management authority
 
@@ -241,3 +241,52 @@ bytes but get distinct response headers. Reconfirming after a cold fill
 prevents a long serialization from masking an expired lease. The simulation
 models candidate partitions using a shared authority. It does not model
 replication of the authority itself.
+
+## 8. Fixed-epoch replication
+
+The first implementation uses one trusted coordinator for an ordered chain
+of persistent replicas. One engine belongs to one replica of one chain.
+The coordinator sends each RPC itself, so a three-member write moves three
+full images across the coordinator's link. Direct peer forwarding and
+membership changes are future work. Private replica RPCs require trusted
+peers. A matching chain ID and version are routing checks, not authentication.
+
+### Commit and recovery
+
+1. Serialize writers by chunk ID using 256 bounded stripes. Read the head.
+   If a prior intent survived, complete its propagation before evaluating
+   another mutation. Reject a conflict or version overflow.
+2. Stage the next image durably at each non-tail replica, in order. At the
+   tail publish it in a single durable put. This is the visibility point.
+   Propagate commit in reverse, reaching the head last. A client timeout
+   anywhere in this sequence leaves the outcome unknown.
+3. A clean read linearizes at the selected replica. That replica cannot be
+   clean and behind a completed tail write because staging precedes tail
+   publication. A dirty read consults the tail and fails if it cannot reach
+   it. The caller must keep stale or missing disks out of service.
+4. A write, truncate, extend or remove stores the value and retry decision
+   in the same image. A deletion is a tombstone. The high-water mark is per
+   key, client and channel. Serialize requests within a channel. Reuse the same
+   request ID and operation on retry. An identical latest retry returns the
+   original version. Older requests and conflicting reuse fail. Skipping
+   deduplication gives up this guarantee. There are 256 receipts per key,
+   with no eviction, and 1,032,192 bytes available for logical data.
+
+### Repair boundaries
+
+Scrub and resync quiesce writes and reads through the coordinator. They scan
+at most 256 ordered IDs per page and bypass the hot cache when reading data.
+Compare the full image, including tombstones and retry decisions. Equal key
+counts after checking every tail key rule out extra records. Resync may fill
+a gap or advance an older copy. It refuses to replace the tail, roll back,
+clear pending state or overwrite a checksum error. Drain prior handlers and
+recover outstanding writes before changing disks. Resync preflights the
+non-tail indexes for pending writes, even for keys absent from the tail. A failed resync may have
+installed a prefix. Keep the disk out of service until the retry succeeds.
+
+The epoch is fixed for the lifetime of these endpoints. Do not start a second
+writer coordinator or change membership while an earlier chain can still
+serve requests. A future protocol must fence the old authority and resolve
+pending writes before advertising new members through management. The
+standalone deficit round robin queue currently measures selection order
+under contention. Integration with disk dispatch is pending.

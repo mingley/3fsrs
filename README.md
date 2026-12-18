@@ -6,7 +6,10 @@ upstream `vnext` architecture (CRAQ disaggregated storage, stateless POSIX
 metadata over transactional KV, erasure coding, KVCache, BlobKV, background GC,
 and high-throughput FUSE/USRBIO I/O).
 
-**Local chunk storage, RPC and routing management are available.** You can replay packet loss,
+**You can run three disk-backed replicas over TCP or deterministic simulation.**
+The [fixed-epoch chain](docs/ARCHITECTURE.md#8-fixed-epoch-replication)
+supports recoverable writes, reads from any serving member, durable retries,
+checksums and repair. Run `cargo test --locked -p threefs-storage` to replay packet loss,
 reordering, directed partitions and process restarts, or run the same typed
 echo over a multiplexed TCP connection. The protocol is specific to this Rust
 project. The local engine persists checksummed chunks, stages updates and replays its

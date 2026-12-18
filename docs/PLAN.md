@@ -89,7 +89,12 @@ Acceptance:
 - `RoutingInfoVersion` and `ChainVersion` monotonicity invariants hold across
   randomized admin operations.
 
-## Phase 4 — storage server and CRAQ replication (`threefs-storage`)
+## Phase 4 — storage server and CRAQ replication (`threefs-storage`, in progress)
+
+The [fixed-epoch implementation](ARCHITECTURE.md#8-fixed-epoch-replication)
+exercises replication, retries and quiescent repair. Remaining work includes
+lease-fenced reconfiguration, online repair, read batching, peer forwarding
+and integration of the queue with disk dispatch.
 
 Deliverables:
 - Per-chunk lock manager (shared read / exclusive write / `READ_LOCK` batching).

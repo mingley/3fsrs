@@ -1,0 +1,442 @@
+//! Private RPCs between trusted replicas. Version 1 uses network byte order.
+//! A request starts with a schema byte, chain and epoch (u32 each), and an ID.
+//! IDs have a u16 byte count. Zero is reserved for an absent scan cursor.
+//! Images are a u32 version, a u32 length and the bytes. Decoding an image
+//! shares its immutable frame allocation. The outer RPC supplies both CRCs.
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_proto::{MessagePacket, ServiceId};
+
+pub const MAX_KEY: usize = 4096;
+pub const MAX_IMAGE: usize = 1 << 20;
+pub const MAX_PAGE: u16 = 256;
+const SCHEMA: u8 = 1;
+const INSPECT: u16 = 100;
+const STAGE: u16 = 101;
+const COMMIT: u16 = 102;
+const INSTALL: u16 = 103;
+const SCAN: u16 = 104;
+const VERIFY: u16 = 105;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Inspect,
+    Stage(Image),
+    Commit(ChunkVer),
+    Install(Image),
+    Scan {
+        start: Option<ChunkId>,
+        limit: u16,
+    },
+    /// Inspect while bypassing the hot cache to check the persisted bytes.
+    Verify,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub version: ChunkVer,
+    pub bytes: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub committed: Option<Image>,
+    pub pending: Option<Image>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    View(View),
+    Ack,
+    /// Sorted IDs, with the first unreturned ID as the inclusive cursor.
+    Page {
+        ids: Vec<ChunkId>,
+        next: Option<ChunkId>,
+    },
+}
+
+fn invalid() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::InvalidArgument, "invalid storage RPC")
+}
+
+fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
+    let header = packet.header;
+    if header.service != ServiceId::Storage
+        || !(INSPECT..=VERIFY).contains(&header.method_id)
+        || header.is_response != response
+    {
+        return Err(invalid());
+    }
+    if header.status.is_some() {
+        // Enforce the same direction, size and UTF-8 checks for locally
+        // constructed errors as for frames decoded by the transport.
+        packet.encode_parts()?;
+        packet.clone().into_result()?;
+    }
+    let mut input = packet.payload.bytes().clone();
+    if input.try_get_u8().map_err(|_| invalid())? != SCHEMA {
+        return Err(ThreeFsError::new(
+            StatusCode::VersionMismatch,
+            "unsupported storage RPC version",
+        ));
+    }
+    Ok(input)
+}
+
+fn put_id(out: &mut BytesMut, id: Option<&ChunkId>) -> Result<()> {
+    if let Some(key) = id {
+        let bytes = key.as_bytes();
+        if !(1..=MAX_KEY).contains(&bytes.len()) {
+            return Err(invalid());
+        }
+        out.put_u16(bytes.len() as u16);
+        out.extend_from_slice(bytes);
+    } else {
+        out.put_u16(0);
+    }
+    Ok(())
+}
+
+fn get_id(input: &mut Bytes) -> Result<Option<ChunkId>> {
+    let len = input.try_get_u16().map_err(|_| invalid())? as usize;
+    if len > MAX_KEY || len > input.len() {
+        return Err(invalid());
+    }
+    let key = (len != 0).then(|| ChunkId::new(&input[..len]));
+    input.advance(len);
+    Ok(key)
+}
+
+impl Image {
+    fn write(&self, out: &mut BytesMut) -> Result<()> {
+        if self.bytes.len() > MAX_IMAGE {
+            return Err(invalid());
+        }
+        out.put_u32(self.version.get());
+        out.put_u32(self.bytes.len() as u32);
+        out.extend_from_slice(&self.bytes);
+        Ok(())
+    }
+
+    fn read(input: &mut Bytes) -> Result<Self> {
+        let version = ChunkVer(input.try_get_u32().map_err(|_| invalid())?);
+        let len = input.try_get_u32().map_err(|_| invalid())? as usize;
+        if len > MAX_IMAGE || len > input.len() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            version,
+            bytes: input.split_to(len),
+        })
+    }
+}
+
+impl Request {
+    pub fn packet(
+        &self,
+        chain: ChainId,
+        epoch: ChainVersion,
+        id: &ChunkId,
+        rpc_id: u64,
+    ) -> Result<MessagePacket> {
+        let mut out = BytesMut::with_capacity(32);
+        out.put_u8(SCHEMA);
+        out.put_u32(chain.get());
+        out.put_u32(epoch.get());
+        put_id(&mut out, Some(id))?;
+        let method = match self {
+            Self::Inspect => INSPECT,
+            Self::Verify => VERIFY,
+            Self::Stage(image) => {
+                image.write(&mut out)?;
+                STAGE
+            }
+            Self::Install(image) => {
+                image.write(&mut out)?;
+                INSTALL
+            }
+            Self::Commit(version) => {
+                out.put_u32(version.get());
+                COMMIT
+            }
+            Self::Scan { start, limit } => {
+                if !(1..=MAX_PAGE).contains(limit) {
+                    return Err(invalid());
+                }
+                put_id(&mut out, start.as_ref())?;
+                out.put_u16(*limit);
+                SCAN
+            }
+        };
+        Ok(MessagePacket::request(
+            ServiceId::Storage,
+            method,
+            rpc_id,
+            out.freeze(),
+        ))
+    }
+
+    pub fn decode(packet: &MessagePacket) -> Result<(ChainId, ChainVersion, ChunkId, Self)> {
+        let mut input = body(packet, false)?;
+        let chain = ChainId(input.try_get_u32().map_err(|_| invalid())?);
+        let epoch = ChainVersion(input.try_get_u32().map_err(|_| invalid())?);
+        let id = get_id(&mut input)?.ok_or_else(invalid)?;
+        let request = match packet.header.method_id {
+            INSPECT => Self::Inspect,
+            VERIFY => Self::Verify,
+            STAGE => Self::Stage(Image::read(&mut input)?),
+            INSTALL => Self::Install(Image::read(&mut input)?),
+            COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
+            SCAN => {
+                let start = get_id(&mut input)?;
+                let limit = input.try_get_u16().map_err(|_| invalid())?;
+                if !(1..=MAX_PAGE).contains(&limit) {
+                    return Err(invalid());
+                }
+                Self::Scan { start, limit }
+            }
+            _ => return Err(invalid()),
+        };
+        if !input.is_empty() {
+            return Err(invalid());
+        }
+        Ok((chain, epoch, id, request))
+    }
+}
+
+fn check_page(ids: &[ChunkId], next: Option<&ChunkId>) -> Result<()> {
+    if ids.len() > MAX_PAGE as usize
+        || !ids.is_sorted_by(|a, b| a < b)
+        || next.is_some_and(|key| ids.last().is_none_or(|last| key <= last))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+impl Reply {
+    pub fn packet(&self, request: &MessagePacket) -> Result<MessagePacket> {
+        let mut out = BytesMut::with_capacity(32);
+        out.put_u8(SCHEMA);
+        match (self, Request::decode(request)?.3) {
+            (Self::Ack, Request::Stage(_) | Request::Commit(_) | Request::Install(_)) => {}
+            (Self::View(view), Request::Inspect | Request::Verify) => {
+                let mask =
+                    u8::from(view.committed.is_some()) | (u8::from(view.pending.is_some()) << 1);
+                out.put_u8(mask);
+                for image in view.committed.iter().chain(&view.pending) {
+                    image.write(&mut out)?;
+                }
+            }
+            (Self::Page { ids, next }, Request::Scan { start, limit }) => {
+                check_page(ids, next.as_ref())?;
+                if ids.len() > limit as usize
+                    || ids
+                        .first()
+                        .zip(start.as_ref())
+                        .is_some_and(|(first, from)| first < from)
+                {
+                    return Err(invalid());
+                }
+                out.put_u16(ids.len() as u16);
+                for id in ids {
+                    put_id(&mut out, Some(id))?;
+                }
+                put_id(&mut out, next.as_ref())?;
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(request.response(out.freeze()))
+    }
+
+    /// The transport checks correlation against the outstanding request.
+    pub fn decode(packet: &MessagePacket) -> Result<Self> {
+        let mut input = body(packet, true)?;
+        let reply = match packet.header.method_id {
+            STAGE | INSTALL | COMMIT => Self::Ack,
+            INSPECT | VERIFY => {
+                let mask = input.try_get_u8().map_err(|_| invalid())?;
+                if mask > 3 {
+                    return Err(invalid());
+                }
+                Self::View(View {
+                    committed: (mask & 1 != 0)
+                        .then(|| Image::read(&mut input))
+                        .transpose()?,
+                    pending: (mask & 2 != 0)
+                        .then(|| Image::read(&mut input))
+                        .transpose()?,
+                })
+            }
+            SCAN => {
+                let n = input.try_get_u16().map_err(|_| invalid())?;
+                if n > MAX_PAGE {
+                    return Err(invalid());
+                }
+                let ids = (0..n)
+                    .map(|_| get_id(&mut input)?.ok_or_else(invalid))
+                    .collect::<Result<Vec<_>>>()?;
+                let next = get_id(&mut input)?;
+                check_page(&ids, next.as_ref())?;
+                Self::Page { ids, next }
+            }
+            _ => return Err(invalid()),
+        };
+        if !input.is_empty() {
+            return Err(invalid());
+        }
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(req: Request) -> Result<MessagePacket> {
+        req.packet(ChainId(3), ChainVersion(4), &ChunkId::new([0, 0xff]), 42)
+    }
+
+    fn malformed(original: &MessagePacket) {
+        let data = original.payload.bytes();
+        let mut bad = original.clone();
+        let mut reject = |bytes: Bytes| {
+            bad.payload = bytes.into();
+            if bad.header.is_response {
+                assert!(Reply::decode(&bad).is_err());
+            } else {
+                assert!(Request::decode(&bad).is_err());
+            }
+        };
+        for end in 0..data.len() {
+            reject(data.slice(..end));
+        }
+        let mut changed = data.to_vec();
+        changed[0] += 1;
+        reject(changed.into());
+        let mut extra = data.to_vec();
+        extra.push(0);
+        reject(extra.into());
+    }
+
+    #[test]
+    fn every_method_roundtrips_and_rejects_partial_or_extended_bodies() -> Result<()> {
+        let image = Image {
+            version: ChunkVer(1),
+            bytes: Bytes::from_static(b"new"),
+        };
+        let view = Reply::View(View {
+            committed: Some(image.clone()),
+            pending: Some(Image {
+                version: ChunkVer(2),
+                bytes: Bytes::new(),
+            }),
+        });
+        let key = ChunkId::new([0, 0xff]);
+        let scan = Request::Scan {
+            start: Some(key.clone()),
+            limit: MAX_PAGE,
+        };
+        let page = Reply::Page {
+            ids: vec![key.clone()],
+            next: Some(ChunkId::new([1])),
+        };
+        for (req, rsp) in [
+            (Request::Inspect, view.clone()),
+            (Request::Verify, view),
+            (Request::Stage(image.clone()), Reply::Ack),
+            (Request::Commit(image.version), Reply::Ack),
+            (Request::Install(image), Reply::Ack),
+            (scan, page),
+        ] {
+            let msg = MessagePacket::decode(packet(req.clone())?.encode()?)?;
+            assert_eq!(
+                Request::decode(&msg)?,
+                (ChainId(3), ChainVersion(4), key.clone(), req)
+            );
+            let answer = MessagePacket::decode(rsp.packet(&msg)?.encode()?)?;
+            assert!(answer.header.is_response_to(&msg.header));
+            assert_eq!(Reply::decode(&answer)?, rsp);
+            assert!(Request::decode(&answer).is_err());
+            assert!(Reply::decode(&msg).is_err());
+            malformed(&msg);
+            malformed(&answer);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn route_bounds_and_shared_image() -> Result<()> {
+        for size in [0, MAX_KEY + 1] {
+            let id = ChunkId::new(vec![0; size]);
+            assert!(
+                Request::Inspect
+                    .packet(ChainId(3), ChainVersion(4), &id, 1)
+                    .is_err()
+            );
+        }
+        let mut image = Image {
+            version: ChunkVer(1),
+            bytes: Bytes::from(vec![42; MAX_IMAGE + 1]),
+        };
+        assert!(packet(Request::Stage(image.clone())).is_err());
+        image.bytes.truncate(MAX_IMAGE);
+        let mut req = packet(Request::Install(image))?;
+        let Request::Install(received) = Request::decode(&req)?.3 else {
+            panic!()
+        };
+        assert_eq!(
+            received.bytes.as_ptr(),
+            req.payload.as_bytes()[21..].as_ptr()
+        );
+        let mut forged = req.payload.as_bytes().to_vec();
+        forged[17..21].fill(0xff);
+        req.payload = forged.into();
+        assert!(Request::decode(&req).is_err());
+
+        let mut inspect = packet(Request::Inspect)?;
+        assert!(Reply::Ack.packet(&inspect).is_err());
+        assert!(Reply::decode(&inspect.response(vec![SCHEMA, 4])).is_err());
+        let error = ThreeFsError::new(StatusCode::VersionMismatch, "wrong chain");
+        assert_eq!(
+            Reply::decode(&inspect.error_response(&error)).unwrap_err(),
+            error
+        );
+        inspect.header.service = ServiceId::Meta;
+        assert!(Request::decode(&inspect).is_err());
+        inspect.header.service = ServiceId::Storage;
+        inspect.header.method_id = 12;
+        assert!(Request::decode(&inspect).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repair_pages_are_bounded_and_make_progress() -> Result<()> {
+        let scan = |limit| packet(Request::Scan { start: None, limit });
+        assert!(scan(0).is_err());
+        assert!(scan(MAX_PAGE + 1).is_err());
+        let req = scan(2)?;
+        let key = ChunkId::new([7]);
+        for ids in [vec![], vec![key.clone()], vec![key.clone(), key.clone()]] {
+            assert!(
+                Reply::Page {
+                    ids,
+                    next: Some(key.clone())
+                }
+                .packet(&req)
+                .is_err()
+            );
+        }
+        let too_many = req.response(vec![SCHEMA, 1, 1]);
+        assert!(Reply::decode(&too_many).is_err());
+        let duplicate = req.response(vec![SCHEMA, 0, 2, 0, 1, 7, 0, 1, 7, 0, 0]);
+        assert!(Reply::decode(&duplicate).is_err());
+        let page = Reply::Page {
+            ids: vec![key],
+            next: None,
+        };
+        assert_eq!(Reply::decode(&page.packet(&req)?)?, page);
+        Ok(())
+    }
+}

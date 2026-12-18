@@ -391,6 +391,12 @@ impl ChunkEngine {
             .ok_or_else(missing)
     }
 
+    /// Pin an uncommitted version for replication and recovery only.
+    /// Never expose these bytes as a locally committed read.
+    pub fn pending(&self, id: &ChunkId) -> Option<Arc<Chunk>> {
+        self.index.read().unwrap().pending.get(id).cloned()
+    }
+
     pub fn is_current(&self, id: &ChunkId, cached: &Weak<Chunk>) -> bool {
         self.index
             .read()

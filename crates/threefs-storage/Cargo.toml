@@ -10,6 +10,12 @@ publish.workspace = true
 description = "CRAQ storage server, resync/verify workers, and QoS fair queuing for 3fsrs"
 
 [dependencies]
+threefs-proto.workspace = true
+threefs-net.workspace = true
+threefs-chunk.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+sha2 = "0.10"
 threefs-core.workspace = true
 
 [lints]

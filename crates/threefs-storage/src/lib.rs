@@ -1,10 +1,18 @@
-//! Storage server and CRAQ chain replication engine for `3fsrs`.
-//!
-//! Planned Phase 4 responsibilities (referencing `src/storage` in upstream `vnext`):
-//! - linearizable head -> middle -> tail chain replication fenced by `ChainVersion`;
-//! - apportioned reads from any `Serving` target with dirty-chunk tail resolution;
-//! - request deduplication by `(ClientId, ChannelId, ChannelSeqNum)`;
-//! - `ResyncWorker`, `VerifyWorker`, `HotChunkCache`, and `UserQosFairQueue`.
+//! Fixed-epoch chain replication over the same RPCs in simulation and TCP.
+//! A trusted coordinator serializes each key. Each replica owns a dedicated
+//! chunk store. Membership changes and failover require external fencing.
+
+mod chain;
+mod qos;
+mod replica;
+mod value;
+mod wire;
+
+pub use chain::Chain;
+pub use qos::UserQosFairQueue;
+pub use replica::Replica;
+pub use value::{MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId};
+pub use wire::MAX_KEY;
 
 use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
 
@@ -13,7 +21,7 @@ use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
 pub struct StorageServer;
 
 impl StorageServer {
-    /// Starts a storage daemon (explicitly unimplemented until Phase 4).
+    /// Starts a storage daemon (standalone daemon is not configured).
     pub fn start() -> Result<Self> {
         Err(ThreeFsError::unimplemented(
             "threefs_storage::StorageServer::start",
@@ -28,7 +36,7 @@ pub const fn subsystem_info() -> SubsystemInfo {
         crate_name: "threefs-storage",
         upstream_path: "src/storage/{service,update,sync,aio,store,worker}",
         target_phase: "Phase 4",
-        state: ImplementationState::BootstrapStub,
+        state: ImplementationState::Partial,
     }
 }
 

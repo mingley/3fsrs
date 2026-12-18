@@ -1,0 +1,452 @@
+//! Durable transitions for one trusted, fixed-epoch replica. All replication
+//! operations for an engine must share this instance. The coordinator holds
+//! the chain guard across RPCs, while local locks never span a network wait.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use bytes::Bytes;
+use threefs_chunk::{Chunk, ChunkEngine};
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
+};
+use threefs_proto::MessagePacket;
+
+use crate::wire::{Image, Reply, Request, View};
+
+#[derive(Default)]
+struct KeyLocks(Mutex<BTreeMap<ChunkId, Arc<RwLock<()>>>>);
+
+impl KeyLocks {
+    // The map owns one reference while a key is active. Acquisition and
+    // release never wait on the per-key lock while holding the map lock.
+    fn run<T>(&self, id: &ChunkId, shared: bool, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        let gate = self
+            .0
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default()
+            .clone();
+        let result = if shared {
+            let _read = gate.read().unwrap();
+            op()
+        } else {
+            let _write = gate.write().unwrap();
+            op()
+        };
+        let mut keys = self.0.lock().unwrap();
+        if Arc::strong_count(&gate) == 2 {
+            keys.remove(id);
+        }
+        // Drop under the map lock so racing releases cannot both miss cleanup.
+        drop(gate);
+        result
+    }
+}
+
+struct Entry {
+    identity: Weak<Chunk>,
+    bytes: Bytes,
+}
+
+// At most 16 MiB of verified payload and 512 weak references per replica.
+// An immutable cached read can outlive the physical allocation independently.
+const SHARD_BYTES: usize = 1 << 20;
+const SHARD_ENTRIES: usize = 32;
+
+#[derive(Default)]
+struct HotChunkCache([Mutex<VecDeque<Entry>>; 16]);
+
+impl HotChunkCache {
+    fn read(&self, chunk: &Arc<Chunk>, verify: bool) -> Result<Bytes> {
+        let shard = &self.0[crc32c(chunk.meta().id.as_bytes()) as usize % self.0.len()];
+        let identity = Arc::downgrade(chunk);
+        {
+            let mut entries = shard.lock().unwrap();
+            if let Some(index) = entries.iter().position(|e| e.identity.ptr_eq(&identity)) {
+                let hit = entries.remove(index).unwrap();
+                // Scrubbing evicts even a valid cached copy before reading disk.
+                if !verify {
+                    let data = hit.bytes.clone();
+                    entries.push_front(hit);
+                    return Ok(data);
+                }
+            }
+        }
+        let bytes = Bytes::from(chunk.read()?);
+        if !verify && bytes.len() <= SHARD_BYTES {
+            let mut entries = shard.lock().unwrap();
+            let mut remaining = SHARD_BYTES - bytes.len();
+            entries.retain(|entry| {
+                if entry.identity.strong_count() == 0
+                    || entry.identity.ptr_eq(&identity)
+                    || entry.bytes.len() > remaining
+                {
+                    return false;
+                }
+                remaining -= entry.bytes.len();
+                true
+            });
+            entries.truncate(SHARD_ENTRIES - 1);
+            entries.push_front(Entry {
+                identity,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+/// An internal storage endpoint. The tail publishes a write in one durable
+/// step. Other replicas retain pending data until a matching acknowledgement.
+pub struct Replica {
+    engine: Arc<ChunkEngine>,
+    chain: ChainId,
+    epoch: ChainVersion,
+    tail: bool,
+    locks: KeyLocks,
+    cache: HotChunkCache,
+}
+
+fn mismatch(message: &'static str) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::VersionMismatch, message)
+}
+
+fn identical(chunk: &Chunk, image: &Image) -> Result<()> {
+    if chunk.read()? != image.bytes {
+        return Err(ThreeFsError::new(
+            StatusCode::ChecksumMismatch,
+            "different data for the same chunk version",
+        ));
+    }
+    Ok(())
+}
+
+impl Replica {
+    pub fn new(engine: Arc<ChunkEngine>, chain: ChainId, epoch: ChainVersion, tail: bool) -> Self {
+        Self {
+            engine,
+            chain,
+            epoch,
+            tail,
+            locks: KeyLocks::default(),
+            cache: HotChunkCache::default(),
+        }
+    }
+
+    pub fn clear_cache(&self) {
+        for shard in &self.cache.0 {
+            shard.lock().unwrap().clear();
+        }
+    }
+
+    pub fn handle(&self, packet: MessagePacket) -> Result<MessagePacket> {
+        let (chain, epoch, id, request) = Request::decode(&packet)?;
+        if (chain, epoch) != (self.chain, self.epoch) {
+            return Err(mismatch("wrong chain or routing epoch"));
+        }
+        let reply = match request {
+            Request::Scan { start, limit } => {
+                let page =
+                    self.engine
+                        .sync_page(&[], start.as_ref(), usize::from(limit), 1 << 20)?;
+                // Maintenance requires a clean cut even for pending-only
+                // keys that have not reached the authoritative tail.
+                if page.entries.iter().any(|entry| entry.pending) {
+                    return Err(ThreeFsError::new(
+                        StatusCode::TransactionConflict,
+                        "recover pending writes before maintenance",
+                    ));
+                }
+                Reply::Page {
+                    ids: page
+                        .entries
+                        .into_iter()
+                        .map(|entry| entry.meta.id)
+                        .collect(),
+                    next: page.next,
+                }
+            }
+            Request::Inspect => self.locks.run(&id, true, || self.inspect(&id, false))?,
+            // Exclude cache fills during a scrub, including on CRC failure.
+            Request::Verify => self.locks.run(&id, false, || self.inspect(&id, true))?,
+            Request::Stage(image) => self
+                .locks
+                .run(&id, false, || self.write(&id, image, false))?,
+            Request::Install(image) => self
+                .locks
+                .run(&id, false, || self.write(&id, image, true))?,
+            Request::Commit(version) => self.locks.run(&id, false, || self.commit(&id, version))?,
+        };
+        reply.packet(&packet)
+    }
+
+    fn committed(&self, id: &ChunkId) -> Result<Option<Arc<Chunk>>> {
+        match self.engine.get(id) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(err) if err.code() == StatusCode::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn inspect(&self, id: &ChunkId, verify: bool) -> Result<Reply> {
+        let committed = if let Some(chunk) = self.committed(id)? {
+            Some(Image {
+                version: chunk.meta().version,
+                bytes: self.cache.read(&chunk, verify)?,
+            })
+        } else {
+            None
+        };
+        let pending = if let Some(chunk) = self.engine.pending(id) {
+            Some(Image {
+                version: chunk.meta().version,
+                bytes: chunk.read()?.into(),
+            })
+        } else {
+            None
+        };
+        Ok(Reply::View(View { committed, pending }))
+    }
+
+    fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
+        if let Some(staged) = self.engine.pending(id) {
+            if staged.meta().version != image.version {
+                return Err(ThreeFsError::new(
+                    StatusCode::TransactionConflict,
+                    "resolve pending version before another update",
+                ));
+            }
+            identical(&staged, &image)?;
+            if install || self.tail {
+                self.engine.commit(id, image.version)?;
+            }
+            return Ok(Reply::Ack);
+        }
+
+        let current = self.committed(id)?;
+        let previous = current.as_ref().map_or(0, |c| c.meta().version.get());
+        let incoming = image.version.get();
+        if let Some(existing) = current
+            && incoming == previous
+        {
+            identical(&existing, &image)?;
+            return Ok(Reply::Ack);
+        }
+        // Repair may skip a prefix of committed versions. Ordinary updates
+        // must form an unbroken sequence beginning at one, without wrapping.
+        if incoming <= previous || (!install && incoming - previous != 1) {
+            return Err(mismatch("invalid chunk version progression"));
+        }
+        if self.tail || install {
+            self.engine.put(id.clone(), image.version, &image.bytes)?;
+        } else {
+            self.engine.stage(id.clone(), image.version, &image.bytes)?;
+        }
+        Ok(Reply::Ack)
+    }
+
+    fn commit(&self, id: &ChunkId, version: ChunkVer) -> Result<Reply> {
+        if self
+            .committed(id)?
+            .is_some_and(|c| c.meta().version == version)
+        {
+            return Ok(Reply::Ack);
+        }
+        if self.tail
+            || self
+                .engine
+                .pending(id)
+                .is_none_or(|c| c.meta().version != version)
+        {
+            return Err(mismatch("commit does not match a staged version"));
+        }
+        self.engine.commit(id, version)?;
+        Ok(Reply::Ack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CHAIN: ChainId = ChainId(3);
+    const EPOCH: ChainVersion = ChainVersion(12);
+
+    struct Disk(PathBuf);
+
+    impl Disk {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("threefs-replica-{}-{n}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn open(&self, tail: bool) -> Replica {
+            Replica::new(
+                Arc::new(ChunkEngine::open(&self.0).unwrap()),
+                CHAIN,
+                EPOCH,
+                tail,
+            )
+        }
+    }
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn image(version: u32, bytes: &'static [u8]) -> Image {
+        Image {
+            version: ChunkVer(version),
+            bytes: Bytes::from_static(bytes),
+        }
+    }
+
+    fn run(replica: &Replica, request: Request) -> Result<Reply> {
+        let msg = request.packet(CHAIN, EPOCH, &ChunkId::new([1]), 100)?;
+        Reply::decode(&replica.handle(msg)?)
+    }
+
+    #[test]
+    fn dirty_replay_and_repair_never_lose_a_pending_update() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(false);
+        let first = image(1, b"one");
+        let second = image(2, b"two");
+        for (chain, epoch) in [(CHAIN, ChainVersion(11)), (ChainId(2), EPOCH)] {
+            let msg =
+                Request::Stage(first.clone()).packet(chain, epoch, &ChunkId::new([1]), 100)?;
+            assert_eq!(
+                r.handle(msg).unwrap_err().code(),
+                StatusCode::VersionMismatch
+            );
+        }
+        assert_eq!(r.engine.used_slots(), 0);
+        assert!(run(&r, Request::Stage(second.clone())).is_err());
+        assert_eq!(run(&r, Request::Stage(first.clone()))?, Reply::Ack);
+        drop(r);
+
+        let r = disk.open(false);
+        assert_eq!(run(&r, Request::Stage(first.clone()))?, Reply::Ack);
+        assert!(run(&r, Request::Stage(image(1, b"other"))).is_err());
+        assert!(run(&r, Request::Install(second.clone())).is_err());
+        assert!(run(&r, Request::Commit(ChunkVer(2))).is_err());
+        assert_eq!(
+            run(&r, Request::Inspect)?,
+            Reply::View(View {
+                committed: None,
+                pending: Some(first)
+            })
+        );
+        assert_eq!(run(&r, Request::Commit(ChunkVer(1)))?, Reply::Ack);
+        run(&r, Request::Stage(second.clone()))?;
+        // A duplicated acknowledgement must not commit the next write.
+        run(&r, Request::Commit(ChunkVer(1)))?;
+        assert!(r.engine.pending(&ChunkId::new([1])).is_some());
+        run(&r, Request::Install(second.clone()))?;
+        assert_eq!(
+            run(&r, Request::Inspect)?,
+            Reply::View(View {
+                committed: Some(second),
+                pending: None
+            })
+        );
+        run(&r, Request::Install(image(5, b"five")))?;
+        assert!(run(&r, Request::Install(image(4, b"four"))).is_err());
+        assert_eq!(r.engine.used_slots(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_tracks_handle_identity_and_scrubbing_rereads_disk() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(true);
+        let first = image(1, b"one");
+        run(&r, Request::Stage(first.clone()))?;
+        run(&r, Request::Stage(first.clone()))?;
+        let clean = Reply::View(View {
+            committed: Some(first),
+            pending: None,
+        });
+        assert_eq!(run(&r, Request::Inspect)?, clean);
+        assert_eq!(run(&r, Request::Inspect)?, clean);
+        let next = image(2, b"two");
+        run(&r, Request::Stage(next.clone()))?;
+        assert_eq!(r.engine.used_slots(), 1);
+        assert_eq!(
+            run(&r, Request::Inspect)?,
+            Reply::View(View {
+                committed: Some(next),
+                pending: None
+            })
+        );
+
+        let path = disk.0.join("extents.bin");
+        let chunk = r.engine.get(&ChunkId::new([1]))?;
+        let offset = u64::from(chunk.meta().position.slot)
+            * u64::from(threefs_chunk::EngineConfig::default().slot_size);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .write_all_at(b"!", offset)?;
+        for request in [Request::Verify, Request::Inspect] {
+            assert_eq!(
+                run(&r, request).unwrap_err().code(),
+                StatusCode::ChecksumMismatch
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hot_shard_bounds_both_payload_bytes_and_entry_count() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(true);
+        let mut keys = (0_u32..)
+            .map(|i| ChunkId::new(i.to_be_bytes()))
+            .filter(|id| (crc32c(id.as_bytes()) as usize).is_multiple_of(r.cache.0.len()));
+        for (size, capacity) in [(1, SHARD_ENTRIES), (65536, SHARD_BYTES / 65536)] {
+            let bytes = vec![7; size];
+            for id in keys.by_ref().take(capacity + 1) {
+                let chunk = r.engine.put(id, ChunkVer(1), &bytes)?;
+                let first = r.cache.read(&chunk, false)?;
+                let hit = r.cache.read(&chunk, false)?;
+                assert_eq!(first.as_ptr(), hit.as_ptr());
+            }
+            assert_eq!(r.cache.0[0].lock().unwrap().len(), capacity);
+            r.clear_cache();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn key_gates_share_reads_and_reclaim_after_errors() -> Result<()> {
+        let locks = KeyLocks::default();
+        let key = ChunkId::new([1]);
+        locks.run(&key, true, || {
+            let gate = locks.0.lock().unwrap()[&key].clone();
+            assert!(gate.try_read().is_ok());
+            assert!(gate.try_write().is_err());
+            locks.run(&ChunkId::new([2]), false, || Ok(()))
+        })?;
+        let failed: Result<()> = locks.run(&key, false, || {
+            let gate = locks.0.lock().unwrap()[&key].clone();
+            assert!(gate.try_read().is_err());
+            Err(mismatch("expected test failure"))
+        });
+        assert!(failed.is_err());
+        assert!(locks.0.lock().unwrap().is_empty());
+        Ok(())
+    }
+}
