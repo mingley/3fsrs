@@ -134,6 +134,9 @@ using real on-disk records. Opening the cluster completes all pending writes
 before the first read and rejects a pending middle without a head intent.
 The transport suite checks that the local socket pairs reject other clients.
 
+See the [scrub experiment](SCRUB_EXPERIMENT.md) for exact RPC and payload
+counts, paired measurements and controls against the earlier Rust coordinator.
+
 The scrub tests exercise malformed manifests, maximum-width keys, a warm
 cache over a corrupted disk, and two different valid images with the same
 length, version and CRC32C. Both verification and repair reject their distinct
@@ -159,6 +162,25 @@ and retry. The route tests interrupt 16 initializations, 15 rotations and
 15 replacements around file sync, rename and directory sync. The injected
 errors exercise recovery from surviving files. Simultaneous host loss and
 filesystem rollback remain outside this evidence.
+
+Run `python3 scripts/check_rotation_restart.py` after a release CLI build.
+On Linux with `be5f1230abc086d7393d8073e2db6f8aae6295bf`, all 20 child
+rotations were killed. Three still had the prior epoch. The rest had a new
+root decision, with zero, one, two or three changed member records in four,
+four, four and five cases respectively. The harness reads the surviving
+decision before replay, verifies the ensuing route and checks data on all
+three nodes before retrying the rotation and write. All 60 reads, 20 rotation
+retries, 20 write retries and 40 scrubs passed. Scheduling determines the
+observed cuts. These are process deaths with the kernel still running.
+
+### User admission
+
+The `Dispatcher` tests include synchronous polls at cancellation boundaries
+and handoff under saturation. Integration tests in
+[`dispatch.rs`](../crates/threefs-storage/tests/dispatch.rs) use a real
+three-store cluster for mixed updates, reads, retries, cancellation and
+scrubbing. A dispatch grant bounds active callers. Detached work from a
+cancelled RPC can still finish, so the test makes no physical latency claim.
 
 ### Local cluster process interruption
 

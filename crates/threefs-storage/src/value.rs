@@ -79,7 +79,7 @@ impl Mutation {
         hash.finalize().into()
     }
 
-    fn checked_end(&self) -> Result<usize> {
+    pub(crate) fn checked_end(&self) -> Result<usize> {
         let end = match self {
             Self::Write { offset, data } => (*offset as usize).checked_add(data.len()),
             Self::Truncate(n) | Self::Extend(n) => Some(*n as usize),

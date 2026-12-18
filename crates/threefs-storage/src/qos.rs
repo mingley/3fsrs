@@ -98,6 +98,20 @@ impl<T> UserQosFairQueue<T> {
         Ok(())
     }
 
+    /// Remove a waiting job without advancing the round or spending credit.
+    /// Search only this user's bounded FIFO. An emptied queue loses its turn.
+    pub(crate) fn cancel(&mut self, uid: Uid, mut matches: impl FnMut(&T) -> bool) -> Option<T> {
+        let queue = self.queues.get_mut(&uid)?;
+        let index = queue.iter().position(|(_, item)| matches(item))?;
+        let (_, item) = queue.remove(index)?;
+        self.len -= 1;
+        if queue.is_empty() {
+            self.queues.remove(&uid);
+            self.active.retain(|turn| turn.uid != uid);
+        }
+        Some(item)
+    }
+
     /// Select one job, or return None only if the device is idle.
     pub fn dequeue(&mut self) -> Option<T> {
         while !self.active.is_empty() {
@@ -165,6 +179,28 @@ mod tests {
         assert_eq!(q.dequeue(), Some('c'));
         assert_eq!(q.dequeue(), Some('b'));
         assert_eq!(q.dequeue(), None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn cancel_releases_capacity_and_idle_credit_without_disturbing_other_users() {
+        let mut q = UserQosFairQueue::new(4, 8, 3, 4).unwrap();
+        for id in [1, 2, 3] {
+            q.enqueue(Uid(1), 8, id).unwrap();
+        }
+        q.enqueue(Uid(2), 4, 4).unwrap();
+        assert_eq!(q.cancel(Uid(2), |id| *id == 2), None);
+        assert_eq!(q.cancel(Uid(1), |id| *id == 2), Some(2));
+        assert_eq!(q.len(), 3);
+        q.enqueue(Uid(2), 4, 5).unwrap();
+        assert_eq!(q.dequeue(), Some(4));
+        // User 1 accumulated two quanta while waiting. Cancelling its
+        // remaining jobs must prevent that credit carrying into a new turn.
+        assert_eq!(q.cancel(Uid(1), |_| true), Some(1));
+        assert_eq!(q.cancel(Uid(1), |_| true), Some(3));
+        q.enqueue(Uid(1), 8, 6).unwrap();
+        assert_eq!(q.dequeue(), Some(5));
+        assert_eq!(q.dequeue(), Some(6));
         assert!(q.is_empty());
     }
 

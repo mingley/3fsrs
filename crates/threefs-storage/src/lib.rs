@@ -3,6 +3,7 @@
 //! chunk store. Local rotation requires one exclusive store authority.
 
 mod chain;
+mod dispatch;
 mod local;
 mod qos;
 mod replica;
@@ -12,6 +13,7 @@ mod value;
 mod wire;
 
 pub use chain::Chain;
+pub use dispatch::Dispatcher;
 pub use local::LocalChain;
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;

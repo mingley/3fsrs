@@ -297,9 +297,13 @@ installed a prefix. Keep the disk out of service until the retry succeeds.
 The epoch is fixed for each endpoint session. The [rotation protocol](RECONFIGURATION.md)
 drains all admitted handlers and blocks further traffic through old endpoints
 before recovering, verifying and publishing a different order. A remote
-deployment still needs independent fencing of disconnected readers and writers. The
-standalone deficit round robin queue currently measures selection order
-under contention. Integration with disk dispatch is pending.
+deployment still needs independent fencing of disconnected readers and writers. For admission, share one `Dispatcher` across the callers of a chain.
+It enforces a grant window and per-user and total queue bounds before
+acquiring key locks. Deficit round robin charges logical bytes with a
+4 KiB minimum. Calls require a trusted user identity and read estimate.
+Cancellation returns a grant even during handoff. Direct calls to `Chain`
+bypass admission. This limits concurrent caller work and does not schedule
+physical device queues.
 
 ### Local chain lifecycle
 
