@@ -9,7 +9,9 @@ use threefs_core::{
     ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags, NodeId, Result,
     StatusCode, Uid,
 };
-use threefs_storage::{Dispatcher, LocalChain, Mutation, RequestId};
+use threefs_storage::{
+    Dispatcher, LocalChain, MAX_BATCH_READS, MAX_VALUE, Mutation, ReadRange, RequestId,
+};
 
 const WRITER: Uid = Uid(7);
 const READER: Uid = Uid(8);
@@ -45,6 +47,145 @@ fn write(data: impl Into<Bytes>) -> Mutation {
         offset: 0,
         data: data.into(),
     }
+}
+
+fn range(id: &ChunkId, offset: u32, len: u32) -> ReadRange {
+    ReadRange {
+        id: id.clone(),
+        offset,
+        len,
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn maximum_batch_enters_a_busy_window_without_raising_scalar_limits() -> Result<()> {
+    let root = Root::new("max-batch")?;
+    let local = LocalChain::open(&root.0).await?;
+    let queue = Dispatcher::new(local.chain(), 1, 4096, 1, 1)?;
+    let id = ChunkId::new(b"large");
+    let data = Bytes::from(vec![0xa5; MAX_VALUE]);
+    queue
+        .update(WRITER, &id, request(1, 1), write(data.clone()), FLAGS)
+        .await?;
+    let mut ranges = vec![range(&id, 0, 1); MAX_BATCH_READS];
+    let longest = MAX_VALUE - (MAX_BATCH_READS - 1);
+    ranges[0].len = longest as u32;
+
+    // The full budget plus 127 minimum charges must fit even on the queued path.
+    let mut held = Box::pin(queue.read(READER, NodeId(1), &id, 1));
+    let mut batch = Box::pin(queue.read_batch(READER, NodeId(2), &ranges));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(held.as_mut().poll(&mut cx).is_pending());
+    assert!(batch.as_mut().poll(&mut cx).is_pending());
+    // Reject malformed input before queueing even when every slot is full.
+    let mut invalid = ranges.clone();
+    invalid[0].len += 1;
+    let mut bad_batch = Box::pin(queue.read_batch(WRITER, NodeId(3), &invalid));
+    assert!(matches!(bad_batch.as_mut().poll(&mut cx),
+        Poll::Ready(Err(err)) if err.code() == StatusCode::InvalidArgument));
+    let mut bad_estimate = Box::pin(queue.read(WRITER, NodeId(3), &id, MAX_VALUE as u32 + 1));
+    assert!(matches!(bad_estimate.as_mut().poll(&mut cx),
+        Poll::Ready(Err(err)) if err.code() == StatusCode::InvalidArgument));
+
+    drop(held);
+    let result = batch.await?;
+    assert_eq!(result.len(), MAX_BATCH_READS);
+    assert_eq!(result[0], Some(data.slice(..longest)));
+    for item in &result[1..] {
+        assert_eq!(item.as_deref(), Some(&[0xa5][..]));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_and_grant_handoff_respect_overlapping_range_charges() -> Result<()> {
+    let root = Root::new("batch-handoff")?;
+    let local = LocalChain::open(&root.0).await?;
+    let queue = Dispatcher::new(local.chain(), 1, 4096, 1, 2)?;
+    let id = ChunkId::new(b"missing");
+    let ranges = [range(&id, 0, 1), range(&id, 0, 1)];
+    let large_user = Uid(10);
+    let batch = || Box::pin(queue.read_batch(large_user, NodeId(2), &ranges));
+    let read = || Box::pin(queue.read(READER, NodeId(3), &id, 1));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut held = read();
+    assert!(held.as_mut().poll(&mut cx).is_pending());
+    let mut waiting = batch();
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(waiting);
+    let mut replacement = batch();
+    assert!(replacement.as_mut().poll(&mut cx).is_pending());
+    let mut scalar = read();
+    assert!(scalar.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+
+    // Each UID can queue one job. The duplicate ranges need two quanta,
+    // so the later scalar reader owns the first grant. Only that user's
+    // waiting slot can now be refilled, before either call is polled again.
+    assert!(matches!(batch().as_mut().poll(&mut cx),
+        Poll::Ready(Err(err)) if err.code() == StatusCode::Unavailable));
+    let mut following = read();
+    assert!(following.as_mut().poll(&mut cx).is_pending());
+    drop(scalar);
+    let (values, absent) = tokio::try_join!(replacement, following)?;
+    assert_eq!(values, [None, None]);
+    assert_eq!(absent, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interleaved_ranges_from_one_key_never_mix_concurrent_replacements() -> Result<()> {
+    let root = Root::new("batch-replace")?;
+    let local = LocalChain::open(&root.0).await?;
+    let queue = Dispatcher::new(local.chain(), 2, 4096, 2, 4)?;
+    let hot = ChunkId::new(b"checkpoint");
+    let fixed = ChunkId::new(b"marker");
+    let ranges = [
+        range(&hot, 1024, 256),
+        range(&fixed, 1, 3),
+        range(&hot, 63, 1024),
+        range(&ChunkId::new(b"absent"), 0, 1),
+        // This separate span must use the same image even after the two
+        // overlapping ranges and their duplicate have been coalesced.
+        range(&hot, 1853, 148),
+        range(&hot, 1024, 256),
+    ];
+    let image =
+        |version: u8| Bytes::from((0..2048).map(|i| (i as u8) ^ version).collect::<Vec<_>>());
+    let expected = |bytes: &Bytes| {
+        vec![
+            Some(bytes.slice(1024..1280)),
+            Some(Bytes::from_static(b"tag")),
+            Some(bytes.slice(63..1087)),
+            None,
+            Some(bytes.slice(1853..2001)),
+            Some(bytes.slice(1024..1280)),
+        ]
+    };
+    let mut previous = image(1);
+    queue
+        .update(WRITER, &fixed, request(1, 1), write("!tag!"), FLAGS)
+        .await?;
+    queue
+        .update(WRITER, &hot, request(2, 1), write(previous.clone()), FLAGS)
+        .await?;
+    for version in 2u8..=13 {
+        let peer = NodeId(1 + u32::from(version % 3));
+        let next = image(version);
+        let (ack, observed) = tokio::try_join!(biased;
+            queue.update(WRITER, &hot, request(2, version.into()), write(next.clone()), FLAGS),
+            queue.read_batch(READER, peer, &ranges)
+        )?;
+        assert_eq!(ack, ChunkVer(version.into()));
+        assert!(observed == expected(&previous) || observed == expected(&next));
+        assert_eq!(
+            queue.read_batch(READER, peer, &ranges).await?,
+            expected(&next)
+        );
+        previous = next;
+    }
+    assert_eq!(local.chain().verify().await?, 2);
+    Ok(())
 }
 
 #[tokio::test]

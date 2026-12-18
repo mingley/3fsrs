@@ -8,6 +8,9 @@
 //! Scrub pages return sorted IDs, u32 versions and 32-byte SHA-256 hashes.
 //! The next ID is the first unreturned key and is inclusive on resume.
 
+mod ranges;
+pub use ranges::ReadPart;
+
 use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -30,6 +33,7 @@ const PUBLISH: u16 = 107;
 const SCRUB: u16 = 108;
 const FORWARD: u16 = 109;
 const INSPECT_WRITE: u16 = 110;
+const READ_BATCH: u16 = 111;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -39,6 +43,7 @@ const _: () = assert!(MAX_MANIFEST <= threefs_proto::MAX_PAYLOAD_LEN);
 pub enum Request {
     /// Resolve at the tail when the selected replica has a pending version.
     Read,
+    ReadBatch(Vec<crate::ReadRange>),
     Inspect,
     /// A write starting at offset zero can omit fully covered bytes.
     InspectWrite(u32),
@@ -99,6 +104,7 @@ pub enum Reply {
     Visible(Option<Image>),
     /// The highest committed version here, if any. Never carries a value.
     Dirty(Option<ChunkVer>),
+    Batch(Vec<ReadPart>),
     View(View),
     /// A clean, non-empty value whose entire data region will be replaced.
     /// Its original header still declares the omitted length. Never durable.
@@ -119,7 +125,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=INSPECT_WRITE).contains(&header.method_id)
+        || !(INSPECT..=READ_BATCH).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -245,6 +251,7 @@ impl Request {
         rpc_id: u64,
     ) -> Result<MessagePacket> {
         let capacity = match self {
+            Self::ReadBatch(rows) => ranges::request_size(id, rows)?,
             Self::Stage(image)
             | Self::Forward(image)
             | Self::Publish(image)
@@ -263,6 +270,10 @@ impl Request {
         put_id(&mut out, Some(id))?;
         let method = match self {
             Self::Read => READ,
+            Self::ReadBatch(rows) => {
+                ranges::write_ranges(&mut out, rows)?;
+                READ_BATCH
+            }
             Self::Inspect => INSPECT,
             Self::InspectWrite(len) if (1..=crate::MAX_VALUE).contains(&(*len as usize)) => {
                 out.put_u32(*len);
@@ -316,7 +327,7 @@ impl Request {
         Ok((chain, epoch, ChunkId::new(key.as_ref()), request))
     }
 
-    // Response validation can check the request without copying its key.
+    // Single-key response validation can check a request without copying its key.
     fn parse(packet: &MessagePacket) -> Result<(ChainId, ChainVersion, Bytes, Self)> {
         let mut input = body(packet, false)?;
         let chain = ChainId(input.try_get_u32().map_err(|_| invalid())?);
@@ -327,6 +338,7 @@ impl Request {
         }
         let request = match packet.header.method_id {
             READ => Self::Read,
+            READ_BATCH => Self::ReadBatch(ranges::read_ranges(&id, &mut input)?),
             INSPECT => Self::Inspect,
             INSPECT_WRITE => {
                 let len = input.try_get_u32().map_err(|_| invalid())?;
@@ -385,6 +397,9 @@ impl Reply {
     pub fn packet(&self, request: &MessagePacket) -> Result<MessagePacket> {
         let op = Request::parse(request)?.3;
         let capacity = match (self, &op) {
+            (Self::Batch(parts), Request::ReadBatch(rows)) => {
+                return Ok(request.response(ranges::encode_reply(parts, rows)?));
+            }
             (Self::Visible(None), Request::Read) => {
                 return Ok(request.response(Bytes::from_static(&[SCHEMA, 0])));
             }
@@ -468,6 +483,7 @@ impl Reply {
     pub fn decode(packet: &MessagePacket) -> Result<Self> {
         let mut input = body(packet, true)?;
         let reply = match packet.header.method_id {
+            READ_BATCH => Self::Batch(ranges::decode_reply(&mut input)?),
             READ => match input.try_get_u8().map_err(|_| invalid())? {
                 0 => Self::Visible(None),
                 1 => Self::Visible(Some(Image::read(&mut input)?)),
@@ -597,6 +613,37 @@ mod tests {
             (Request::Read, Reply::Visible(None)),
             (Request::Read, Reply::Dirty(None)),
             (Request::Read, Reply::Dirty(Some(ChunkVer(1)))),
+            (
+                Request::ReadBatch(
+                    (0..6)
+                        .map(|i| crate::ReadRange {
+                            id: ChunkId::new([i, 0xff]),
+                            offset: 0,
+                            len: 5,
+                        })
+                        .collect(),
+                ),
+                Reply::Batch(vec![
+                    ReadPart::Dirty(None),
+                    ReadPart::Dirty(Some(ChunkVer(42))),
+                    ReadPart::Clean {
+                        version: None,
+                        data: None,
+                    },
+                    ReadPart::Clean {
+                        version: Some(ChunkVer(2)),
+                        data: None,
+                    },
+                    ReadPart::Clean {
+                        version: Some(ChunkVer(8)),
+                        data: Some(Bytes::new()),
+                    },
+                    ReadPart::Clean {
+                        version: Some(ChunkVer(3)),
+                        data: Some(image.bytes.clone()),
+                    },
+                ]),
+            ),
             (Request::Inspect, view.clone()),
             (Request::InspectWrite(4), view.clone()),
             (Request::InspectWrite(4), Reply::Covered(image.clone())),

@@ -11,7 +11,8 @@ use threefs_proto::MessagePacket;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::value::{self, Mutation, Outcome, RequestId};
-use crate::wire::{Image, MAX_PAGE, Manifest, Reply, Request, Summary, View};
+use crate::wire::{Image, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View};
+use crate::{ReadRange, batch};
 
 /// A single coordinator for an ordered set of durable replicas. Share this
 /// instance between writers. Never attach an empty or stale disk as a serving
@@ -226,6 +227,46 @@ impl<T: Transport> Chain<T> {
             _ => return Err(invalid("expected a clean read or a non-tail redirect")),
         };
         image.as_ref().map_or(Ok(None), value::read)
+    }
+
+    async fn fetch_ranges(&self, at: NodeId, ranges: &[ReadRange]) -> Result<Vec<ReadPart>> {
+        let request = Request::ReadBatch(ranges.to_vec());
+        let Reply::Batch(parts) = self.rpc(at, &ranges[0].id, request).await? else {
+            return Err(invalid("expected a batch of read results"));
+        };
+        batch::check_reply(ranges, &parts)?;
+        Ok(parts)
+    }
+
+    /// Read 1..=[`crate::MAX_BATCH_READS`] ranges totalling at most
+    /// [`crate::MAX_VALUE`] bytes. Results follow input order. An absent or
+    /// deleted key yields `None`. A live key at or past EOF yields empty bytes.
+    ///
+    /// Each key is read at one version. Different keys can linearize at
+    /// different times. All dirty keys share a single follow-up RPC to
+    /// the tail. Any failure rejects the entire result.
+    pub async fn read_batch(&self, at: NodeId, ranges: &[ReadRange]) -> Result<Vec<Option<Bytes>>> {
+        if !self.peers.contains(&at) {
+            return Err(invalid("read outside the serving chain"));
+        }
+        let plan = batch::Plan::new(ranges)?;
+        let _serving = self.maintenance.read().await;
+        let mut parts = self.fetch_ranges(at, &plan.ranges).await?;
+        let dirty: Vec<_> = plan
+            .ranges
+            .iter()
+            .zip(&parts)
+            .filter(|(_, part)| matches!(part, ReadPart::Dirty(_)))
+            .map(|(range, _)| range.clone())
+            .collect();
+        if !dirty.is_empty() {
+            if at == self.tail() {
+                return Err(conflict("tail cannot contain pending writes"));
+            }
+            let answers = self.fetch_ranges(self.tail(), &dirty).await?;
+            batch::resolve(&mut parts, answers)?;
+        }
+        plan.scatter(&parts)
     }
 
     async fn page(

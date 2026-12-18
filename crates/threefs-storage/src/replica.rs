@@ -12,7 +12,10 @@ use threefs_core::{
 };
 use threefs_proto::MessagePacket;
 
-use crate::wire::{Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, Reply, Request, Summary, View};
+use crate::ReadRange;
+use crate::wire::{
+    Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View,
+};
 
 #[derive(Default)]
 struct KeyLocks(Mutex<BTreeMap<ChunkId, Arc<RwLock<()>>>>);
@@ -98,6 +101,11 @@ impl HotChunkCache {
     }
 }
 
+enum ReadState {
+    Dirty(Option<ChunkVer>),
+    Visible(Option<Image>),
+}
+
 /// An internal storage endpoint. The tail publishes a write in one durable
 /// step. Other replicas retain pending data until a matching acknowledgement.
 pub struct Replica {
@@ -172,23 +180,11 @@ impl Replica {
                     next: page.next,
                 }
             }
-            Request::Read => self.locks.run(&id, true, || {
-                // A dirty replica cannot answer a read. Return the version
-                // floor without reading or serializing either local extent.
-                let committed = self.committed(&id)?;
-                if self.engine.pending(&id).is_some() {
-                    return Ok(Reply::Dirty(committed.map(|c| c.meta().version)));
-                }
-                let image = if let Some(chunk) = committed {
-                    Some(Image {
-                        version: chunk.meta().version,
-                        bytes: self.cache.read(&chunk, false)?,
-                    })
-                } else {
-                    None
-                };
-                Ok(Reply::Visible(image))
-            })?,
+            Request::Read => match self.read_key(&id)? {
+                ReadState::Dirty(floor) => Reply::Dirty(floor),
+                ReadState::Visible(image) => Reply::Visible(image),
+            },
+            Request::ReadBatch(ranges) => Reply::Batch(self.read_batch(&ranges)?),
             Request::Inspect => self
                 .locks
                 .run(&id, true, || self.inspect(&id, false, None))?,
@@ -277,6 +273,65 @@ impl Replica {
             Err(err) if err.code() == StatusCode::NotFound => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    fn read_key(&self, id: &ChunkId) -> Result<ReadState> {
+        self.locks.run(id, true, || {
+            // Return a dirty replica's floor without reading either extent.
+            let committed = self.committed(id)?;
+            if self.engine.pending(id).is_some() {
+                return Ok(ReadState::Dirty(committed.map(|c| c.meta().version)));
+            }
+            let image = if let Some(chunk) = committed {
+                Some(Image {
+                    version: chunk.meta().version,
+                    bytes: self.cache.read(&chunk, false)?,
+                })
+            } else {
+                None
+            };
+            Ok(ReadState::Visible(image))
+        })
+    }
+
+    fn read_batch(&self, ranges: &[ReadRange]) -> Result<Vec<ReadPart>> {
+        // Group indices so even interleaved reads share one immutable image
+        // per key. Distinct keys have independent linearization points.
+        let mut order: Vec<_> = (0..ranges.len()).collect();
+        order.sort_unstable_by_key(|&i| &ranges[i].id);
+        let absent = ReadPart::Clean {
+            version: None,
+            data: None,
+        };
+        let mut parts = vec![absent; ranges.len()];
+        for group in order.chunk_by(|&i, &j| ranges[i].id == ranges[j].id) {
+            let image = match self.read_key(&ranges[group[0]].id)? {
+                ReadState::Visible(Some(image)) => image,
+                ReadState::Visible(None) => continue,
+                ReadState::Dirty(floor) => {
+                    for &i in group {
+                        parts[i] = ReadPart::Dirty(floor);
+                    }
+                    continue;
+                }
+            };
+            let value = crate::value::read(&image)?;
+            for &i in group {
+                let range = &ranges[i];
+                let data = value.as_ref().map(|bytes| {
+                    let start = bytes.len().min(range.offset as usize);
+                    let end = bytes.len().min(start + range.len as usize);
+                    // A tiny slice must not keep a full image alive until
+                    // every other key has been fetched and the reply encoded.
+                    Bytes::copy_from_slice(&bytes[start..end])
+                });
+                parts[i] = ReadPart::Clean {
+                    version: Some(image.version),
+                    data,
+                };
+            }
+        }
+        Ok(parts)
     }
 
     fn inspect(&self, id: &ChunkId, verify: bool, coverage: Option<u32>) -> Result<Reply> {
@@ -407,26 +462,41 @@ mod tests {
         }
     }
 
-    fn image(version: u32, bytes: &'static [u8]) -> Image {
-        use crate::{Mutation, RequestId, value};
+    fn update(previous: Option<&Image>, op: crate::Mutation) -> Image {
+        use crate::{RequestId, value};
         use threefs_core::{ChannelId, ChannelSeqNum, ClientId, FeatureFlags};
 
         let request = RequestId {
             client: ClientId(1),
             channel: ChannelId(1),
-            sequence: ChannelSeqNum(1),
+            sequence: ChannelSeqNum(previous.map_or(1, |v| u64::from(v.version.get()) + 1)),
         };
-        let write = Mutation::Write {
-            offset: 0,
-            data: Bytes::from_static(bytes),
-        };
-        let value::Outcome::Update(mut image) =
-            value::apply(None, request, &write, FeatureFlags::DEFAULT).unwrap()
+        let value::Outcome::Update(image) =
+            value::apply(previous, request, &op, FeatureFlags::DEFAULT).unwrap()
         else {
             unreachable!()
         };
+        image
+    }
+
+    fn image(version: u32, bytes: &'static [u8]) -> Image {
+        let mut image = update(
+            None,
+            crate::Mutation::Write {
+                offset: 0,
+                data: Bytes::from_static(bytes),
+            },
+        );
         image.version = ChunkVer(version);
         image
+    }
+
+    fn range(key: u8, offset: u32, len: u32) -> ReadRange {
+        ReadRange {
+            id: ChunkId::new([key]),
+            offset,
+            len,
+        }
     }
 
     fn run(replica: &Replica, request: Request) -> Result<Reply> {
@@ -594,12 +664,83 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_batch_preserves_order_tombstones_absence_and_eof() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(true);
+        let first = image(1, b"abcdef");
+        let removed = update(Some(&first), crate::Mutation::Remove);
+        for (key, image) in [
+            (1, first),
+            (2, removed),
+            (3, image(4, b"")),
+            (5, image(3, b"hi")),
+        ] {
+            r.engine
+                .put(ChunkId::new([key]), image.version, &image.bytes)?;
+        }
+        let request = Request::ReadBatch(vec![
+            range(1, 2, 1),
+            range(5, 0, 2),
+            range(2, 0, 4),
+            range(1, 4, 9),
+            range(4, 0, 1),
+            range(1, 6, 1),
+            range(3, 0, 1),
+            range(1, 7, 1),
+            range(1, 2, 1),
+        ]);
+        let clean = |version: Option<u32>, data: Option<&'static [u8]>| ReadPart::Clean {
+            version: version.map(ChunkVer),
+            data: data.map(Bytes::from_static),
+        };
+        assert_eq!(
+            run(&r, request)?,
+            Reply::Batch(vec![
+                clean(Some(1), Some(b"c")),
+                clean(Some(3), Some(b"hi")),
+                clean(Some(2), None),
+                clean(Some(1), Some(b"ef")),
+                clean(None, None),
+                clean(Some(1), Some(b"")),
+                clean(Some(4), Some(b"")),
+                clean(Some(1), Some(b"")),
+                clean(Some(1), Some(b"c")),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_invalid_cached_images_even_past_eof() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(true);
+        run(&r, Request::Publish(image(1, b"ok")))?;
+        // An extent CRC can be valid even when the value header is malformed.
+        let mut bytes = image(1, b"bad").bytes.to_vec();
+        bytes[5] = 1; // reserved
+        let chunk = r.engine.put(ChunkId::new([2]), ChunkVer(1), &bytes)?;
+        r.cache.read(&chunk, false)?;
+        let batch = Request::ReadBatch(vec![range(1, 0, 2), range(2, 9, 1)]);
+        assert_eq!(
+            run(&r, batch).unwrap_err().code(),
+            StatusCode::ChecksumMismatch
+        );
+        assert!(r.locks.0.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn dirty_read_does_not_access_either_extent_but_scrub_still_does() -> Result<()> {
         let disk = Disk::new();
         let replica = disk.open(false);
         assert_eq!(run(&replica, Request::Read)?, Reply::Visible(None));
         run(&replica, Request::Stage(image(1, b"old")))?;
         assert_eq!(run(&replica, Request::Read)?, Reply::Dirty(None));
+        let batch = Request::ReadBatch(vec![range(1, 0, 1), range(1, 8, 1)]);
+        assert_eq!(
+            run(&replica, batch.clone())?,
+            Reply::Batch(vec![ReadPart::Dirty(None); 2])
+        );
         run(&replica, Request::Commit(ChunkVer(1)))?;
         run(&replica, Request::Stage(image(2, b"new")))?;
         // Corrupt both versions after staging. Dirty reads should ask the
@@ -616,6 +757,10 @@ mod tests {
         assert_eq!(
             run(&replica, Request::Read)?,
             Reply::Dirty(Some(ChunkVer(1)))
+        );
+        assert_eq!(
+            run(&replica, batch)?,
+            Reply::Batch(vec![ReadPart::Dirty(Some(ChunkVer(1))); 2])
         );
         for op in [Request::Verify, Request::Inspect] {
             assert_eq!(
@@ -658,8 +803,17 @@ mod tests {
             .write(true)
             .open(path)?
             .write_all_at(b"!", offset)?;
+        let batch = Request::ReadBatch(vec![range(1, 1, 1)]);
+        assert_eq!(
+            run(&r, batch.clone())?,
+            Reply::Batch(vec![ReadPart::Clean {
+                version: Some(ChunkVer(2)),
+                data: Some(Bytes::from_static(b"w")),
+            }])
+        );
         for request in [
             Request::Scrub { start: None },
+            batch,
             Request::Read,
             Request::Verify,
             Request::Inspect,

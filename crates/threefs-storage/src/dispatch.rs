@@ -10,15 +10,28 @@ use threefs_core::{
 use threefs_net::Transport;
 use tokio::sync::Notify;
 
-use crate::{Chain, MAX_VALUE, Mutation, RequestId, UserQosFairQueue};
+use crate::{
+    Chain, MAX_BATCH_READS, MAX_VALUE, Mutation, ReadRange, RequestId, UserQosFairQueue, batch,
+};
 
 const MIN_CHARGE: u32 = 4096;
+// The largest charge spends the entire byte budget on one large range
+// and MAX_BATCH_READS - 1 one-byte ranges. Each tiny range adds at most
+// MIN_CHARGE - 1 bytes. A batch of only tiny ranges fits in MAX_VALUE.
+const _: () = assert!(MAX_BATCH_READS * MIN_CHARGE as usize <= MAX_VALUE);
+const MAX_BATCH_CHARGE: u32 = MAX_VALUE as u32 + (MAX_BATCH_READS as u32 - 1) * (MIN_CHARGE - 1);
+
+fn batch_charge(ranges: &[ReadRange]) -> Result<u32> {
+    batch::validate(ranges)?;
+    Ok(ranges.iter().map(|range| range.len.max(MIN_CHARGE)).sum())
+}
 
 /// Share one dispatcher across all callers of a chain. The caller supplies an
 /// authenticated UID and trusted read estimates. Direct calls to the underlying
 /// chain bypass admission. A permit spans the entire chain operation.
 ///
-/// Admission uses logical byte estimates with a 4 KiB minimum per operation.
+/// Admission uses logical byte estimates with a 4 KiB minimum per mutation
+/// or read range.
 /// Update charges cover the write end (including gaps) or the requested
 /// truncate/extend length. Removes pay the minimum. Actual disk traffic can
 /// differ due to replication, retained suffixes, retries, and cache hits.
@@ -55,6 +68,20 @@ impl<'a, T: Transport> Dispatcher<'a, T> {
     ) -> Result<Option<Bytes>> {
         let _permit = self.window.acquire(user, estimated_bytes).await?;
         self.chain.read(at, id).await
+    }
+
+    /// A batch occupies one active slot. Charge each requested range before
+    /// coalescing, including duplicates and overlaps. Even repeated one-byte
+    /// reads therefore pay for each entry in the batch.
+    pub async fn read_batch(
+        &self,
+        user: Uid,
+        at: NodeId,
+        ranges: &[ReadRange],
+    ) -> Result<Vec<Option<Bytes>>> {
+        let charge = batch_charge(ranges)?;
+        let _permit = self.window.reserve(user, charge).await?;
+        self.chain.read_batch(at, ranges).await
     }
 
     /// Cancellation while queued removes the request before any RPC. After
@@ -96,7 +123,7 @@ impl Window {
         }
         Ok(Self(Mutex::new(State {
             free: window,
-            waiting: UserQosFairQueue::new(quantum, MAX_VALUE as u32, per_user, capacity)?,
+            waiting: UserQosFairQueue::new(quantum, MAX_BATCH_CHARGE, per_user, capacity)?,
         })))
     }
 
@@ -107,6 +134,11 @@ impl Window {
                 "invalid dispatch size estimate",
             ));
         }
+        self.reserve(uid, bytes.max(MIN_CHARGE)).await
+    }
+
+    async fn reserve(&self, uid: Uid, charge: u32) -> Result<Permit<'_>> {
+        debug_assert!((MIN_CHARGE..=MAX_BATCH_CHARGE).contains(&charge));
         let ticket = {
             let mut state = self.0.lock().unwrap();
             if state.free > 0 {
@@ -120,9 +152,7 @@ impl Window {
                 });
             }
             let ticket = Arc::new(Notify::new());
-            state
-                .waiting
-                .enqueue(uid, bytes.max(MIN_CHARGE), ticket.clone())?;
+            state.waiting.enqueue(uid, charge, ticket.clone())?;
             ticket
         };
         // Install cancellation cleanup before the first suspension. Each
@@ -185,6 +215,28 @@ mod tests {
                 if error.code() == StatusCode::InvalidArgument));
         }
         assert_eq!(window.0.lock().unwrap().free, 1);
+    }
+
+    #[test]
+    fn overlapping_tiny_ranges_still_pay_per_range() -> Result<()> {
+        let mut ranges = vec![
+            ReadRange {
+                id: ChunkId::new(b"hot"),
+                offset: 0,
+                len: 1,
+            };
+            MAX_BATCH_READS
+        ];
+        assert_eq!(batch_charge(&ranges)?, MAX_BATCH_READS as u32 * MIN_CHARGE);
+        ranges[0].len = (MAX_VALUE - (MAX_BATCH_READS - 1)) as u32;
+        assert_eq!(batch_charge(&ranges)?, 1_552_257);
+        assert_eq!(batch_charge(&ranges)?, MAX_BATCH_CHARGE);
+        ranges[0].len += 1;
+        assert_eq!(
+            batch_charge(&ranges).unwrap_err().code(),
+            StatusCode::InvalidArgument
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! A trusted coordinator serializes each key. Each replica owns a dedicated
 //! chunk store. Local rotation requires one exclusive store authority.
 
+mod batch;
 mod chain;
 mod dispatch;
 mod forward;
@@ -13,6 +14,7 @@ mod session;
 mod value;
 mod wire;
 
+pub use batch::{MAX_BATCH_READS, ReadRange, validate as validate_read_batch};
 pub use chain::Chain;
 pub use dispatch::Dispatcher;
 pub use local::LocalChain;
