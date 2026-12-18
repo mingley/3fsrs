@@ -192,6 +192,9 @@ impl Replica {
             Request::Inspect => self.locks.run(&id, true, || self.inspect(&id, false))?,
             // Exclude cache fills during a scrub, including on CRC failure.
             Request::Verify => self.locks.run(&id, false, || self.inspect(&id, true))?,
+            Request::Forward(_) => {
+                return Err(mismatch("forwarding requires a configured successor"));
+            }
             Request::Stage(_) | Request::Install(_) | Request::Commit(_) if self.tail => {
                 return Err(mismatch("tail requires a publish request"));
             }
@@ -292,14 +295,17 @@ impl Replica {
     fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
         crate::value::read(&image)?;
         if let Some(staged) = self.engine.pending(id) {
-            if staged.meta().version != image.version {
+            // A late forward can arrive after resync's clean preflight.
+            // Even a byte-identical install must not bypass reverse commit
+            // order and leave a dirty middle without a head intent.
+            if install || staged.meta().version != image.version {
                 return Err(ThreeFsError::new(
                     StatusCode::TransactionConflict,
                     "resolve pending version before another update",
                 ));
             }
             identical(&staged, &image)?;
-            if install || self.tail {
+            if self.tail {
                 self.engine.commit(id, image.version)?;
             }
             return Ok(Reply::Ack);
@@ -413,6 +419,74 @@ mod tests {
         Reply::decode(&replica.handle(msg)?)
     }
 
+    #[tokio::test]
+    async fn forwarding_survives_lost_publication_and_lost_reply() -> Result<()> {
+        use crate::forward::{Successor, handle};
+        use std::future::ready;
+        use threefs_core::NodeId;
+        use threefs_net::{SimConfig, SimNetwork};
+
+        let a = Disk::new();
+        let b = Disk::new();
+        let middle = a.open(false);
+        let tail = Arc::new(b.open(true));
+        let net = SimNetwork::new(42, SimConfig::default())?;
+        let link = net.bind(NodeId(2), |_| unreachable!())?;
+        let server = Arc::clone(&tail);
+        net.bind(NodeId(3), move |packet| server.handle(packet))?;
+        let next = Successor {
+            peer: NodeId(3),
+            tail: true,
+            transport: link,
+        };
+        let local = |p| ready(middle.handle(p));
+        let id = ChunkId::new([1]);
+        let data = image(1, b"new");
+        let op = Request::Forward(data.clone());
+        let packet = op.packet(CHAIN, EPOCH, &id, 123)?;
+
+        // A raw endpoint, a missing successor, or a stale epoch cannot stage.
+        for rejected in [
+            middle.handle(packet.clone()),
+            handle::<threefs_net::SimTransport, _, _>(None, packet.clone(), local).await,
+            handle(
+                Some(&next),
+                op.packet(CHAIN, ChainVersion(11), &id, 124)?,
+                local,
+            )
+            .await,
+        ] {
+            assert_eq!(rejected.unwrap_err().code(), StatusCode::VersionMismatch);
+        }
+        assert_eq!(run(&middle, Request::Read)?, Reply::Visible(None));
+
+        // First lose the publication. Next deliver it and lose its reply.
+        for (from, to, visible) in [(2, 3, None), (3, 2, Some(data.clone()))] {
+            net.partition(NodeId(from), NodeId(to));
+            let err = handle(Some(&next), packet.clone(), local)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), StatusCode::TimedOut);
+            assert_eq!(run(&middle, Request::Read)?, Reply::Dirty(None));
+            assert_eq!(run(&tail, Request::Read)?, Reply::Visible(visible));
+            net.heal(NodeId(from), NodeId(to));
+        }
+
+        // A retry may fill the missing commit or replay an already clean hop.
+        for _ in 0..2 {
+            let response = handle(Some(&next), packet.clone(), local).await?;
+            assert!(response.header.is_response_to(&packet.header));
+            assert_eq!(Reply::decode(&response)?, Reply::Ack);
+            for replica in [&middle, &tail] {
+                assert_eq!(
+                    run(replica, Request::Read)?,
+                    Reply::Visible(Some(data.clone()))
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_wrong_role_or_invalid_value_cannot_publish() -> Result<()> {
         for tail in [true, false] {
@@ -482,6 +556,14 @@ mod tests {
         // A duplicated acknowledgement must not commit the next write.
         run(&r, Request::Commit(ChunkVer(1)))?;
         assert!(r.engine.pending(&ChunkId::new([1])).is_some());
+        assert_eq!(
+            run(&r, Request::Install(second.clone()))
+                .unwrap_err()
+                .code(),
+            StatusCode::TransactionConflict
+        );
+        assert_eq!(run(&r, Request::Read)?, Reply::Dirty(Some(ChunkVer(1))));
+        run(&r, Request::Commit(ChunkVer(2)))?;
         run(&r, Request::Install(second.clone()))?;
         assert_eq!(
             run(&r, Request::Inspect)?,

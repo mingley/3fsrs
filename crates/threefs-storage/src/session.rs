@@ -7,9 +7,10 @@ use std::sync::{Arc, Weak};
 
 use threefs_chunk::ChunkEngine;
 use threefs_core::{ChainId, NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{TcpMesh, TcpServer};
+use threefs_net::{TcpMesh, TcpServer, TcpTransport};
 use tokio::sync::RwLock;
 
+use crate::forward::{self, Successor};
 use crate::{Chain, LocalRoute, Replica};
 
 pub(crate) type Disks = BTreeMap<NodeId, Arc<ChunkEngine>>;
@@ -67,18 +68,39 @@ impl Session {
         let gate = Arc::new(RwLock::new(Some(members)));
         let mut servers = Vec::new();
         let mut endpoints = Vec::new();
-        for node in route.peers {
+        // Bind from the tail backwards. Each predecessor gets a dedicated
+        // link so the coordinator's connections remain available for reads.
+        let mut next: Option<Successor<TcpTransport>> = None;
+        for (i, &node) in route.peers.iter().enumerate().rev() {
             let target = Arc::downgrade(&gate);
-            let (endpoint, server) = TcpServer::pair(NodeId(4), node, move |packet| {
-                dispatch(target.clone(), node, move |replica| replica.handle(packet))
-            })
-            .await?;
+            let handler = move |packet| {
+                let target = target.clone();
+                let next = next.clone();
+                async move {
+                    forward::handle(next.as_ref(), packet, move |msg| {
+                        dispatch(target.clone(), node, move |r| r.handle(msg))
+                    })
+                    .await
+                }
+            };
+            let (endpoint, server) = TcpServer::pair(NodeId(4), node, handler.clone()).await?;
             endpoints.push(endpoint);
             servers.push(server);
+            if i == 0 {
+                break;
+            }
+            let (transport, server) = TcpServer::pair(route.peers[i - 1], node, handler).await?;
+            servers.push(server);
+            next = Some(Successor {
+                peer: node,
+                tail: node == route.peers[2],
+                transport,
+            });
         }
         let mesh = TcpMesh::from_connections(endpoints)?;
         Ok(Self {
-            chain: Chain::new(ChainId(1), route.epoch, route.peers.to_vec(), mesh)?,
+            chain: Chain::new(ChainId(1), route.epoch, route.peers.to_vec(), mesh)?
+                .with_forwarding(),
             gate,
             _servers: servers,
         })

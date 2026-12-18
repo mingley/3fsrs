@@ -4,6 +4,7 @@
 
 mod chain;
 mod dispatch;
+mod forward;
 mod local;
 mod qos;
 mod replica;

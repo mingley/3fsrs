@@ -24,6 +24,7 @@ pub struct Chain<T> {
     epoch: ChainVersion,
     peers: Vec<NodeId>,
     transport: T,
+    via_head: bool,
     serial: [Mutex<()>; 256],
     maintenance: RwLock<()>,
     next: AtomicU64,
@@ -62,10 +63,18 @@ impl<T: Transport> Chain<T> {
             epoch,
             peers,
             transport,
+            via_head: false,
             serial: std::array::from_fn(|_| Mutex::new(())),
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
         })
+    }
+
+    /// Use only with sessions that have installed successor links. Raw
+    /// replicas refuse forwarding requests instead of acknowledging a stage.
+    pub(crate) fn with_forwarding(mut self) -> Self {
+        self.via_head = self.peers.len() > 1;
+        self
     }
 
     fn tail(&self) -> NodeId {
@@ -114,6 +123,12 @@ impl<T: Transport> Chain<T> {
     // On any ambiguous failure, leave the intent durable at the head. A new
     // writer must finish this exact image before advancing the version.
     async fn propagate(&self, id: &ChunkId, image: &Image, staged_head: bool) -> Result<()> {
+        if self.via_head {
+            // Replaying the head stage is intentional during recovery. The
+            // receiver verifies an existing intent before resuming the chain.
+            let request = Request::Forward(image.clone()).packet(self.chain, self.epoch, id, 0)?;
+            return self.ack(self.peers[0], request).await;
+        }
         let (stage, publish) = image.packets(self.chain, self.epoch, id)?;
         let predecessors = &self.peers[..self.peers.len() - 1];
         for &peer in predecessors.iter().skip(usize::from(staged_head)) {
@@ -235,6 +250,8 @@ impl<T: Transport> Chain<T> {
     /// Read and CRC-check the physical data on every replica. Compare SHA-256
     /// digests of complete images, including tombstones and retry receipts.
     /// A dirty key requires recovery before a clean scrub can pass.
+    /// Drain detached handlers after a timeout or cancelled call. The
+    /// maintenance guard excludes live callers but cannot revoke sent RPCs.
     pub async fn verify(&self) -> Result<usize> {
         let _maintenance = self.maintenance.write().await;
         let mut count = 0;
@@ -259,6 +276,8 @@ impl<T: Transport> Chain<T> {
     /// Install missing or older records from the authoritative tail.
     /// Refuse to roll back, discard extra keys, or mask checksum failures.
     /// Returns the number of images installed, so a retry can report zero.
+    /// Drain detached handlers and resolve pending writes before repair.
+    /// For a local replacement use [`crate::LocalChain::resync`].
     pub async fn resync(&self, at: NodeId) -> Result<usize> {
         if !self.peers.contains(&at) || at == self.tail() {
             return Err(invalid("resync needs a non-tail member"));

@@ -28,6 +28,7 @@ const VERIFY: u16 = 105;
 const READ: u16 = 106;
 const PUBLISH: u16 = 107;
 const SCRUB: u16 = 108;
+const FORWARD: u16 = 109;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -39,6 +40,8 @@ pub enum Request {
     Read,
     Inspect,
     Stage(Image),
+    /// Acknowledge only after the successor and local commit both succeed.
+    Forward(Image),
     Publish(Image),
     Commit(ChunkVer),
     Install(Image),
@@ -110,7 +113,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=SCRUB).contains(&header.method_id)
+        || !(INSPECT..=FORWARD).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -203,6 +206,31 @@ impl Image {
 }
 
 impl Request {
+    pub fn is_forward(packet: &MessagePacket) -> bool {
+        packet.header.method_id == FORWARD
+    }
+
+    /// Reuse the validated body and its wire CRC through the entire hop.
+    /// Neither staging locally nor changing the last hop to a publication
+    /// requires allocating another copy of the image.
+    pub fn forward_parts(
+        packet: &MessagePacket,
+        successor_is_tail: bool,
+    ) -> Result<(MessagePacket, MessagePacket, MessagePacket)> {
+        let (chain, epoch, id, Self::Forward(image)) = Self::decode(packet)? else {
+            return Err(invalid());
+        };
+        let mut stage = packet.clone();
+        stage.header.method_id = STAGE;
+        let mut onward = packet.clone();
+        if successor_is_tail {
+            onward.header.method_id = PUBLISH;
+        }
+        let commit =
+            Self::Commit(image.version).packet(chain, epoch, &id, packet.header.request_id)?;
+        Ok((stage, onward, commit))
+    }
+
     pub fn packet(
         &self,
         chain: ChainId,
@@ -211,7 +239,10 @@ impl Request {
         rpc_id: u64,
     ) -> Result<MessagePacket> {
         let capacity = match self {
-            Self::Stage(image) | Self::Publish(image) | Self::Install(image) => {
+            Self::Stage(image)
+            | Self::Forward(image)
+            | Self::Publish(image)
+            | Self::Install(image) => {
                 if image.bytes.len() > MAX_IMAGE || id.as_bytes().len() > MAX_KEY {
                     return Err(invalid());
                 }
@@ -228,6 +259,10 @@ impl Request {
             Self::Read => READ,
             Self::Inspect => INSPECT,
             Self::Verify => VERIFY,
+            Self::Forward(image) => {
+                image.write(&mut out)?;
+                FORWARD
+            }
             Self::Stage(image) => {
                 image.write(&mut out)?;
                 STAGE
@@ -284,6 +319,7 @@ impl Request {
             INSPECT => Self::Inspect,
             VERIFY => Self::Verify,
             STAGE => Self::Stage(Image::read(&mut input)?),
+            FORWARD => Self::Forward(Image::read(&mut input)?),
             PUBLISH => Self::Publish(Image::read(&mut input)?),
             INSTALL => Self::Install(Image::read(&mut input)?),
             COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
@@ -356,7 +392,11 @@ impl Reply {
             }
             (
                 Self::Ack,
-                Request::Stage(_) | Request::Publish(_) | Request::Commit(_) | Request::Install(_),
+                Request::Stage(_)
+                | Request::Forward(_)
+                | Request::Publish(_)
+                | Request::Commit(_)
+                | Request::Install(_),
             ) => {}
             (Self::View(view), Request::Inspect | Request::Verify) => {
                 let mask =
@@ -413,7 +453,7 @@ impl Reply {
                 3 => Self::Dirty(Some(ChunkVer(input.try_get_u32().map_err(|_| invalid())?))),
                 _ => return Err(invalid()),
             },
-            STAGE | PUBLISH | INSTALL | COMMIT => Self::Ack,
+            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT => Self::Ack,
             INSPECT | VERIFY => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
                 if mask > 3 {
@@ -535,6 +575,7 @@ mod tests {
             (Request::Inspect, view.clone()),
             (Request::Verify, view),
             (Request::Stage(image.clone()), Reply::Ack),
+            (Request::Forward(image.clone()), Reply::Ack),
             (Request::Publish(image.clone()), Reply::Ack),
             (Request::Commit(image.version), Reply::Ack),
             (
