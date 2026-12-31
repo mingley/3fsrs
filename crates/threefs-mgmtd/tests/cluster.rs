@@ -4,17 +4,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use threefs_core::{ChainId, LocalTargetState, NodeId, Result, StatusCode, TargetId};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member, Timing};
 use threefs_mgmtd::{
-    Command, ManagerClient, ManagerServer, NodeAgent, NodeConfig, Replica, ReplicaConfig,
-    RoutingInfo, SteadyClock, initial_snapshot,
+    AdminSecret, ClientSession, Command, Fault, LocalTargets, ManagerClient, ManagerServer,
+    NodeAgent, NodeConfig, Replica, ReplicaConfig, RoutingInfo, STORAGE_CONFIG, ServerOptions,
+    SessionConfig, SteadyClock, initial_snapshot,
 };
-use threefs_proto::services::{Heartbeat, Manager, Mutate, RegisterNode, TargetReport};
+use threefs_proto::services::{
+    Adopted, GroupMember, GroupView, Heartbeat, Label, ListSessions, Manager, Mutate, RegisterNode,
+    RegisterTarget, TagClients, TargetReport,
+};
 
 const CLUSTER: u64 = 42;
 const BUDGET: Duration = Duration::from_secs(20);
@@ -23,6 +27,7 @@ struct Cluster {
     root: PathBuf,
     addrs: BTreeMap<NodeId, SocketAddr>,
     running: BTreeMap<NodeId, ManagerServer>,
+    options: ServerOptions,
 }
 
 fn free_addr() -> SocketAddr {
@@ -32,6 +37,10 @@ fn free_addr() -> SocketAddr {
 
 impl Cluster {
     async fn new() -> Result<Self> {
+        Self::with(ServerOptions::default()).await
+    }
+
+    async fn with(options: ServerOptions) -> Result<Self> {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "cluster-{}-{}",
@@ -53,6 +62,7 @@ impl Cluster {
             root,
             addrs,
             running: BTreeMap::new(),
+            options,
         };
         for id in (1..=3).map(NodeId) {
             cluster.format(id, members.clone())?;
@@ -95,7 +105,7 @@ impl Cluster {
                 result => break result?,
             }
         };
-        let server = ManagerServer::start(replica, self.addrs[&id]).await?;
+        let server = ManagerServer::start(replica, self.addrs[&id], self.options.clone()).await?;
         self.running.insert(id, server);
         Ok(())
     }
@@ -128,31 +138,69 @@ impl Drop for Cluster {
     }
 }
 
-fn agent(client: &Arc<ManagerClient>, id: u32) -> NodeAgent {
-    let node = NodeId(id);
+/// One target whose disk remembers the chain version across agents.
+#[derive(Clone)]
+struct OneDisk {
+    node: NodeId,
+    disk: String,
+    adopted: Arc<Mutex<Option<Adopted>>>,
+}
+
+impl OneDisk {
+    fn new(id: u32) -> Self {
+        Self {
+            node: NodeId(id),
+            disk: format!("disk of {id}"),
+            adopted: Arc::default(),
+        }
+    }
+}
+
+impl LocalTargets for OneDisk {
+    fn found(&self) -> Result<Vec<RegisterTarget>> {
+        Ok(vec![RegisterTarget {
+            target: TargetId(self.node.get().into()),
+            disk: self.disk.clone(),
+            adopted: self.adopted.lock().unwrap().clone(),
+        }])
+    }
+
+    fn report(&self, routing: &RoutingInfo) -> Result<Vec<TargetReport>> {
+        let target = TargetId(self.node.get().into());
+        let Some(state) = routing.targets.get(&target).filter(|t| t.fault.is_none()) else {
+            return Ok(Vec::new());
+        };
+        let Some(chain) = state.chain else {
+            return Ok(Vec::new());
+        };
+        let version = routing.chains[&chain].version;
+        *self.adopted.lock().unwrap() = Some(Adopted { chain, version });
+        Ok(vec![TargetReport {
+            target,
+            chain,
+            chain_version: version,
+            state: match state.public {
+                threefs_core::PublicTargetState::Syncing => LocalTargetState::UpToDate,
+                _ if state.local == LocalTargetState::Offline => LocalTargetState::Online,
+                _ => state.local,
+            },
+        }])
+    }
+}
+
+fn start_agent(client: &Arc<ManagerClient>, local: OneDisk) -> NodeAgent {
+    let id = local.node.get();
     let config = NodeConfig {
-        node,
+        node: local.node,
         addr: format!("127.0.0.1:{id}"),
-        targets: vec![TargetId(id.into())],
+        peer_addr: Some(format!("127.0.0.2:{id}")),
         interval: Duration::from_millis(200),
     };
-    NodeAgent::start(Arc::clone(client), config, move |routing| {
-        let mine = routing.targets.iter().filter(|(_, t)| t.node == node);
-        mine.filter_map(|(&target, state)| {
-            let chain = state.chain?;
-            Some(TargetReport {
-                target,
-                chain,
-                chain_version: routing.chains[&chain].version,
-                state: match state.public {
-                    threefs_core::PublicTargetState::Syncing => LocalTargetState::UpToDate,
-                    _ if state.local == LocalTargetState::Offline => LocalTargetState::Online,
-                    _ => state.local,
-                },
-            })
-        })
-        .collect()
-    })
+    NodeAgent::start(Arc::clone(client), config, local)
+}
+
+fn agent(client: &Arc<ManagerClient>, id: u32) -> NodeAgent {
+    start_agent(client, OneDisk::new(id))
 }
 
 async fn until(agent: &NodeAgent, what: &str, ready: impl Fn(&RoutingInfo) -> bool) {
@@ -165,7 +213,11 @@ async fn until(agent: &NodeAgent, what: &str, ready: impl Fn(&RoutingInfo) -> bo
 async fn storage_nodes_keep_serving_through_leader_failovers() -> Result<()> {
     let mut cluster = Cluster::new().await?;
     let client = cluster.client();
-    let mut agents: Vec<_> = (101..=103).map(|id| agent(&client, id)).collect();
+    let disks: Vec<_> = (101..=103).map(OneDisk::new).collect();
+    let mut agents: Vec<_> = disks
+        .iter()
+        .map(|disk| start_agent(&client, disk.clone()))
+        .collect();
     for agent in &agents {
         until(agent, "registration", |routing| routing.nodes.len() == 3).await;
     }
@@ -200,7 +252,7 @@ async fn storage_nodes_keep_serving_through_leader_failovers() -> Result<()> {
     .await;
     assert!(stopped.elapsed() >= left);
     assert!(serving(&agents));
-    agents.push(agent(&client, 103));
+    agents.push(start_agent(&client, disks[2].clone()));
     until(&agents[0], "return", |routing| {
         routing.targets[&TargetId(103)].public == threefs_core::PublicTargetState::Serving
     })
@@ -239,6 +291,7 @@ async fn a_manager_can_be_replaced_over_the_network() -> Result<()> {
             cluster: CLUSTER,
             node: NodeId(7),
             addr: "h:1".into(),
+            peer_addr: None,
             targets: Vec::new(),
         };
         client.call(&request, BUDGET).await?;
@@ -274,6 +327,7 @@ async fn a_manager_can_be_replaced_over_the_network() -> Result<()> {
         cluster: CLUSTER,
         node: NodeId(8),
         addr: "h:2".into(),
+        peer_addr: None,
         targets: Vec::new(),
     };
     client.call(&request, BUDGET).await?;
@@ -290,6 +344,7 @@ async fn requests_are_checked_before_they_reach_the_log() -> Result<()> {
         cluster,
         node: NodeId(node),
         addr: addr.into(),
+        peer_addr: None,
         targets: Vec::new(),
     };
     let wrong = client.call(&register(1, 5, "a:1"), BUDGET).await;
@@ -326,5 +381,264 @@ async fn requests_are_checked_before_they_reach_the_log() -> Result<()> {
     }
     // Once the node is silent for long enough, another address may take over.
     client.call(&register(CLUSTER, 5, "b:1"), BUDGET).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swapped_and_rolled_back_disks_are_refused() -> Result<()> {
+    let cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let disks: Vec<_> = (101..=103).map(OneDisk::new).collect();
+    let start = |disk: &OneDisk| start_agent(&client, disk.clone());
+    let mut agents: Vec<_> = disks.iter().map(start).collect();
+    until(&agents[0], "registration", |r| r.targets.len() == 3).await;
+    let targets: Vec<_> = (101..=103).map(TargetId).collect();
+    let create = Command::SetChain {
+        id: ChainId(1),
+        targets: targets.clone(),
+    };
+    client.apply(&create, BUDGET).await?;
+    let rotated = client.apply(&Command::Rotate(ChainId(1)), BUDGET).await?;
+    for agent in &agents {
+        until(agent, "rotation", |r| r.version >= rotated).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fault = |id: u64, fault| {
+        move |r: &RoutingInfo| {
+            let target = &r.targets[&TargetId(id)];
+            target.fault == Some(fault) && target.local == LocalTargetState::Offline
+        }
+    };
+
+    // An older copy of the disk, and a new disk in the place of the old one.
+    drop(agents.split_off(1));
+    let old = disks[1].adopted.lock().unwrap().clone().unwrap();
+    let rolled_back = OneDisk {
+        adopted: Arc::new(Mutex::new(Some(Adopted {
+            version: threefs_core::ChainVersion(old.version.get() - 1),
+            ..old
+        }))),
+        ..disks[1].clone()
+    };
+    let swapped = OneDisk {
+        disk: "new".into(),
+        adopted: Arc::default(),
+        ..disks[2].clone()
+    };
+    agents.push(start(&rolled_back));
+    agents.push(start(&swapped));
+    until(&agents[0], "rollback", fault(102, Fault::RolledBack)).await;
+    until(&agents[0], "swap", fault(103, Fault::OtherDisk)).await;
+    // The right disk is welcome again.
+    drop(agents.remove(1));
+    agents.insert(1, start(&disks[1]));
+    let serving = |id: u64| {
+        move |r: &RoutingInfo| {
+            r.targets[&TargetId(id)].public == threefs_core::PublicTargetState::Serving
+        }
+    };
+    until(&agents[0], "right disk", serving(102)).await;
+    // Accept the new one the official way.
+    for command in [
+        Command::SetChain {
+            id: ChainId(1),
+            targets: targets[..2].to_vec(),
+        },
+        Command::RemoveTarget(TargetId(103)),
+    ] {
+        client.apply(&command, BUDGET).await?;
+    }
+    drop(agents.pop());
+    agents.push(start(&swapped));
+    until(&agents[0], "new disk", |r| {
+        r.targets
+            .get(&TargetId(103))
+            .is_some_and(|t| t.disk == "new")
+    })
+    .await;
+    client.apply(&create, BUDGET).await?;
+    until(&agents[0], "replacement", serving(103)).await;
+    let routing = agents[0].routing().borrow().clone();
+    let node = &routing.nodes[&NodeId(101)];
+    assert_eq!(node.peer_addr.as_deref(), Some("127.0.0.2:101"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_node_stops_before_its_chains_move_on() -> Result<()> {
+    let cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let agents: Vec<_> = (101..=102).map(|id| agent(&client, id)).collect();
+    until(&agents[0], "registration", |r| r.targets.len() == 2).await;
+    let create = Command::SetChain {
+        id: ChainId(1),
+        targets: vec![TargetId(101), TargetId(102)],
+    };
+    client.apply(&create, BUDGET).await?;
+    client
+        .apply(&Command::DisableNode(NodeId(102)), BUDGET)
+        .await?;
+    until(&agents[0], "expiry", |r| !r.nodes[&NodeId(102)].online).await;
+    assert!(!agents[1].is_serving());
+    let code = agents[1].problem().map(|error| error.code());
+    assert_eq!(code, Some(StatusCode::PermissionDenied));
+    client
+        .apply(&Command::EnableNode(NodeId(102)), BUDGET)
+        .await?;
+    until(&agents[0], "return", |r| {
+        r.targets[&TargetId(102)].public == threefs_core::PublicTargetState::Serving
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configuration_reaches_nodes_and_clients_through_a_failover() -> Result<()> {
+    let mut cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let node = agent(&client, 101);
+    let set = |kind, current, content: &str| {
+        client.set_config(kind, current, content.to_owned(), String::new(), BUDGET)
+    };
+    assert_eq!(set(STORAGE_CONFIG, 0, "a = 1").await?, 1);
+    assert_eq!(set("client", 0, "b = 1").await?, 1);
+    let stale = set(STORAGE_CONFIG, 0, "a = 2").await.unwrap_err();
+    assert_eq!(stale.code(), StatusCode::VersionMismatch);
+    let tag = TagClients {
+        cluster: CLUSTER,
+        universal: "host-1".into(),
+        set: vec![Label {
+            key: "rack".into(),
+            value: "r1".into(),
+        }],
+        remove: Vec::new(),
+    };
+    client.call(&tag, BUDGET).await?;
+
+    let session = SessionConfig {
+        client: "client-1".into(),
+        start: 1,
+        kind: "client".into(),
+        universal: "host-1".into(),
+        description: "test".into(),
+    };
+    let session = ClientSession::start(Arc::clone(&client), session);
+    let (mut config, mut tags) = (session.config(), session.tags());
+    let content = |c: &Option<threefs_proto::services::ConfigInfo>, text: &str| {
+        c.as_ref().is_some_and(|c| c.content == text)
+    };
+    let wait = async {
+        config.wait_for(|c| content(c, "b = 1")).await.unwrap();
+        tags.wait_for(|tags| tags.get("rack").is_some_and(|v| v == "r1"))
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(BUDGET, wait).await.expect("session");
+    let list = ListSessions { cluster: CLUSTER };
+    let sessions = client.call(&list, BUDGET).await?;
+    assert!(!sessions.complete && sessions.sessions[0].client == "client-1");
+
+    let leader = cluster.leader().await;
+    cluster.running.remove(&leader);
+    assert_eq!(set(STORAGE_CONFIG, 1, "a = 2").await?, 2);
+    let mut config = node.config();
+    let wait = config.wait_for(|c| content(c, "a = 2"));
+    tokio::time::timeout(BUDGET, wait)
+        .await
+        .expect("node")
+        .unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operators_need_the_admin_secret_if_there_is_one() -> Result<()> {
+    let secret = AdminSecret::new(b"correct horse battery")?;
+    let mut cluster = Cluster::with(ServerOptions {
+        secret: Some(secret.clone()),
+    })
+    .await?;
+    let plain = cluster.client();
+    let admin = Arc::into_inner(cluster.client())
+        .unwrap()
+        .with_secret(secret);
+    let wrong = Arc::into_inner(cluster.client())
+        .unwrap()
+        .with_secret(AdminSecret::new(b"incorrect horse battery")?);
+    let add = Command::AddNode(NodeId(101));
+    for client in [&*plain, &wrong] {
+        let refused = client.apply(&add, BUDGET).await.unwrap_err();
+        assert_eq!(refused.code(), StatusCode::PermissionDenied);
+        let refused = client.change_manager(NodeId(3), None, BUDGET).await;
+        assert_eq!(refused.unwrap_err().code(), StatusCode::PermissionDenied);
+    }
+    let node = agent(&plain, 101);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!node.is_serving());
+    let leader = cluster.leader().await;
+    cluster.running.remove(&leader);
+    admin.apply(&add, BUDGET).await?;
+    until(&node, "admission", |routing| routing.targets.len() == 1).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_tables_and_group_views_survive_a_restart_of_all_managers() -> Result<()> {
+    let mut cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let agents: Vec<_> = (101..=102).map(|id| agent(&client, id)).collect();
+    until(&agents[0], "registration", |r| r.targets.len() == 2).await;
+    let table = threefs_core::ChainTableId(1);
+    for id in [1, 2] {
+        let chain = Command::SetChain {
+            id: ChainId(id),
+            targets: vec![TargetId(100 + u64::from(id))],
+        };
+        client.apply(&chain, BUDGET).await?;
+        let chains = (1..=id).map(ChainId).collect();
+        client
+            .apply(&Command::SetTable { id: table, chains }, BUDGET)
+            .await?;
+    }
+    let view = |epoch, primary| GroupView {
+        epoch,
+        primary: NodeId(primary),
+        members: [1, 2]
+            .map(|id| GroupMember {
+                node: NodeId(id),
+                addr: format!("meta-{id}:9000"),
+            })
+            .to_vec(),
+    };
+    assert_eq!(client.group(7, BUDGET).await?, None);
+    assert!(!client.replace_group(7, view(2, 1), BUDGET).await?);
+    // Of two candidates for one epoch exactly one wins.
+    let (a, b) = tokio::join!(
+        client.replace_group(7, view(1, 1), BUDGET),
+        client.replace_group(7, view(1, 2), BUDGET)
+    );
+    let (a, b) = (a?, b?);
+    assert!(a != b);
+    let winner = view(1, if a { 1 } else { 2 });
+    assert_eq!(client.group(7, BUDGET).await?, Some(winner));
+    let outsider = client.replace_group(7, view(2, 3), BUDGET).await;
+    assert_eq!(outsider.unwrap_err().code(), StatusCode::InvalidArgument);
+    let version = client.routing(Default::default(), BUDGET).await?.unwrap();
+    assert!(client.replace_group(7, view(2, 2), BUDGET).await?);
+    let unchanged = client.routing(version.version, BUDGET).await?;
+    assert!(unchanged.is_none(), "group changes must not touch routing");
+
+    cluster.running.clear();
+    let unknown = client.replace_group(7, view(3, 1), Duration::from_millis(300));
+    assert_eq!(unknown.await.unwrap_err().code(), StatusCode::TimedOut);
+    for id in (1..=3).map(NodeId) {
+        cluster.start(id).await?;
+    }
+    assert_eq!(client.group(7, BUDGET).await?, Some(view(2, 2)));
+    let routing = client.routing(Default::default(), BUDGET).await?.unwrap();
+    let table = &routing.tables[&table];
+    let at = |version| table.at(threefs_core::ChainTableVersion(version));
+    assert_eq!(table.version.get(), 2);
+    assert_eq!(at(1), Some(&[ChainId(1)][..]));
+    assert_eq!(at(2), Some(&[ChainId(1), ChainId(2)][..]));
     Ok(())
 }

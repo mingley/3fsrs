@@ -26,9 +26,38 @@ pub struct Node {
     /// Where clients and peers reach this process. Unknown until it joins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    /// A second address, if other storage nodes should use a separate one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_addr: Option<String>,
     /// Routing version at which this process joined. Fences its predecessors.
     #[serde(default)]
     pub incarnation: u64,
+    /// It gets no more leases, so it goes offline once its last one ended.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Tags::is_empty")]
+    pub tags: Tags,
+}
+
+/// Labels that administrators attach, such as a rack or a tenant.
+pub type Tags = BTreeMap<String, String>;
+
+pub const MAX_TAGS: usize = 64;
+pub const MAX_TAG_BYTES: usize = 1024;
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+pub(crate) fn check_tags(tags: &Tags) -> Result<()> {
+    if tags.len() > MAX_TAGS
+        || tags
+            .iter()
+            .any(|(key, value)| key.is_empty() || key.len() + value.len() > MAX_TAG_BYTES)
+    {
+        return Err(invalid("invalid tags"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +66,40 @@ pub struct Target {
     pub chain: Option<ChainId>,
     pub public: Public,
     pub local: Local,
+    /// Its node must stop serving it and report it offline. Until enabled
+    /// again, no other report about it has an effect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    /// Identifies the disk that first registered this target.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk: String,
+    /// Why the managers refuse what this target's node found on its disks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<Fault>,
+}
+
+/// Found at registration. The target stays offline until a later registration
+/// is in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fault {
+    /// The node did not find this target at all.
+    Missing,
+    /// Another disk is in its place. To accept it, take the target out of its
+    /// chain, remove it, and register again.
+    OtherDisk,
+    /// The disk lost a chain version that it had confirmed.
+    RolledBack,
+}
+
+/// What a storage process finds on its disks when it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTarget {
+    pub id: TargetId,
+    /// Stored on the disk itself, created once with the target.
+    pub disk: String,
+    /// The chain and the version that the disk last adopted, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<(ChainId, ChainVersion)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +114,25 @@ pub struct Chain {
 pub struct ChainTable {
     pub version: ChainTableVersion,
     pub chains: Vec<ChainId>,
+    /// Every earlier version. Files keep the one that they were created with,
+    /// so neither these nor a whole table can ever be removed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous: BTreeMap<ChainTableVersion, Vec<ChainId>>,
+}
+
+impl ChainTable {
+    /// The chains of the current or an earlier version.
+    #[must_use]
+    pub fn at(&self, version: ChainTableVersion) -> Option<&[ChainId]> {
+        if version == self.version {
+            return Some(&self.chains);
+        }
+        self.previous.get(&version).map(Vec::as_slice)
+    }
+
+    fn versions(&self) -> impl Iterator<Item = &Vec<ChainId>> {
+        self.previous.values().chain([&self.chains])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,17 +169,24 @@ pub struct Observation {
 
 /// Longest node address in a routing table.
 pub const MAX_ADDR_BYTES: usize = 255;
+pub const MAX_DISK_BYTES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Register(NodeId),
     Heartbeat(NodeId),
     Timeout(NodeId),
-    /// Start a new incarnation of a node and create its missing targets.
+    /// Start a new incarnation of a node and create its missing targets. A
+    /// target on another disk than before goes offline, as does one that is
+    /// listed in `rolled_back` or not at all.
     Join {
         node: NodeId,
         addr: String,
-        targets: Vec<TargetId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_addr: Option<String>,
+        targets: Vec<JoinTarget>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rolled_back: Vec<TargetId>,
     },
     /// Bring a node back online and record what it reports about its targets,
     /// all in one revision. Stale or inapplicable reports have no effect.
@@ -142,6 +231,34 @@ pub enum Command {
         encoding: EncodingArgs,
     },
     DeleteMapping(CrEcMappingId),
+    /// Admit a node before its first registration.
+    AddNode(NodeId),
+    /// Stop granting leases to a node. It leaves its chains when the last
+    /// one ends.
+    DisableNode(NodeId),
+    EnableNode(NodeId),
+    /// Forget an offline node without targets.
+    RemoveNode(NodeId),
+    TagNode {
+        id: NodeId,
+        #[serde(default)]
+        set: Tags,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    DisableTarget(TargetId),
+    EnableTarget(TargetId),
+    /// Forget a target that belongs to no chain.
+    RemoveTarget(TargetId),
+    /// Delete a chain that no version of any table uses, and release its targets.
+    RemoveChain(ChainId),
+    /// Give up on the last serving replica of a lost chain and restore
+    /// service from another, or from a rolled back disk. Writes that only the
+    /// former had are lost.
+    AdoptStale {
+        chain: ChainId,
+        target: TargetId,
+    },
 }
 
 fn invalid(message: &'static str) -> ThreeFsError {
@@ -150,6 +267,10 @@ fn invalid(message: &'static str) -> ThreeFsError {
 
 fn missing() -> ThreeFsError {
     ThreeFsError::new(StatusCode::NotFound, "unknown routing object")
+}
+
+fn disabled() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::PermissionDenied, "node is disabled")
 }
 
 fn exhausted() -> ThreeFsError {
@@ -274,13 +395,24 @@ impl RoutingInfo {
             Command::Join {
                 node: id,
                 addr,
+                peer_addr,
                 targets,
+                rolled_back,
             } => {
-                if addr.is_empty() || addr.len() > MAX_ADDR_BYTES {
+                if [Some(&addr), peer_addr.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|addr| addr.is_empty() || addr.len() > MAX_ADDR_BYTES)
+                {
                     return Err(invalid("invalid node address"));
                 }
                 // An online node may still serve under its lease. A process that
                 // took over the same address must have replaced it.
+                if let Some(old) = self.nodes.get(&id)
+                    && old.disabled
+                {
+                    return Err(disabled());
+                }
                 if let Some(old) = self.nodes.get(&id)
                     && old.online
                     && old.addr.as_ref().is_some_and(|old| *old != addr)
@@ -290,17 +422,29 @@ impl RoutingInfo {
                         "node is still online at another address",
                     ));
                 }
+                let was_online = self.nodes.get(&id).is_some_and(|node| node.online);
                 self.set_online(id);
                 let incarnation = self.version.0.checked_add(1).ok_or_else(exhausted)?;
                 let node = self.nodes.get_mut(&id).ok_or_else(missing)?;
                 node.addr = Some(addr);
+                node.peer_addr = peer_addr;
                 node.incarnation = incarnation;
-                for target in targets {
-                    let owned = self.targets.entry(target).or_insert(Target {
+                let mut found = BTreeMap::new();
+                for JoinTarget {
+                    id: target, disk, ..
+                } in targets
+                {
+                    if disk.is_empty() || disk.len() > MAX_DISK_BYTES {
+                        return Err(invalid("invalid disk ID"));
+                    }
+                    let owned = self.targets.entry(target).or_insert_with(|| Target {
                         node: id,
                         chain: None,
                         local: Local::Online,
                         public: Public::Waiting,
+                        disabled: false,
+                        disk: disk.clone(),
+                        fault: None,
                     });
                     if owned.node != id {
                         return Err(ThreeFsError::new(
@@ -308,6 +452,49 @@ impl RoutingInfo {
                             "target belongs to another node",
                         ));
                     }
+                    // Registered by hand, without a disk.
+                    if owned.disk.is_empty() {
+                        owned.disk.clone_from(&disk);
+                    }
+                    let fault = if owned.disk != disk {
+                        Some(Fault::OtherDisk)
+                    } else if rolled_back.contains(&target) {
+                        Some(Fault::RolledBack)
+                    } else {
+                        None
+                    };
+                    found.insert(target, fault);
+                }
+                let mut affected = BTreeSet::new();
+                for (target_id, target) in self
+                    .targets
+                    .iter_mut()
+                    .filter(|(_, target)| target.node == id)
+                {
+                    target.fault = found
+                        .get(target_id)
+                        .copied()
+                        .unwrap_or(Some(Fault::Missing));
+                    if target.fault.is_none() || target.local == Local::Offline {
+                        continue;
+                    }
+                    if was_online {
+                        // Its previous process may still serve this target.
+                        // It can even be the same one, if this is a delayed
+                        // copy of its registration.
+                        return Err(ThreeFsError::new(
+                            StatusCode::Unavailable,
+                            "a target changed while its node is still online",
+                        ));
+                    }
+                    target.local = Local::Offline;
+                    match target.chain {
+                        Some(chain) => _ = affected.insert(chain),
+                        None => target.public = Public::Offline,
+                    }
+                }
+                for chain in affected {
+                    self.reconcile(chain)?;
                 }
             }
             Command::Observe { node, reports, .. } => {
@@ -357,6 +544,9 @@ impl RoutingInfo {
                         chain: None,
                         local: Local::Online,
                         public: Public::Waiting,
+                        disabled: false,
+                        disk: String::new(),
+                        fault: None,
                     },
                 );
             }
@@ -412,9 +602,13 @@ impl RoutingInfo {
                 let table = self.tables.entry(id).or_insert_with(|| ChainTable {
                     version: ChainTableVersion(0),
                     chains: Vec::new(),
+                    previous: BTreeMap::new(),
                 });
                 if table.chains != chains {
-                    table.chains = chains;
+                    let old = std::mem::replace(&mut table.chains, chains);
+                    if table.version.0 != 0 {
+                        table.previous.insert(table.version, old);
+                    }
                     table.version =
                         ChainTableVersion(table.version.0.checked_add(1).ok_or_else(exhausted)?);
                 }
@@ -447,6 +641,79 @@ impl RoutingInfo {
             Command::DeleteMapping(id) => {
                 self.mappings.remove(&id).ok_or_else(missing)?;
             }
+            Command::AddNode(id) => {
+                self.nodes.entry(id).or_default();
+            }
+            Command::DisableNode(id) => {
+                self.nodes.get_mut(&id).ok_or_else(missing)?.disabled = true;
+            }
+            Command::EnableNode(id) => {
+                self.nodes.get_mut(&id).ok_or_else(missing)?.disabled = false;
+            }
+            Command::RemoveNode(id) => {
+                if self.nodes.get(&id).ok_or_else(missing)?.online {
+                    return Err(invalid("cannot remove an online node"));
+                }
+                if self.targets.values().any(|target| target.node == id) {
+                    return Err(invalid("remove the targets of this node first"));
+                }
+                self.nodes.remove(&id);
+            }
+            Command::TagNode { id, set, remove } => {
+                let tags = &mut self.nodes.get_mut(&id).ok_or_else(missing)?.tags;
+                tags.retain(|key, _| !remove.contains(key));
+                tags.extend(set);
+                check_tags(tags)?;
+            }
+            Command::DisableTarget(id) => {
+                self.targets.get_mut(&id).ok_or_else(missing)?.disabled = true;
+            }
+            Command::EnableTarget(id) => {
+                self.targets.get_mut(&id).ok_or_else(missing)?.disabled = false;
+            }
+            Command::RemoveTarget(id) => {
+                if self.targets.get(&id).ok_or_else(missing)?.chain.is_some() {
+                    return Err(invalid("remove the target from its chain first"));
+                }
+                self.targets.remove(&id);
+            }
+            Command::RemoveChain(id) => {
+                let mut versions = self.tables.values().flat_map(ChainTable::versions);
+                if versions.any(|chains| chains.contains(&id)) {
+                    return Err(invalid("a version of a chain table uses this chain"));
+                }
+                let chain = self.chains.remove(&id).ok_or_else(missing)?;
+                for target in chain.targets {
+                    let target = self.targets.get_mut(&target).ok_or_else(missing)?;
+                    target.chain = None;
+                    if target.local == Local::Offline {
+                        target.public = Public::Offline;
+                    } else {
+                        target.local = Local::Online;
+                        target.public = Public::Waiting;
+                    }
+                }
+            }
+            Command::AdoptStale { chain, target } => {
+                let members = &self.chains.get(&chain).ok_or_else(missing)?.targets;
+                if !members.contains(&target) {
+                    return Err(invalid("target is not part of this chain"));
+                }
+                let last = members
+                    .iter()
+                    .copied()
+                    .find(|id| self.targets[id].public == Public::LastSrv)
+                    .ok_or_else(|| invalid("the chain still has a serving target"))?;
+                self.targets.get_mut(&last).ok_or_else(missing)?.public = Public::Offline;
+                let chosen = self.targets.get_mut(&target).ok_or_else(missing)?;
+                match chosen.fault {
+                    None => {}
+                    Some(Fault::RolledBack) => chosen.fault = None,
+                    Some(_) => return Err(invalid("the target has no usable disk")),
+                }
+                chosen.public = Public::LastSrv;
+                self.reconcile(chain)?;
+            }
         }
         Ok(())
     }
@@ -460,7 +727,7 @@ impl RoutingInfo {
         for target in self
             .targets
             .values_mut()
-            .filter(|t| t.node == id && t.chain.is_none())
+            .filter(|t| t.node == id && t.chain.is_none() && t.fault.is_none())
         {
             target.local = Local::Online;
             target.public = Public::Waiting;
@@ -475,6 +742,7 @@ impl RoutingInfo {
         target.node == node
             && target.chain == Some(report.chain)
             && target.local != report.state
+            && ((!target.disabled && target.fault.is_none()) || report.state == Local::Offline)
             && self
                 .chains
                 .get(&report.chain)
@@ -497,6 +765,9 @@ impl RoutingInfo {
                 StatusCode::VersionMismatch,
                 "superseded node incarnation",
             ));
+        }
+        if known.disabled {
+            return Err(disabled());
         }
         Ok(!known.online || reports.iter().any(|report| self.changes(node, report)))
     }
@@ -638,14 +909,18 @@ impl RoutingInfo {
             }
         }
         for table in self.tables.values() {
-            let mut seen = BTreeSet::new();
+            let usable = |chains: &Vec<ChainId>| {
+                let mut seen = BTreeSet::new();
+                !chains.is_empty()
+                    && chains
+                        .iter()
+                        .all(|id| self.chains.contains_key(id) && seen.insert(*id))
+            };
+            let mut previous = table.previous.keys();
             if table.version.0 == 0
                 || u64::from(table.version.0) > self.version.0
-                || table.chains.is_empty()
-                || table
-                    .chains
-                    .iter()
-                    .any(|id| !self.chains.contains_key(id) || !seen.insert(*id))
+                || previous.any(|version| version.0 == 0 || *version >= table.version)
+                || !table.versions().all(usable)
             {
                 return Err(invalid("invalid chain table"));
             }
@@ -888,10 +1163,20 @@ mod tests {
     #[test]
     fn joins_fence_predecessors_and_heartbeats_batch_reports() -> Result<()> {
         let node = NodeId(1);
+        let found = |targets: &[TargetId]| {
+            let target = |&id| JoinTarget {
+                id,
+                disk: "d".into(),
+                adopted: None,
+            };
+            targets.iter().map(target).collect()
+        };
         let join = |addr: &str, targets: &[TargetId]| Join {
             node,
             addr: addr.into(),
-            targets: targets.to_vec(),
+            peer_addr: None,
+            targets: found(targets),
+            rolled_back: Vec::new(),
         };
         let mut r = RoutingInfo::default();
         assert!(r.apply(join("", &[A])).is_err());
@@ -949,11 +1234,147 @@ mod tests {
         let foreign = Join {
             node: NodeId(2),
             addr: "b:1".into(),
-            targets: vec![C, A],
+            peer_addr: None,
+            targets: found(&[C, A]),
+            rolled_back: Vec::new(),
         };
         let before = r.clone();
         assert!(r.apply(foreign).is_err());
         assert_eq!(r, before);
+
+        // Losing a disk never takes a target away from a process that may
+        // still serve it.
+        let incarnation = r.nodes[&node].incarnation;
+        let version = r.chains[&ChainId(1)].version.get();
+        r.apply(see(incarnation, Local::Online, version))?;
+        assert_eq!(r.targets[&A].local, Local::Online);
+        let refused = r.apply(join("a:2", &[B])).unwrap_err();
+        assert_eq!(refused.code(), StatusCode::Unavailable);
+        r.apply(Expire(vec![node]))?;
+        r.apply(join("a:2", &[B]))?;
+        assert_eq!(r.targets[&A].fault, Some(Fault::Missing));
+        assert_eq!(r.targets[&B].fault, None);
+        let incarnation = r.nodes[&node].incarnation;
+        let version = r.chains[&ChainId(1)].version.get();
+        r.apply(see(incarnation, Local::Online, version))?;
+        assert_eq!(r.targets[&A].local, Local::Offline);
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_nodes_and_targets_leave_and_can_be_removed() -> Result<()> {
+        let mut r = registered();
+        r.apply(SetChain {
+            id: CHAIN,
+            targets: vec![A, B],
+        })?;
+        let see = |r: &RoutingInfo, node, target, state| Observe {
+            node,
+            incarnation: 0,
+            reports: vec![Observation {
+                target,
+                chain: CHAIN,
+                version: r.chains[&CHAIN].version,
+                state,
+            }],
+        };
+        // Disabling changes nothing about service before the lease ends.
+        let chain = r.chains[&CHAIN].clone();
+        r.apply(DisableNode(NodeId(1)))?;
+        assert!(r.nodes[&NodeId(1)].online && r.chains[&CHAIN] == chain);
+        let beat = see(&r, NodeId(1), A, Local::UpToDate);
+        assert_eq!(
+            r.apply(beat).unwrap_err().code(),
+            StatusCode::PermissionDenied
+        );
+        assert!(r.apply(RemoveNode(NodeId(1))).is_err());
+        r.apply(Expire(vec![NodeId(1)]))?;
+        assert_eq!(r.chains[&CHAIN].targets, [B, A]);
+        assert!(
+            r.apply(RemoveNode(NodeId(1))).is_err(),
+            "still has a target"
+        );
+        assert!(r.apply(RemoveTarget(A)).is_err(), "still in a chain");
+        r.apply(SetChain {
+            id: CHAIN,
+            targets: vec![B, C],
+        })?;
+        r.apply(RemoveTarget(A))?;
+        r.apply(RemoveNode(NodeId(1)))?;
+        assert!(!r.nodes.contains_key(&NodeId(1)));
+
+        // A disabled target can only be reported offline.
+        report(&mut r, C, Local::UpToDate)?;
+        r.apply(DisableTarget(C))?;
+        let offline = see(&r, NodeId(3), C, Local::Offline);
+        r.apply(offline)?;
+        let online = see(&r, NodeId(3), C, Local::Online);
+        r.apply(online.clone())?;
+        assert_eq!(r.targets[&C].public, Public::Offline);
+        r.apply(EnableTarget(C))?;
+        r.apply(see(&r, NodeId(3), C, Local::Online))?;
+        assert_eq!(r.targets[&C].public, Public::Syncing);
+
+        r.apply(TagNode {
+            id: NodeId(2),
+            set: [("rack".into(), "7".into()), ("x".into(), "1".into())].into(),
+            remove: vec![],
+        })?;
+        r.apply(TagNode {
+            id: NodeId(2),
+            set: Tags::new(),
+            remove: vec!["x".into()],
+        })?;
+        assert_eq!(r.nodes[&NodeId(2)].tags.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_chain_can_adopt_an_older_copy_on_request_only() -> Result<()> {
+        let mut r = registered();
+        r.apply(SetChain {
+            id: CHAIN,
+            targets: vec![A, B],
+        })?;
+        let adopt = AdoptStale {
+            chain: CHAIN,
+            target: A,
+        };
+        assert!(r.apply(adopt.clone()).is_err());
+        r.apply(Timeout(NodeId(1)))?;
+        assert!(r.apply(adopt.clone()).is_err());
+        r.apply(Timeout(NodeId(2)))?;
+        r.apply(Register(NodeId(1)))?;
+        report(&mut r, A, Local::Online)?;
+        assert_eq!(r.targets[&A].public, Public::Waiting);
+        r.apply(adopt)?;
+        assert_eq!(r.targets[&A].public, Public::Serving);
+        // The former authority has to synchronize when it returns.
+        r.apply(Register(NodeId(2)))?;
+        report(&mut r, B, Local::Online)?;
+        assert_eq!(r.targets[&B].public, Public::Syncing);
+
+        // A chain can go only if no file can refer to it.
+        let other = SetChain {
+            id: ChainId(2),
+            targets: vec![C],
+        };
+        r.apply(other.clone())?;
+        r.apply(RemoveChain(ChainId(2)))?;
+        assert_eq!(r.targets[&C].chain, None);
+        r.apply(other)?;
+        for chain in [CHAIN, ChainId(2)] {
+            r.apply(SetTable {
+                id: ChainTableId(1),
+                chains: vec![chain],
+            })?;
+        }
+        assert!(r.apply(RemoveChain(CHAIN)).is_err());
+        let table = &r.tables[&ChainTableId(1)];
+        let at = |version| table.at(ChainTableVersion(version));
+        assert_eq!(at(1), Some(&[CHAIN][..]));
+        assert_eq!(at(2), Some(&[ChainId(2)][..]));
+        assert_eq!((at(0), at(3)), (None, None));
         Ok(())
     }
 }

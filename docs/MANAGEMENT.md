@@ -37,8 +37,20 @@ snapshots. The cost is that we have to test it as hard as its users would.
 - **Processes.** Registration returns an incarnation that fences earlier
   processes with the same ID. Another address is refused until the old lease
   has ended.
+- **Disks.** Each target is bound to a random ID on its disk, and heartbeats
+  record the newest chain version that is durable there. At registration the
+  managers refuse a disk with another ID or an older version, and mark the
+  target with a `fault`. If the previous process may still serve the target,
+  registration waits until its lease ends. A replacement is accepted after the
+  target has left its chain and was removed.
+- **Disabling.** A disabled node gets no further lease and goes offline when
+  its last one ends. A disabled target stops counting once its node reports
+  that it stopped.
 - **Chains.** A target must be offline before it can leave a chain, as it
   could otherwise answer reads from the old epoch.
+- **Chain tables.** Files record the table version that placed them, so the
+  routing table keeps every version, and a table cannot be deleted. A chain can
+  be deleted only if no version of any table names it.
 - **Commands.** The client attaches the routing version it expects, so a retry
   cannot apply a command twice. After an unknown outcome it reports
   `TimedOut` instead of guessing.
@@ -47,20 +59,51 @@ These guarantees need clocks whose rates differ by less than a quarter. Their
 readings are never compared. Linux clocks include time in suspend. A virtual
 machine that is paused without its clock advancing breaks this assumption.
 
+## Shared configuration and clients
+
+Configuration is versioned text per kind of process, and publishing one names
+the version that it replaces. Heartbeat replies tell storage nodes the current
+version of the kind `storage`. Clients get theirs when they extend their
+session. The last 8 versions stay available. None of this changes the routing
+version, so clients do not fetch the table again.
+
+Client sessions live in the leader's memory, like upstream's, for 20 minutes
+after the last contact. For two minutes after an election the list is marked
+incomplete, so that nobody mistakes an unreported client for a dead one.
+
+## Leaders of other services
+
+Managers also store who leads a group of other servers, with an epoch and the
+members' addresses. A change must name the epoch after the current one, so of
+two candidates only one wins, and a group of two can fail over without a
+majority of its own. The leader answers reads under its lease. The metadata
+servers are the intended user.
+
+## Administrator secret
+
+With a secret, managers demand proof of it for every command that changes
+routing, managers, configuration or labels: an HMAC-SHA256 over the request and
+a nonce that works once. Nodes must then be added before they can register. The
+secret authenticates requests only. It does not hide them, prove who answered,
+or protect heartbeats and consensus messages. Use a trusted network.
+
 ## Tests
 
 The [simulation](../crates/threefs-mgmtd/tests/consensus.rs) runs managers and
 storage nodes with drifting clocks, lost, delayed and reordered messages,
 one-way partitions, crashes before and after a disk write, and membership
 changes. After every event it checks for a second active leader, stale reads,
-different content for one version, and a node that is offline during its lease.
-`THREEFS_SEEDS=1500 cargo test --release -p threefs-mgmtd --test consensus`
+different content for one version, a node or target that goes offline during
+its lease, and a rolled back disk that is used again. Registrations are also
+delivered a second time up to three seconds later. 16,000 schedules passed on
+2026-12-31. `THREEFS_SEEDS=16000 cargo test --release -p threefs-mgmtd --test consensus`
 searches further than the default of 12 schedules.
 
 To check the tests, we broke the code in twelve ways, such as a longer lease,
 a vote that is not synced, or an old entry committed by counting copies. The
 simulation found six. The other six need rare interleavings and have direct
-tests, which found them all.
+tests, which found them all. Six more breaks in the rules for disks and
+disabled nodes were each found by at least one test.
 
 [Process tests](../crates/threefs-cli/tests/managers.rs) kill managers with
 SIGKILL and replace one. [TCP tests](../crates/threefs-mgmtd/tests/cluster.rs)
@@ -86,11 +129,10 @@ the whole table, so commands get slower as it grows. Upstream was not run. Its
 
 ## Not implemented
 
-Compared with [upstream's service][service]: distribution of configuration
-files, client sessions, node and universal tags, disabling nodes or targets,
-listing orphan targets, and administrator authentication. Traffic is neither
-authenticated nor encrypted. Followers do not answer routing reads. One server
-accepts at most 32 connections, a limit of the shared TCP server.
+Compared with [upstream's service][service]: listing orphan targets. Traffic
+other than administrator requests is not authenticated, and none is encrypted.
+Followers do not answer routing reads. A manager accepts up to 4,096
+connections, which was configured but not tested at that number.
 
 [config]: https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/mgmtd/service/MgmtdConfig.h#L12-L17
 [service]: https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/fbs/mgmtd/MgmtdServiceDef.h

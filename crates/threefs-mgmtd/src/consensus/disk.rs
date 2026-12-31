@@ -24,8 +24,8 @@ const SNAPSHOT: &str = "manager.snapshot";
 const LOG: &str = "manager.log";
 const PENDING: &str = ".manager.pending";
 const LOCK: &str = "manager.lock";
-const SNAPSHOT_MAGIC: &[u8; 8] = b"3FSMGS\0\x01";
-const LOG_MAGIC: &[u8; 8] = b"3FSMGL\0\x01";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"3FSMGS\0\x02";
+const LOG_MAGIC: &[u8; 8] = b"3FSMGL\0\x02";
 /// Record length, checksum of the body, checksum of these eight bytes.
 const HEADER: usize = 12;
 const MAX_FILE: u64 = 1 << 30;

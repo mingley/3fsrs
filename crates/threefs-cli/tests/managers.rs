@@ -167,3 +167,67 @@ fn killed_managers_are_replaced_without_losing_a_command() {
     assert_ne!(managers.leader(), leader);
     managers.routing();
 }
+
+#[test]
+fn operators_configure_a_cluster_that_has_an_admin_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("secret-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let secret = root.join("secret");
+    fs::write(&secret, "0123456789abcdef0123456789abcdef\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let dir = root.join("1");
+    let founder = format!("1={addr}");
+    let format = cli(&["format", dir.to_str().unwrap(), "5", "1", &founder]).output();
+    success(format.unwrap());
+
+    let with_secret = |args: &[&str]| {
+        let mut command = cli(args);
+        command.env("THREEFS_ADMIN_SECRET_FILE", &secret);
+        command
+    };
+    let feed = |mut command: Command, input: &str| {
+        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // The command may refuse its arguments before it reads this.
+        let _ = stdin.write_all(input.as_bytes());
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    };
+    let run = ["run", dir.to_str().unwrap(), &addr];
+    let exposed = with_secret(&run).output().unwrap();
+    assert!(String::from_utf8_lossy(&exposed.stderr).contains("every user"));
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut manager = with_secret(&run).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(manager.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+
+    let add = r#"{"AddNode":7}"#;
+    let refused = feed(cli(&["send", &addr]), add);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("admin secret"));
+    success(feed(with_secret(&["send", &addr]), add));
+    let configure = ["configure", &addr, "storage", "0", "first"];
+    assert!(!feed(cli(&configure), "a = 1\n").status.success());
+    let set = success(feed(with_secret(&configure), "a = 1\n"));
+    assert_eq!(set, "version=1\n");
+    assert!(!feed(with_secret(&configure), "a = 2\n").status.success());
+    let label = ["label", &addr, "host", "rack=r1"];
+    let labels = success(with_secret(&label).output().unwrap());
+    assert_eq!(labels, "rack=r1\n");
+    // Reading needs no secret.
+    let read = |args: &[&str]| success(cli(args).output().unwrap());
+    assert_eq!(read(&["configs", &addr]), "storage [1]\n");
+    assert_eq!(read(&["config", &addr, "storage", "1"]), "a = 1\n");
+    assert_eq!(read(&["clients", &addr]), "complete=false\n");
+    let routing: RoutingInfo = serde_json::from_str(&read(&["show", &addr])).unwrap();
+    assert!(routing.nodes.contains_key(&threefs_core::NodeId(7)));
+    manager.kill().unwrap();
+    manager.wait().unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}

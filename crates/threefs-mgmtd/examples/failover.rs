@@ -29,7 +29,7 @@ async fn start(root: &Path, id: NodeId, addr: SocketAddr) -> Result<ManagerServe
             result => break result?,
         }
     };
-    ManagerServer::start(replica, addr).await
+    ManagerServer::start(replica, addr, threefs_mgmtd::ServerOptions::default()).await
 }
 
 fn register(node: u32) -> RegisterNode {
@@ -37,6 +37,7 @@ fn register(node: u32) -> RegisterNode {
         cluster: CLUSTER,
         node: NodeId(node),
         addr: "host:1".into(),
+        peer_addr: None,
         targets: Vec::new(),
     }
 }

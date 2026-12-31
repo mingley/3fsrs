@@ -9,12 +9,15 @@
 //! use the same one. Clients never supply "now" to either form.
 
 mod agent;
+mod auth;
 mod client;
+mod cluster;
 pub mod consensus;
 mod relay;
 mod replica;
 mod routing;
 mod server;
+mod session;
 mod store;
 
 use std::collections::BTreeMap;
@@ -28,12 +31,15 @@ use threefs_core::{
 use threefs_net::Clock;
 
 pub use agent::*;
+pub use auth::AdminSecret;
 pub use client::*;
+pub use cluster::{ClusterChange, ClusterState, Config, Group, MAX_CONFIG_BYTES, STORAGE_CONFIG};
 pub use relay::{RoutingService, RoutingSource, decode_snapshot};
 pub(crate) use replica::NOT_LEADER;
 pub use replica::*;
 pub use routing::*;
 pub use server::*;
+pub use session::{ClientSession, SESSION_INTERVAL, SESSION_TIMEOUT, SessionConfig};
 pub use store::{FileStore, MAX_STATE_BYTES, MemoryStore, Store};
 
 /// A point-in-time token. Its fields are fencing information, not a credential.

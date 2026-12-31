@@ -1,5 +1,6 @@
 //! A manager process on TCP. It drives one [`Replica`] and serves the typed
-//! management RPCs. The network is trusted, as there is no authentication.
+//! management RPCs. The network is trusted: an admin secret can protect the
+//! operator's requests, but nothing protects the other messages.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -7,21 +8,43 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{Clock, TcpServer, TcpTransport, Transport};
-use threefs_proto::MessagePacket;
+use threefs_net::{Clock, ServerLimits, TcpServer, TcpTransport, Transport};
 use threefs_proto::services::{
-    ChangeManager, Consensus, ConsensusReply, GetManagers, GetRoutingInfo, Heartbeat,
-    HeartbeatReply, Manager, Managers, MgmtdService, Mutate, RegisterNode, Registration, Revision,
-    RoutingInfo as RoutingReply, RpcRequest,
+    Authorized, AuthorizedReply, Challenge, ChangeManager, ConfigInfo, ConfigKind, ConfigKinds,
+    ConfigReply, ConfigVersion, Consensus, ConsensusReply, ExtendSession, GetChallenge, GetConfig,
+    GetGroup, GetManagers, GetRoutingInfo, GroupMember, GroupReplaced, GroupReply, GroupView,
+    Heartbeat, HeartbeatReply, ListConfigs, ListSessions, Manager, Managers, MgmtdService, Mutate,
+    RegisterNode, Registration, ReplaceGroup, Revision, RoutingInfo as RoutingReply, RpcRequest,
+    SessionReply, Sessions, SetConfig, TagClients, Tagged,
 };
+use threefs_proto::{MessagePacket, ServiceId};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 
+use crate::auth::{Challenges, is_admin};
 use crate::consensus::{Change, Envelope, Member, Outgoing, Reply};
-use crate::{Applied, Beat, Command, Heard, NodeLease, Observation, Replica, RoutingService};
+use crate::session::{SessionTable, labels};
+use crate::{
+    AdminSecret, Applied, Beat, ClusterChange, ClusterState, Command, Config, Group, Heard,
+    JoinTarget, NodeLease, Observation, Replica, RoutingService, RoutingSource, SESSION_TIMEOUT,
+    STORAGE_CONFIG,
+};
 
 /// A snapshot can be several megabytes.
 const BULK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Every storage node and client keeps one connection to the leader.
+const LIMITS: ServerLimits = ServerLimits {
+    connections: 4096,
+    slots: 8192,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerOptions {
+    /// Demand proof of this secret for every administrative request, and let
+    /// only nodes register that an administrator added before.
+    pub secret: Option<AdminSecret>,
+}
 
 fn invalid(message: impl Into<String>) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
@@ -110,6 +133,9 @@ struct Shared {
     routing: RoutingService,
     peers: Mutex<BTreeMap<NodeId, Arc<Peer>>>,
     failed: watch::Sender<Option<ThreeFsError>>,
+    secret: Option<AdminSecret>,
+    challenges: Challenges,
+    sessions: SessionTable,
 }
 
 /// Run blocking protocol work, which may wait for the disk.
@@ -240,6 +266,12 @@ impl Service {
             // Share one serialized snapshot among all callers.
             return self.0.routing.handle(packet);
         }
+        if self.0.secret.is_some() && is_admin(packet.header.method_id) {
+            return Err(ThreeFsError::new(
+                StatusCode::PermissionDenied,
+                "this request needs the admin secret",
+            ));
+        }
         self.dispatch(&packet).await
     }
 }
@@ -275,15 +307,39 @@ impl MgmtdService for Service {
         Ok(HeartbeatReply {
             version,
             lease_micros,
+            config_version: self.0.replica.config_version(STORAGE_CONFIG),
         })
     }
 
     async fn register_node(&self, request: RegisterNode) -> Result<Registration> {
         self.0.check_cluster(request.cluster)?;
+        if self.0.secret.is_some()
+            && !self
+                .0
+                .replica
+                .confirmed_snapshot()?
+                .nodes
+                .contains_key(&request.node)
+        {
+            return Err(ThreeFsError::new(
+                StatusCode::PermissionDenied,
+                "an administrator must add this node first",
+            ));
+        }
         let command = Command::Join {
             node: request.node,
             addr: request.addr,
-            targets: request.targets,
+            peer_addr: request.peer_addr,
+            targets: request
+                .targets
+                .into_iter()
+                .map(|target| JoinTarget {
+                    id: target.target,
+                    disk: target.disk,
+                    adopted: target.adopted.map(|at| (at.chain, at.version)),
+                })
+                .collect(),
+            rolled_back: Vec::new(),
         };
         let applied = self.0.commit(self.0.replica.submit(None, command)?).await?;
         Ok(Registration {
@@ -337,6 +393,16 @@ impl MgmtdService for Service {
                 | Command::SetTable { .. }
                 | Command::CreateMapping { .. }
                 | Command::DeleteMapping(_)
+                | Command::AddNode(_)
+                | Command::DisableNode(_)
+                | Command::EnableNode(_)
+                | Command::RemoveNode(_)
+                | Command::TagNode { .. }
+                | Command::DisableTarget(_)
+                | Command::EnableTarget(_)
+                | Command::RemoveTarget(_)
+                | Command::RemoveChain(_)
+                | Command::AdoptStale { .. }
         ) {
             return Err(invalid("this command is reserved for node registration"));
         }
@@ -344,6 +410,164 @@ impl MgmtdService for Service {
         let applied = self.0.commit(pending).await?;
         Ok(Revision {
             version: applied.version,
+        })
+    }
+
+    async fn set_config(&self, request: SetConfig) -> Result<ConfigVersion> {
+        self.0.check_cluster(request.cluster)?;
+        let change = ClusterChange::SetConfig {
+            kind: request.kind,
+            current: request.current,
+            config: Config {
+                content: request.content,
+                description: request.description,
+            },
+        };
+        let applied = self.0.commit(self.0.replica.share(change)?).await?;
+        Ok(ConfigVersion {
+            version: applied.config_version,
+        })
+    }
+
+    async fn get_config(&self, request: GetConfig) -> Result<ConfigReply> {
+        self.0.check_cluster(request.cluster)?;
+        let cluster = self.0.replica.confirmed_cluster()?;
+        let config = match request.version {
+            None => latest(&cluster, &request.kind, request.known),
+            Some(version) => {
+                let versions = cluster.configs.get(&request.kind);
+                versions
+                    .and_then(|versions| versions.get(&version))
+                    .map(|config| config_info(version, config))
+            }
+        };
+        Ok(ConfigReply { config })
+    }
+
+    async fn list_configs(&self, request: ListConfigs) -> Result<ConfigKinds> {
+        self.0.check_cluster(request.cluster)?;
+        let cluster = self.0.replica.confirmed_cluster()?;
+        let kinds = cluster.configs.iter().map(|(kind, versions)| ConfigKind {
+            kind: kind.clone(),
+            versions: versions.keys().copied().collect(),
+        });
+        Ok(ConfigKinds {
+            kinds: kinds.collect(),
+        })
+    }
+
+    async fn tag_clients(&self, request: TagClients) -> Result<Tagged> {
+        self.0.check_cluster(request.cluster)?;
+        let universal = request.universal.clone();
+        let change = ClusterChange::TagClients {
+            id: request.universal,
+            set: request.set.into_iter().map(|l| (l.key, l.value)).collect(),
+            remove: request.remove,
+        };
+        self.0.commit(self.0.replica.share(change)?).await?;
+        let cluster = self.0.replica.confirmed_cluster()?;
+        Ok(Tagged {
+            labels: cluster.universal.get(&universal).map_or(Vec::new(), labels),
+        })
+    }
+
+    async fn extend_session(&self, request: ExtendSession) -> Result<SessionReply> {
+        self.0.check_cluster(request.cluster)?;
+        let (term, now) = self.0.replica.leading()?;
+        let cluster = self.0.replica.confirmed_cluster()?;
+        let reply = SessionReply {
+            config: latest(&cluster, &request.kind, request.config_version),
+            labels: cluster
+                .universal
+                .get(&request.universal)
+                .map_or(Vec::new(), labels),
+            timeout_micros: SESSION_TIMEOUT.as_micros() as u64,
+        };
+        self.0.sessions.extend(request, term, now)?;
+        Ok(reply)
+    }
+
+    async fn list_sessions(&self, request: ListSessions) -> Result<Sessions> {
+        self.0.check_cluster(request.cluster)?;
+        let (term, now) = self.0.replica.leading()?;
+        Ok(self.0.sessions.list(term, now))
+    }
+
+    async fn get_group(&self, request: GetGroup) -> Result<GroupReply> {
+        self.0.check_cluster(request.cluster)?;
+        let cluster = self.0.replica.confirmed_cluster()?;
+        let view = cluster.groups.get(&request.group).map(|group| GroupView {
+            epoch: group.epoch,
+            primary: group.primary,
+            members: group
+                .members
+                .iter()
+                .map(|(&node, addr)| GroupMember {
+                    node,
+                    addr: addr.clone(),
+                })
+                .collect(),
+        });
+        Ok(GroupReply { view })
+    }
+
+    async fn replace_group(&self, request: ReplaceGroup) -> Result<GroupReplaced> {
+        self.0.check_cluster(request.cluster)?;
+        let count = request.view.members.len();
+        let group = Group {
+            epoch: request.view.epoch,
+            primary: request.view.primary,
+            members: request
+                .view
+                .members
+                .into_iter()
+                .map(|member| (member.node, member.addr))
+                .collect(),
+        };
+        if group.members.len() != count {
+            return Err(invalid("duplicate group member"));
+        }
+        let change = ClusterChange::SetGroup {
+            id: request.group,
+            group,
+        };
+        let result = self.0.commit(self.0.replica.share(change)?).await;
+        match result {
+            Ok(_) => Ok(GroupReplaced { replaced: true }),
+            Err(error) if error.code() == StatusCode::VersionMismatch => {
+                Ok(GroupReplaced { replaced: false })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn get_challenge(&self, request: GetChallenge) -> Result<Challenge> {
+        self.0.check_cluster(request.cluster)?;
+        if self.0.secret.is_none() {
+            return Err(invalid("the managers run without an admin secret"));
+        }
+        let (_, now) = self.0.replica.leading()?;
+        Ok(Challenge {
+            nonce: self.0.challenges.issue(now)?,
+        })
+    }
+
+    async fn authorized(&self, request: Authorized) -> Result<AuthorizedReply> {
+        self.0.check_cluster(request.cluster)?;
+        let Some(secret) = &self.0.secret else {
+            return Err(invalid("the managers run without an admin secret"));
+        };
+        let now = self.0.replica.now();
+        self.0.challenges.verify(secret, &request, now)?;
+        if !is_admin(request.method) {
+            return Err(invalid("not an administrative request"));
+        }
+        let inner = MessagePacket::request(ServiceId::Mgmtd, request.method, 0, request.body);
+        // Not recursive in fact, as `Authorized` is no administrative method.
+        let reply: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+            Box::pin(self.dispatch(&inner));
+        Ok(AuthorizedReply {
+            body: reply.await?.into_result()?.payload.bytes().clone(),
         })
     }
 
@@ -359,6 +583,19 @@ impl MgmtdService for Service {
     }
 }
 
+fn config_info(version: u64, config: &Config) -> ConfigInfo {
+    ConfigInfo {
+        version,
+        content: config.content.clone(),
+        description: config.description.clone(),
+    }
+}
+
+fn latest(cluster: &ClusterState, kind: &str, known: u64) -> Option<ConfigInfo> {
+    let (version, config) = cluster.config(kind, known)?;
+    Some(config_info(version, config))
+}
+
 /// Dropping it stops the manager. Nothing is lost, as every confirmed change
 /// is on disk.
 pub struct ManagerServer {
@@ -368,16 +605,24 @@ pub struct ManagerServer {
 }
 
 impl ManagerServer {
-    pub async fn start(replica: Replica, listen: SocketAddr) -> Result<Self> {
+    pub async fn start(
+        replica: Replica,
+        listen: SocketAddr,
+        options: ServerOptions,
+    ) -> Result<Self> {
         let replica = Arc::new(replica);
         let shared = Arc::new(Shared {
             routing: RoutingService::new(Arc::clone(&replica)),
             replica,
             peers: Mutex::default(),
             failed: watch::Sender::new(None),
+            secret: options.secret,
+            challenges: Challenges::default(),
+            sessions: SessionTable::default(),
         });
         let service = Service(Arc::clone(&shared));
-        let tcp = TcpServer::bind(listen, move |packet| service.clone().serve(packet)).await?;
+        let tcp = TcpServer::bind_with(listen, LIMITS, move |packet| service.clone().serve(packet))
+            .await?;
         let ticker = tokio::spawn({
             let shared = Arc::clone(&shared);
             async move {

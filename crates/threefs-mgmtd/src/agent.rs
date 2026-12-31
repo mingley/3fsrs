@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use threefs_core::{NodeId, Result, StatusCode, TargetId, ThreeFsError};
+use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_net::Clock;
-use threefs_proto::services::{Heartbeat, RegisterNode, TargetReport};
+use threefs_proto::services::{
+    ConfigInfo, GetConfig, Heartbeat, RegisterNode, RegisterTarget, TargetReport,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::{ManagerClient, RoutingInfo, SteadyClock};
+use crate::{ManagerClient, RoutingInfo, STORAGE_CONFIG, SteadyClock};
 
 /// Longest wait for one answer. A lost heartbeat must leave time for more.
 const HEARTBEAT_BUDGET: Duration = Duration::from_secs(3);
@@ -22,15 +24,33 @@ pub struct NodeConfig {
     pub node: NodeId,
     /// Where others reach this process. It must already own this address.
     pub addr: String,
-    pub targets: Vec<TargetId>,
+    /// Where other storage nodes reach it, if they use another network.
+    pub peer_addr: Option<String>,
     /// Pause between heartbeats, at most a third of the lease.
     pub interval: Duration,
+}
+
+/// What the agent asks of the storage engine. It runs on the agent's task, so
+/// answer from memory where possible. An error keeps the node from extending
+/// its lease.
+///
+/// A chain version counts as adopted once it is durable on the target's disk.
+/// The managers later refuse a disk that knows less than was reported here.
+pub trait LocalTargets: Send + Sync + 'static {
+    /// All targets on local disks, with disk ID and adopted chain version.
+    fn found(&self) -> Result<Vec<RegisterTarget>>;
+
+    /// First make the versions in this table durable on their disks, then
+    /// describe the targets. Leave out any that has a `fault` in the table,
+    /// and do not let its disk adopt anything.
+    fn report(&self, routing: &RoutingInfo) -> Result<Vec<TargetReport>>;
 }
 
 struct State {
     clock: SteadyClock,
     lease_until: AtomicU64,
     routing: watch::Sender<Arc<RoutingInfo>>,
+    config: watch::Sender<Option<ConfigInfo>>,
     problem: Mutex<Option<ThreeFsError>>,
     wake: tokio::sync::Notify,
 }
@@ -45,20 +65,16 @@ pub struct NodeAgent {
 }
 
 impl NodeAgent {
-    /// `reports` describes the local targets under the routing table given.
-    pub fn start(
-        client: Arc<ManagerClient>,
-        config: NodeConfig,
-        reports: impl Fn(&RoutingInfo) -> Vec<TargetReport> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn start(client: Arc<ManagerClient>, config: NodeConfig, local: impl LocalTargets) -> Self {
         let state = Arc::new(State {
             clock: SteadyClock::default(),
             lease_until: AtomicU64::new(0),
             routing: watch::Sender::new(Arc::default()),
+            config: watch::Sender::new(None),
             problem: Mutex::default(),
             wake: tokio::sync::Notify::new(),
         });
-        let task = tokio::spawn(run(Arc::clone(&state), client, config, reports));
+        let task = tokio::spawn(run(Arc::clone(&state), client, config, local));
         Self { state, task }
     }
 
@@ -78,6 +94,12 @@ impl NodeAgent {
     #[must_use]
     pub fn routing(&self) -> watch::Receiver<Arc<RoutingInfo>> {
         self.state.routing.subscribe()
+    }
+
+    /// Follow the configuration for storage nodes. None until there is one.
+    #[must_use]
+    pub fn config(&self) -> watch::Receiver<Option<ConfigInfo>> {
+        self.state.config.subscribe()
     }
 
     /// Why the last exchange with the managers failed, if it did.
@@ -103,11 +125,11 @@ async fn run(
     state: Arc<State>,
     client: Arc<ManagerClient>,
     config: NodeConfig,
-    reports: impl Fn(&RoutingInfo) -> Vec<TargetReport>,
+    local: impl LocalTargets,
 ) {
     let mut incarnation = None;
     loop {
-        let result = exchange(&state, &client, &config, &reports, &mut incarnation).await;
+        let result = exchange(&state, &client, &config, &local, &mut incarnation).await;
         let pause = match &result {
             Ok(()) => config.interval,
             Err(error) => {
@@ -133,7 +155,7 @@ async fn exchange(
     state: &State,
     client: &ManagerClient,
     config: &NodeConfig,
-    reports: &impl Fn(&RoutingInfo) -> Vec<TargetReport>,
+    local: &impl LocalTargets,
     incarnation: &mut Option<u64>,
 ) -> Result<()> {
     let current = match *incarnation {
@@ -143,19 +165,36 @@ async fn exchange(
                 cluster: client.cluster(),
                 node: config.node,
                 addr: config.addr.clone(),
-                targets: config.targets.clone(),
+                peer_addr: config.peer_addr.clone(),
+                targets: local.found()?,
             };
             let reply = client.call(&request, REGISTER_BUDGET).await?;
+            // See which targets the managers refused before using any.
+            follow(state, client, reply.version).await?;
             *incarnation = Some(reply.incarnation);
             reply.incarnation
         }
     };
-    let known = state.routing.borrow().version;
+    let routing = state.routing.borrow().clone();
+    // Another registration may have found a disk in order that this one did
+    // not, so its table must not reach the disk.
+    let owner = routing.nodes.get(&config.node);
+    if owner.is_none_or(|node| node.incarnation != current) {
+        return Err(ThreeFsError::new(
+            StatusCode::VersionMismatch,
+            "superseded node incarnation",
+        ));
+    }
+    let mut targets = local.report(&routing)?;
+    targets.retain(|report| {
+        let known = routing.targets.get(&report.target);
+        known.is_some_and(|target| target.fault.is_none())
+    });
     let request = Heartbeat {
         cluster: client.cluster(),
         node: config.node,
         incarnation: current,
-        targets: reports(&state.routing.borrow()),
+        targets,
     };
     // Before the first attempt, which is at or before the one that succeeds.
     let sent = state.clock.now_micros();
@@ -163,12 +202,38 @@ async fn exchange(
     state
         .lease_until
         .fetch_max(sent + reply.lease_micros, Ordering::AcqRel);
-    if reply.version > known
-        && let Some(routing) = client.routing(known, HEARTBEAT_BUDGET).await?
-    {
-        state.routing.send_replace(Arc::new(routing));
+    if follow(state, client, reply.version).await? {
         // Targets may have to answer the change, so report without a pause.
         state.wake.notify_one();
     }
+    let known = state.config.borrow().as_ref().map_or(0, |c| c.version);
+    if reply.config_version > known {
+        let request = GetConfig {
+            cluster: client.cluster(),
+            kind: STORAGE_CONFIG.into(),
+            version: None,
+            known,
+        };
+        if let Some(next) = client.call(&request, HEARTBEAT_BUDGET).await?.config {
+            state.config.send_replace(Some(next));
+        }
+    }
     Ok(())
+}
+
+/// Fetch the routing table if it is older than `version`.
+async fn follow(
+    state: &State,
+    client: &ManagerClient,
+    version: RoutingInfoVersion,
+) -> Result<bool> {
+    let known = state.routing.borrow().version;
+    if version > known
+        && let Some(routing) = client.routing(known, HEARTBEAT_BUDGET).await?
+        && routing.version > known
+    {
+        state.routing.send_replace(Arc::new(routing));
+        return Ok(true);
+    }
+    Ok(false)
 }

@@ -14,11 +14,15 @@ use std::time::Duration;
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
 use threefs_mgmtd::{
-    Authority, Command, FileStore, Lease, ManagerClient, ManagerServer, Replica, ReplicaConfig,
-    RoutingInfo, RoutingService, SteadyClock, decode_snapshot, initial_snapshot,
+    AdminSecret, Authority, Command, FileStore, Lease, MAX_CONFIG_BYTES, ManagerClient,
+    ManagerServer, Replica, ReplicaConfig, RoutingInfo, RoutingService, ServerOptions, SteadyClock,
+    decode_snapshot, initial_snapshot,
 };
 use threefs_net::{TcpServer, TcpTransport, Transport};
-use threefs_proto::services::{GetRoutingInfo, Manager, Managers, RpcRequest};
+use threefs_proto::services::{
+    GetConfig, GetRoutingInfo, Label, ListConfigs, ListSessions, Manager, Managers, RpcRequest,
+    TagClients,
+};
 use tokio::runtime::{Builder, Runtime};
 
 const PRIMARY: NodeId = NodeId(1);
@@ -34,6 +38,11 @@ Usage: threefs mgmtd format DIR CLUSTER ID [ID=ADDR ...]
        threefs mgmtd remove MANAGERS ID
        threefs mgmtd show MANAGERS
        threefs mgmtd send MANAGERS < command.json
+       threefs mgmtd configs MANAGERS
+       threefs mgmtd config MANAGERS KIND [VERSION]
+       threefs mgmtd configure MANAGERS KIND CURRENT [WHY] < content
+       threefs mgmtd clients MANAGERS
+       threefs mgmtd label MANAGERS UNIVERSAL-ID [KEY=VALUE | -KEY ...]
 
 Run three or five managers that elect a leader and survive the loss of a
 minority. Format one directory per manager with the same cluster number and
@@ -42,11 +51,21 @@ it. MANAGERS is a comma-separated list of any of these addresses.
 
 To replace a manager, format a directory for a new ID without a list, run it,
 then add it, promote it and remove the old one. Never format a directory again
-for an ID that was in use. The network must be trusted, as there is no
-authentication or encryption.
+for an ID that was in use.
+
+Set THREEFS_ADMIN_SECRET_FILE to the path of a file with at least 16 random
+bytes of text, for run and for every command that changes something. Managers
+then refuse changes without this secret, and storage nodes that were not added
+with {\"AddNode\":ID} before. All managers need the same secret. Other traffic
+is neither authenticated nor encrypted, so the network must still be trusted.
 
 Show prints the current routing table as JSON. Send applies one JSON command,
 for example {\"SetChain\":{\"id\":1,\"targets\":[1,2,3]}}.
+
+Configure publishes the configuration of one kind of process. Storage nodes
+follow the kind \"storage\". CURRENT is the latest version, 0 at first, so that
+nobody overwrites a change that they did not see. Clients lists the sessions of
+running clients. Label prints and changes the labels of a universal client ID.
 
 Single process, for local development only:
 
@@ -218,15 +237,132 @@ async fn run_manager(dir: &str, listen: &str, stdout: &mut impl Write) -> Result
         ReplicaConfig::default(),
         SteadyClock::default(),
     )?;
-    let server = ManagerServer::start(replica, listen).await?;
+    let options = ServerOptions {
+        secret: admin_secret()?,
+    };
+    let server = ManagerServer::start(replica, listen, options).await?;
     writeln!(stdout, "listening {}", server.local_addr())?;
     stdout.flush()?;
     Err(server.failed().await)
 }
 
+fn admin_secret() -> Result<Option<AdminSecret>> {
+    std::env::var_os("THREEFS_ADMIN_SECRET_FILE")
+        .map(|path| AdminSecret::read(Path::new(&path)))
+        .transpose()
+}
+
 async fn connect(managers: &str) -> Result<ManagerClient> {
     let managers = managers.split(',').map(str::to_owned).collect();
-    ManagerClient::discover(NodeId(0), managers, BUDGET).await
+    let client = ManagerClient::discover(NodeId(0), managers, BUDGET).await?;
+    Ok(match admin_secret()? {
+        Some(secret) => client.with_secret(secret),
+        None => client,
+    })
+}
+
+async fn configs(managers: &str, stdout: &mut impl Write) -> Result<()> {
+    let client = connect(managers).await?;
+    let request = ListConfigs {
+        cluster: client.cluster(),
+    };
+    for kind in client.call(&request, BUDGET).await?.kinds {
+        writeln!(stdout, "{} {:?}", kind.kind, kind.versions)?;
+    }
+    Ok(())
+}
+
+async fn config(
+    managers: &str,
+    kind: &str,
+    version: Option<u64>,
+    stdout: &mut impl Write,
+) -> Result<()> {
+    let client = connect(managers).await?;
+    let request = GetConfig {
+        cluster: client.cluster(),
+        kind: kind.to_owned(),
+        version,
+        known: 0,
+    };
+    let config = client.call(&request, BUDGET).await?.config;
+    let config = config
+        .ok_or_else(|| ThreeFsError::new(StatusCode::NotFound, "no such configuration version"))?;
+    stdout.write_all(config.content.as_bytes())?;
+    Ok(())
+}
+
+async fn configure(
+    managers: &str,
+    kind: &str,
+    current: u64,
+    why: &str,
+    stdout: &mut impl Write,
+) -> Result<()> {
+    let mut content = String::new();
+    io::stdin()
+        .lock()
+        .take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_string(&mut content)?;
+    let client = connect(managers).await?;
+    let version = client
+        .set_config(kind, current, content, why.to_owned(), BUDGET)
+        .await?;
+    writeln!(stdout, "version={version}")?;
+    Ok(())
+}
+
+async fn clients(managers: &str, stdout: &mut impl Write) -> Result<()> {
+    let client = connect(managers).await?;
+    let request = ListSessions {
+        cluster: client.cluster(),
+    };
+    let list = client.call(&request, BUDGET).await?;
+    writeln!(stdout, "complete={}", list.complete)?;
+    for session in list.sessions {
+        writeln!(
+            stdout,
+            "{} kind={} universal={} idle={}s {}",
+            session.client,
+            session.kind,
+            session.universal,
+            session.idle_micros / 1_000_000,
+            session.description
+        )?;
+    }
+    Ok(())
+}
+
+async fn label(
+    managers: &str,
+    universal: &str,
+    changes: &[String],
+    stdout: &mut impl Write,
+) -> Result<()> {
+    let (mut set, mut remove) = (Vec::new(), Vec::new());
+    for change in changes {
+        if let Some(key) = change.strip_prefix('-') {
+            remove.push(key.to_owned());
+        } else if let Some((key, value)) = change.split_once('=') {
+            set.push(Label {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            });
+        } else {
+            return Err(invalid("expected a label as KEY=VALUE or -KEY"));
+        }
+    }
+    let client = connect(managers).await?;
+    let request = TagClients {
+        cluster: client.cluster(),
+        universal: universal.to_owned(),
+        set,
+        remove,
+    };
+    for label in client.call(&request, BUDGET).await?.labels {
+        writeln!(stdout, "{}={}", label.key, label.value)?;
+    }
+    Ok(())
 }
 
 fn print_managers(managers: &Managers, stdout: &mut impl Write) -> Result<()> {
@@ -301,6 +437,21 @@ pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
                 client.apply(&command, BUDGET).await
             })?;
             writeln!(stdout, "version={}", version.get())?;
+        }
+        ("configs", [managers]) => client_runtime()?.block_on(configs(managers, stdout))?,
+        ("config", [managers, kind, version @ ..]) if version.len() <= 1 => {
+            let version = version.first();
+            let version = version.map(|v| number(v, "VERSION")).transpose()?;
+            client_runtime()?.block_on(config(managers, kind, version, stdout))?;
+        }
+        ("configure", [managers, kind, current, why @ ..]) if why.len() <= 1 => {
+            let current = number(current, "CURRENT")?;
+            let why = why.first().map_or("", String::as_str);
+            client_runtime()?.block_on(configure(managers, kind, current, why, stdout))?;
+        }
+        ("clients", [managers]) => client_runtime()?.block_on(clients(managers, stdout))?,
+        ("label", [managers, universal, changes @ ..]) => {
+            client_runtime()?.block_on(label(managers, universal, changes, stdout))?;
         }
         ("apply", [dir]) => apply(dir, stdout)?,
         ("serve", [dir, addr]) => Builder::new_multi_thread()

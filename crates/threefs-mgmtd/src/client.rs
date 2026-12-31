@@ -7,12 +7,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_proto::services::{
-    ChangeManager, GetManagers, GetRoutingInfo, Managers, Mutate, RpcRequest,
+    Authorized, ChangeManager, ConfigInfo, GetChallenge, GetConfig, GetGroup, GetManagers,
+    GetRoutingInfo, GroupView, Managers, Mutate, ReplaceGroup, RpcRequest, SetConfig,
 };
 use tokio::time::Instant;
 
+use crate::auth::is_admin;
 use crate::server::{Link, within};
-use crate::{Command, NOT_LEADER, RoutingInfo, decode_snapshot};
+use crate::{AdminSecret, Command, NOT_LEADER, RoutingInfo, decode_snapshot};
 
 const ATTEMPT: Duration = Duration::from_secs(2);
 const PAUSE: Duration = Duration::from_millis(50);
@@ -30,6 +32,7 @@ pub struct ManagerClient {
     local: NodeId,
     cluster: u64,
     seeds: Vec<String>,
+    secret: Option<AdminSecret>,
     known: Mutex<Known>,
 }
 
@@ -59,7 +62,15 @@ impl ManagerClient {
                 order: managers.clone(),
             }),
             seeds: managers,
+            secret: None,
         })
+    }
+
+    /// Prove administrative requests with this secret.
+    #[must_use]
+    pub fn with_secret(mut self, secret: AdminSecret) -> Self {
+        self.secret = Some(secret);
+        self
     }
 
     /// Learn the cluster ID from the first manager that answers. A storage
@@ -98,7 +109,27 @@ impl ManagerClient {
         budget: Duration,
     ) -> Result<R::Response> {
         let packet = request.encode_request(1)?;
-        let reply = self.link(addr).call(packet, budget).await?;
+        let link = self.link(addr);
+        if let Some(secret) = &self.secret
+            && is_admin(R::METHOD_ID)
+        {
+            let ask = GetChallenge {
+                cluster: self.cluster,
+            };
+            let challenge = link.call(ask.encode_request(1)?, budget).await;
+            // The request itself was not sent yet, so any failure is harmless.
+            let challenge = challenge.map_err(|error| match retryable(&error) {
+                true => ThreeFsError::new(StatusCode::Unavailable, NOT_LEADER),
+                false => error,
+            })?;
+            let nonce = GetChallenge::decode_response(1, &challenge)?.nonce;
+            let body = packet.payload.bytes().clone();
+            let ask = secret.authorize(self.cluster, nonce, R::METHOD_ID, body)?;
+            let reply = link.call(ask.encode_request(1)?, budget).await?;
+            let body = Authorized::decode_response(1, &reply)?.body;
+            return R::decode_response(1, &packet.response(body));
+        }
+        let reply = link.call(packet, budget).await?;
         R::decode_response(1, &reply)
     }
 
@@ -247,6 +278,85 @@ impl ManagerClient {
                 }
                 (Err(error), _) => return Err(error),
             }
+        }
+    }
+
+    /// Publish the configuration version after `current`. Unlike a plain
+    /// retry, this recognizes its own earlier attempt after a failover.
+    pub async fn set_config(
+        &self,
+        kind: &str,
+        current: u64,
+        content: String,
+        description: String,
+        budget: Duration,
+    ) -> Result<u64> {
+        let request = SetConfig {
+            cluster: self.cluster,
+            kind: kind.to_owned(),
+            current,
+            content,
+            description,
+        };
+        let result = match self.attempt(&request, budget).await {
+            (Err(error), true) if error.code() == StatusCode::VersionMismatch => {
+                let next = current.saturating_add(1);
+                let get = GetConfig {
+                    cluster: self.cluster,
+                    kind: kind.to_owned(),
+                    version: Some(next),
+                    known: 0,
+                };
+                let ours = ConfigInfo {
+                    version: next,
+                    content: request.content.clone(),
+                    description: request.description.clone(),
+                };
+                if self.call(&get, ATTEMPT).await?.config == Some(ours) {
+                    return Ok(next);
+                }
+                Err(error)
+            }
+            (result, _) => result,
+        };
+        Ok(result?.version)
+    }
+
+    /// Who leads a group of servers. This is never older than a change that
+    /// was confirmed before the call.
+    pub async fn group(&self, group: u64, budget: Duration) -> Result<Option<GroupView>> {
+        let request = GetGroup {
+            cluster: self.cluster,
+            group,
+        };
+        Ok(self.call(&request, budget).await?.view)
+    }
+
+    /// Replace the view of a group whose current epoch is one less, or none
+    /// for epoch 1. False means that the epoch had moved, possibly by an
+    /// earlier attempt of this call, so read the group to find out. After
+    /// `TimedOut` the outcome is unknown. Any other error had no effect.
+    pub async fn replace_group(
+        &self,
+        group: u64,
+        view: GroupView,
+        budget: Duration,
+    ) -> Result<bool> {
+        let request = ReplaceGroup {
+            cluster: self.cluster,
+            group,
+            view,
+        };
+        match self.attempt(&request, budget).await {
+            (Ok(reply), _) => Ok(reply.replaced),
+            // A lost connection does not say what the leader did.
+            (Err(error), uncertain) if uncertain || (retryable(&error) && !harmless(&error)) => {
+                Err(ThreeFsError::new(
+                    StatusCode::TimedOut,
+                    format!("the group may have changed: {error}"),
+                ))
+            }
+            (Err(error), _) => Err(error),
         }
     }
 

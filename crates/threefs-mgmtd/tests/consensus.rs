@@ -6,19 +6,23 @@
 //! - at most one manager can answer reads or grant leases,
 //! - no read is older than anything read or acknowledged before it,
 //! - all managers agree on the content of each routing version,
-//! - a storage node is never offline in routing while its lease runs.
+//! - a storage node is never offline in routing while its lease runs, and
+//!   none of its targets goes offline then either,
+//! - a disk that lost a confirmed chain version is not used again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use threefs_core::{ChainId, LocalTargetState, NodeId, Result, StatusCode, TargetId, ThreeFsError};
+use threefs_core::{
+    ChainId, ChainVersion, LocalTargetState, NodeId, Result, StatusCode, TargetId, ThreeFsError,
+};
 use threefs_mgmtd::consensus::{
     Change, Disk, Envelope, Identity, Member, Outgoing, Reply, Sent, Stored, Timing, Writes,
 };
 use threefs_mgmtd::{
-    Applied, Beat, Command, Heard, NodeLease, Observation, Pending, Replica, ReplicaConfig,
-    RoutingInfo, RoutingSource, initial_snapshot,
+    Applied, Beat, ClusterState, Command, Fault, Heard, JoinTarget, NodeLease, Observation,
+    Pending, Replica, ReplicaConfig, RoutingInfo, RoutingSource, initial_snapshot,
 };
 use threefs_net::Clock;
 
@@ -80,6 +84,10 @@ struct Storage {
     lease_until: u64,
     next_send: u64,
     routing: Arc<RoutingInfo>,
+    /// The chain version on its disk.
+    adopted: Option<ChainVersion>,
+    /// It lost a version that the managers know about.
+    lost: bool,
 }
 
 enum Event {
@@ -98,11 +106,13 @@ enum Event {
         node: usize,
         process: u64,
         manager: NodeId,
+        adopted: Option<ChainVersion>,
     },
     Joined {
         node: usize,
         process: u64,
         incarnation: u64,
+        routing: Arc<RoutingInfo>,
     },
     Beat {
         node: usize,
@@ -151,6 +161,7 @@ struct Stats {
     crashes: u64,
     installs: u64,
     changes: u64,
+    rollbacks: u64,
     digest: u64,
 }
 
@@ -163,6 +174,8 @@ struct World {
     storage: Vec<Storage>,
     blocked: BTreeSet<(NodeId, NodeId)>,
     loss: u64,
+    /// Late copies supersede a node, which then registers again.
+    copies: bool,
     waiting: Vec<(Pending, Waiting)>,
     history: BTreeMap<u64, Arc<RoutingInfo>>,
     observed: u64,
@@ -184,6 +197,7 @@ impl World {
             storage: Vec::new(),
             blocked: BTreeSet::new(),
             loss: 0,
+            copies: true,
             waiting: Vec::new(),
             history: BTreeMap::new(),
             observed: 0,
@@ -211,6 +225,8 @@ impl World {
                 lease_until: 0,
                 next_send: 0,
                 routing: Arc::default(),
+                adopted: None,
+                lost: false,
             });
         }
         Ok(world)
@@ -384,12 +400,19 @@ impl World {
                 node,
                 process,
                 manager,
+                adopted,
             } => {
                 let id = self.storage[node].id;
                 let command = Command::Join {
                     node: id,
                     addr: addr(id),
-                    targets: vec![TargetId(id.get().into())],
+                    peer_addr: None,
+                    targets: vec![JoinTarget {
+                        id: TargetId(id.get().into()),
+                        disk: format!("disk {id}"),
+                        adopted: adopted.map(|version| (ChainId(1), version)),
+                    }],
+                    rolled_back: Vec::new(),
                 };
                 if let Some(replica) = self.replica(manager)
                     && let Ok(pending) = replica.submit(None, command)
@@ -408,10 +431,14 @@ impl World {
                 node,
                 process,
                 incarnation,
+                routing,
             } => {
                 let storage = &mut self.storage[node];
                 if storage.process == process {
                     storage.incarnation = storage.incarnation.max(Some(incarnation));
+                    if routing.version > storage.routing.version {
+                        storage.routing = routing;
+                    }
                 }
             }
             Event::Beat {
@@ -532,12 +559,15 @@ impl World {
                     manager,
                 } => {
                     let id = self.storage[node].id;
-                    let event = Event::Joined {
-                        node,
-                        process,
-                        incarnation: applied.incarnation,
-                    };
-                    self.transmit(manager, id, event);
+                    if let Some(replica) = self.replica(manager) {
+                        let event = Event::Joined {
+                            node,
+                            process,
+                            incarnation: applied.incarnation,
+                            routing: replica.snapshot(),
+                        };
+                        self.transmit(manager, id, event);
+                    }
                 }
                 Waiting::Beat {
                     node,
@@ -575,6 +605,15 @@ impl World {
                 self.stats.terms.insert(replica.status().term);
             }
             let routing = replica.snapshot();
+            // A follower can show a version that the leader left behind at
+            // once, after the node already returned. Nobody was sent that one.
+            let latest = self
+                .history
+                .last_key_value()
+                .map_or(0, |(&version, _)| version);
+            let outdated = routing.version.get() < latest;
+            let before = self.history.get(&(routing.version.get().wrapping_sub(1)));
+            let before = before.cloned();
             let known = self
                 .history
                 .entry(routing.version.get())
@@ -586,9 +625,23 @@ impl World {
                             .is_some_and(|node| !node.online);
                         self.stats.expired += u64::from(offline);
                         assert!(
-                            !offline || storage.clock.now_micros() >= storage.lease_until,
+                            !offline
+                                || outdated
+                                || storage.clock.now_micros() >= storage.lease_until,
                             "{} went offline during its lease",
                             storage.id
+                        );
+                        let id = TargetId(storage.id.get().into());
+                        let state = |routing: &RoutingInfo| {
+                            routing.targets.get(&id).map(|target| target.local)
+                        };
+                        let left = state(&routing) == Some(LocalTargetState::Offline)
+                            && before.as_ref().and_then(|b| state(b))
+                                != Some(LocalTargetState::Offline)
+                            && before.is_some();
+                        assert!(
+                            !left || outdated || storage.clock.now_micros() >= storage.lease_until,
+                            "{id} went offline during the lease of its node"
                         );
                     }
                     Arc::clone(&routing)
@@ -647,12 +700,40 @@ impl World {
         let manager = leader.unwrap_or(*self.managers.keys().nth(picked).unwrap());
         let storage = &mut self.storage[node];
         storage.next_send = now + 500 * MS;
+        // The table may come from another registration, as in the agent.
+        let known = storage.routing.nodes.get(&storage.id);
+        let known = known.map(|node| node.incarnation);
+        if storage.incarnation.is_some() && storage.incarnation != known {
+            storage.incarnation = None;
+            storage.lease_until = 0;
+        }
+        // Durable before it is reported.
+        if storage.incarnation.is_some()
+            && let Some(report) = reports(&storage.routing, storage.id).first()
+        {
+            storage.adopted = storage.adopted.max(Some(report.version));
+        }
         let (id, process) = (storage.id, storage.process);
+        let adopted = storage.adopted;
+        if storage.incarnation.is_none() && self.copies && self.draw(4) == 0 {
+            // A network may also deliver a copy long after the original.
+            let delay = self.draw(3000 * MS);
+            let copy = Event::Join {
+                node,
+                // The caller no longer waits for the reply to this one.
+                process: u64::MAX,
+                manager,
+                adopted,
+            };
+            self.at(delay, copy);
+        }
+        let storage = &self.storage[node];
         let event = match storage.incarnation {
             None => Event::Join {
                 node,
                 process,
                 manager,
+                adopted: storage.adopted,
             },
             Some(incarnation) => Event::Beat {
                 node,
@@ -739,6 +820,7 @@ impl World {
     fn settle(&mut self) {
         self.blocked.clear();
         self.loss = 0;
+        self.copies = false;
         for id in Vec::from_iter(self.managers.keys().copied()) {
             self.managers[&id].fault.store(0, Ordering::Relaxed);
             if self.replica(id).is_none() {
@@ -761,8 +843,12 @@ impl World {
         assert_eq!(versions.len(), 1, "managers did not converge");
     }
 
+    fn active_replica(&self) -> Arc<Replica> {
+        self.replica(self.active().unwrap()).unwrap()
+    }
+
     fn routing(&self) -> Arc<RoutingInfo> {
-        self.replica(self.active().unwrap()).unwrap().snapshot()
+        self.active_replica().snapshot()
     }
 }
 
@@ -772,7 +858,7 @@ fn reports(routing: &RoutingInfo, node: NodeId) -> Vec<Observation> {
     routing
         .targets
         .iter()
-        .filter(|(_, target)| target.node == node)
+        .filter(|(_, target)| target.node == node && target.fault.is_none())
         .filter_map(|(&id, target)| {
             let chain = target.chain?;
             Some(Observation {
@@ -860,10 +946,22 @@ fn chaos(seed: u64, managers: u32) -> Result<Stats> {
             10 => world.loss = world.draw(300),
             11 => {
                 let node = world.draw(3) as usize;
+                let rollback = world.draw(8) == 0;
+                let known = world.active().is_some_and(|id| {
+                    let cluster = world.replica(id).unwrap().confirmed_cluster().unwrap();
+                    let id = TargetId(world.storage[node].id.get().into());
+                    cluster.adopted.contains_key(&id)
+                });
                 let storage = &mut world.storage[node];
+                storage.lost |= rollback && known;
                 storage.process += 1;
                 storage.incarnation = None;
                 storage.lease_until = 0;
+                storage.routing = Arc::default();
+                if rollback && storage.adopted.is_some() {
+                    world.stats.rollbacks += 1;
+                    storage.adopted = None;
+                }
             }
             12 => world.reconfigure()?,
             _ => {
@@ -878,6 +976,22 @@ fn chaos(seed: u64, managers: u32) -> Result<Stats> {
     world.settle();
     let routing = world.routing();
     assert!(routing.nodes.values().all(|node| node.online));
+    let cluster: Arc<ClusterState> = world.active_replica().confirmed_cluster()?;
+    for storage in &world.storage {
+        let id = TargetId(storage.id.get().into());
+        let target = &routing.targets[&id];
+        let confirmed = cluster.adopted.get(&id).map(|&(_, version)| version);
+        let expected = (storage.adopted < confirmed).then_some(Fault::RolledBack);
+        assert_eq!(target.fault, expected);
+        assert!(!storage.lost || expected.is_some(), "{id} came back");
+        assert_eq!(
+            target.fault.is_some(),
+            target.local == LocalTargetState::Offline
+        );
+        if expected.is_none() {
+            assert_eq!(confirmed, Some(routing.chains[&ChainId(1)].version));
+        }
+    }
     world.stats.digest = routing.version.get();
     let mut hash = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(&serde_json::to_string(&*routing).unwrap(), &mut hash);
@@ -916,7 +1030,15 @@ fn seeded_faults_never_break_client_guarantees() -> Result<()> {
     // The faults have to cause what the checks are about.
     let sum = |field: fn(&Stats) -> u64| stats.iter().map(field).sum::<u64>();
     assert!(sum(|s| s.terms.len() as u64) > 3 * seeds, "{stats:?}");
+    println!(
+        "{seeds} runs: {} acknowledged, {} expired, {} crashes, {} rollbacks",
+        sum(|s| s.acknowledged),
+        sum(|s| s.expired),
+        sum(|s| s.crashes),
+        sum(|s| s.rollbacks)
+    );
     assert!(sum(|s| s.unknown) > 0 && sum(|s| s.expired) > 0);
+    assert!(sum(|s| s.rollbacks) > seeds / 4);
     assert!(sum(|s| s.installs) > 0 && sum(|s| s.changes) > 0);
     assert!(sum(|s| s.crashes) > seeds && sum(|s| s.acknowledged) > 20 * seeds);
     Ok(())

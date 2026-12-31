@@ -37,11 +37,25 @@ message! {
     RoutingInfo { version: RoutingInfoVersion, snapshot: Bytes }
 }
 
+message! { Adopted { chain: ChainId, version: ChainVersion } }
+message! {
+    /// `disk` is a random ID that the disk itself stores, created once with
+    /// the target. `adopted` is the last chain version that is durable there.
+    RegisterTarget { target: TargetId, disk: String, adopted: Option<Adopted> }
+}
 message! {
     /// Announce a storage process before its first heartbeat. Targets that do
-    /// not exist yet are created. Registering from another address fails while
-    /// the previous process may still hold a serving lease.
-    RegisterNode { cluster: u64, node: NodeId, addr: String, targets: Vec<TargetId> }
+    /// not exist yet are created. A target with another disk than before, or
+    /// one that lost a chain version it had confirmed, stays offline. The
+    /// routing table says so in its `fault` field. This fails while the
+    /// previous process may still hold a serving lease that matters.
+    RegisterNode {
+        cluster: u64,
+        node: NodeId,
+        addr: String,
+        peer_addr: Option<String>,
+        targets: Vec<RegisterTarget>,
+    }
 }
 message! {
     /// The incarnation fences every earlier process with the same node ID.
@@ -49,8 +63,10 @@ message! {
 }
 
 message! {
-    /// Reports for an older chain version are ignored. Report `Offline` only
-    /// after the target stopped serving.
+    /// Reports for an older chain version are ignored. The chain version must
+    /// already be durable on the target's disk, because the managers refuse a
+    /// disk that knows less. Report `Offline` only after the target stopped
+    /// serving.
     TargetReport {
         target: TargetId,
         chain: ChainId,
@@ -65,7 +81,8 @@ message! {
     /// The node may serve for `lease_micros` on its own clock, counted from
     /// before it sent the heartbeat. `VersionMismatch` instead of a reply
     /// means that another incarnation took over, so stop serving at once.
-    HeartbeatReply { version: RoutingInfoVersion, lease_micros: u64 }
+    /// `config_version` is the current one for storage nodes, zero if none.
+    HeartbeatReply { version: RoutingInfoVersion, lease_micros: u64, config_version: u64 }
 }
 
 message! {
@@ -87,6 +104,95 @@ message! {
 }
 
 message! {
+    /// Publish the version after `current`, which must be the latest one.
+    SetConfig {
+        cluster: u64,
+        kind: String,
+        current: u64,
+        content: String,
+        description: String,
+    }
+}
+message! { ConfigVersion { version: u64 } }
+message! {
+    /// Read one version, or the latest one unless the caller already has it.
+    GetConfig { cluster: u64, kind: String, version: Option<u64>, known: u64 }
+}
+message! { ConfigInfo { version: u64, content: String, description: String } }
+message! { ConfigReply { config: Option<ConfigInfo> } }
+message! { ListConfigs { cluster: u64 } }
+message! { ConfigKind { kind: String, versions: Vec<u64> } }
+message! { ConfigKinds { kinds: Vec<ConfigKind> } }
+
+message! { Label { key: String, value: String } }
+message! {
+    /// Label all sessions of the clients that present this universal ID.
+    TagClients { cluster: u64, universal: String, set: Vec<Label>, remove: Vec<String> }
+}
+message! { Tagged { labels: Vec<Label> } }
+
+message! {
+    /// Start or extend a client's session. `start` orders the processes that
+    /// use the same client ID, and an earlier one gets `VersionMismatch`.
+    ExtendSession {
+        cluster: u64,
+        client: String,
+        start: u64,
+        kind: String,
+        universal: String,
+        description: String,
+        config_version: u64,
+    }
+}
+message! {
+    /// Holds the configuration only if it is not the one that was named.
+    SessionReply { config: Option<ConfigInfo>, labels: Vec<Label>, timeout_micros: u64 }
+}
+message! { ListSessions { cluster: u64 } }
+message! {
+    Session {
+        client: String,
+        start: u64,
+        kind: String,
+        universal: String,
+        description: String,
+        idle_micros: u64,
+    }
+}
+message! {
+    /// Sessions do not survive a failover. Until `complete`, a live client may
+    /// be missing here, so do not treat an absent one as dead.
+    Sessions { complete: bool, sessions: Vec<Session> }
+}
+
+message! { GroupMember { node: NodeId, addr: String } }
+message! {
+    /// Who leads a group of servers, such as replicated metadata servers.
+    GroupView { epoch: u64, primary: NodeId, members: Vec<GroupMember> }
+}
+message! { GetGroup { cluster: u64, group: u64 } }
+message! { GroupReply { view: Option<GroupView> } }
+message! {
+    /// Store a view if the current epoch is exactly one less, or if there is
+    /// none and this one has epoch 1.
+    ReplaceGroup { cluster: u64, group: u64, view: GroupView }
+}
+message! { GroupReplaced { replaced: bool } }
+
+message! {
+    /// Ask for a value that proves one administrative request.
+    GetChallenge { cluster: u64 }
+}
+message! { Challenge { nonce: Bytes } }
+message! {
+    /// An administrative request with a proof that the sender knows the admin
+    /// secret: HMAC-SHA256 over nonce, method (u16), cluster (u64) and body.
+    /// Each nonce works once, on the manager that issued it.
+    Authorized { cluster: u64, nonce: Bytes, method: u16, body: Bytes, proof: Bytes }
+}
+message! { AuthorizedReply { body: Bytes } }
+
+message! {
     /// One message between managers, in the consensus module's own encoding.
     Consensus { body: Bytes }
 }
@@ -100,4 +206,14 @@ service!(MgmtdService, Mgmtd {
     change_manager = 35: ChangeManager -> Managers,
     mutate = 36: Mutate -> Revision,
     consensus = 37: Consensus -> ConsensusReply,
+    set_config = 38: SetConfig -> ConfigVersion,
+    get_config = 39: GetConfig -> ConfigReply,
+    list_configs = 40: ListConfigs -> ConfigKinds,
+    tag_clients = 41: TagClients -> Tagged,
+    extend_session = 42: ExtendSession -> SessionReply,
+    list_sessions = 43: ListSessions -> Sessions,
+    get_challenge = 44: GetChallenge -> Challenge,
+    authorized = 45: Authorized -> AuthorizedReply,
+    get_group = 46: GetGroup -> GroupReply,
+    replace_group = 47: ReplaceGroup -> GroupReplaced,
 });

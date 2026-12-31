@@ -237,9 +237,10 @@ mod tests {
     use threefs_core::{ChainId, TargetId};
     use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
     use threefs_mgmtd::{
-        Command, ManagerServer, Replica, ReplicaConfig, SteadyClock, initial_snapshot,
+        Command, ManagerServer, Replica, ReplicaConfig, ServerOptions, SteadyClock,
+        initial_snapshot,
     };
-    use threefs_proto::services::RegisterNode;
+    use threefs_proto::services::{RegisterNode, RegisterTarget};
 
     use super::*;
 
@@ -303,7 +304,9 @@ mod tests {
         FileDisk::format(dir, Identity { cluster, node }, state).unwrap();
         let clock = SteadyClock::default();
         let replica = Replica::open(dir, ReplicaConfig::default(), clock).unwrap();
-        let server = ManagerServer::start(replica, addr).await.unwrap();
+        let server = ManagerServer::start(replica, addr, ServerOptions::default())
+            .await
+            .unwrap();
         (server, addr.to_string())
     }
 
@@ -323,7 +326,14 @@ mod tests {
             cluster: client.cluster(),
             node: NodeId(1),
             addr: "127.0.0.1:1".to_owned(),
-            targets: vec![TargetId(1), TargetId(2)],
+            peer_addr: None,
+            targets: [1, 2]
+                .map(|id| RegisterTarget {
+                    target: TargetId(id),
+                    disk: id.to_string(),
+                    adopted: None,
+                })
+                .to_vec(),
         };
         client.call(&join, BUDGET).await.unwrap();
         let grow = async |chains: u32| {

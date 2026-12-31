@@ -52,7 +52,22 @@ fn all_methods_round_trip_and_reject_each_truncation() {
             cluster: 8,
             node: NodeId(1),
             addr: "10.0.0.1:80".into(),
-            targets: vec![TargetId(9), TargetId(10)],
+            peer_addr: Some("10.1.0.1:80".into()),
+            targets: vec![
+                RegisterTarget {
+                    target: TargetId(9),
+                    disk: "a".into(),
+                    adopted: None,
+                },
+                RegisterTarget {
+                    target: TargetId(10),
+                    disk: "b".into(),
+                    adopted: Some(Adopted {
+                        chain: ChainId(2),
+                        version: ChainVersion(3),
+                    }),
+                },
+            ],
         },
         Registration {
             version: RoutingInfoVersion(4),
@@ -79,6 +94,7 @@ fn all_methods_round_trip_and_reject_each_truncation() {
         HeartbeatReply {
             version: RoutingInfoVersion(5),
             lease_micros: 1,
+            config_version: 2,
         },
     );
     round_trip(
@@ -89,6 +105,129 @@ fn all_methods_round_trip_and_reject_each_truncation() {
         },
         Revision {
             version: RoutingInfoVersion(6),
+        },
+    );
+    let config = ConfigInfo {
+        version: 2,
+        content: "a = 1".into(),
+        description: "why".into(),
+    };
+    let label = Label {
+        key: "rack".into(),
+        value: "r1".into(),
+    };
+    round_trip(
+        SetConfig {
+            cluster: 8,
+            kind: "storage".into(),
+            current: 1,
+            content: "a = 1".into(),
+            description: "why".into(),
+        },
+        ConfigVersion { version: 2 },
+    );
+    round_trip(
+        GetConfig {
+            cluster: 8,
+            kind: "storage".into(),
+            version: Some(2),
+            known: 1,
+        },
+        ConfigReply {
+            config: Some(config.clone()),
+        },
+    );
+    round_trip(
+        ListConfigs { cluster: 8 },
+        ConfigKinds {
+            kinds: vec![ConfigKind {
+                kind: "storage".into(),
+                versions: vec![1, 2],
+            }],
+        },
+    );
+    round_trip(
+        TagClients {
+            cluster: 8,
+            universal: "host".into(),
+            set: vec![label.clone()],
+            remove: vec!["old".into()],
+        },
+        Tagged {
+            labels: vec![label.clone()],
+        },
+    );
+    round_trip(
+        ExtendSession {
+            cluster: 8,
+            client: "c".into(),
+            start: 3,
+            kind: "client".into(),
+            universal: "host".into(),
+            description: "test".into(),
+            config_version: 1,
+        },
+        SessionReply {
+            config: Some(config),
+            labels: vec![label],
+            timeout_micros: 5,
+        },
+    );
+    round_trip(
+        ListSessions { cluster: 8 },
+        Sessions {
+            complete: true,
+            sessions: vec![Session {
+                client: "c".into(),
+                start: 3,
+                kind: "client".into(),
+                universal: "host".into(),
+                description: "test".into(),
+                idle_micros: 9,
+            }],
+        },
+    );
+    let view = GroupView {
+        epoch: 2,
+        primary: NodeId(1),
+        members: vec![GroupMember {
+            node: NodeId(1),
+            addr: "10.0.0.3:80".into(),
+        }],
+    };
+    round_trip(
+        GetGroup {
+            cluster: 8,
+            group: 1,
+        },
+        GroupReply {
+            view: Some(view.clone()),
+        },
+    );
+    round_trip(
+        ReplaceGroup {
+            cluster: 8,
+            group: 1,
+            view,
+        },
+        GroupReplaced { replaced: true },
+    );
+    round_trip(
+        GetChallenge { cluster: 8 },
+        Challenge {
+            nonce: Bytes::from_static(b"once"),
+        },
+    );
+    round_trip(
+        Authorized {
+            cluster: 8,
+            nonce: Bytes::from_static(b"once"),
+            method: 36,
+            body: Bytes::from_static(b"request"),
+            proof: Bytes::from_static(b"proof"),
+        },
+        AuthorizedReply {
+            body: Bytes::from_static(b"reply"),
         },
     );
     let manager = Manager {

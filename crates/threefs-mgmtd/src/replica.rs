@@ -22,14 +22,19 @@ use threefs_net::Clock;
 use threefs_proto::MAX_PAYLOAD_LEN;
 use tokio::sync::oneshot;
 
+use crate::cluster::{MAX_GROUP_BYTES, MAX_SHARED_BYTES};
 use crate::consensus::{
     Change, Core, Disk, Envelope, FileDisk, Identity, Member, Membership, Outgoing, Payload, Reply,
     Sent, Snapshot, Stored, Timing,
 };
-use crate::{Command, Observation, RoutingInfo, RoutingSource};
+use crate::{ClusterChange, ClusterState, Command, Observation, RoutingInfo, RoutingSource};
 
-/// Leaves room for members and framing when a snapshot goes to a follower.
-pub const MAX_ROUTING_BYTES: usize = MAX_PAYLOAD_LEN - 128 * 1024;
+/// One message has to carry a snapshot. The rest of it holds shared
+/// configuration, members, and the adopted version of every target, which
+/// takes less than half as much as that target's part of the routing table.
+pub const MAX_ROUTING_BYTES: usize =
+    (MAX_PAYLOAD_LEN - 128 * 1024 - MAX_SHARED_BYTES - MAX_GROUP_BYTES) / 3 * 2;
+const MAX_STATE_BYTES: usize = MAX_PAYLOAD_LEN - 64 * 1024;
 pub const MAX_COMMAND_BYTES: usize = 2 * 1024 * 1024;
 const COMPACT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -73,10 +78,20 @@ impl ReplicaConfig {
 
 /// A replicated change. All managers must decide identically from the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Operation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expected: Option<RoutingInfoVersion>,
-    command: Command,
+enum Operation {
+    Route {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<RoutingInfoVersion>,
+        command: Command,
+    },
+    Share(ClusterChange),
+}
+
+/// Everything that a snapshot holds.
+#[derive(Serialize, Deserialize)]
+struct Snapshotted<R, C> {
+    routing: R,
+    cluster: C,
 }
 
 type Waiter = oneshot::Sender<Result<Applied>>;
@@ -89,6 +104,14 @@ pub struct Applied {
     pub version: RoutingInfoVersion,
     /// Of the affected node, for commands that name one.
     pub incarnation: u64,
+    /// Published by [`ClusterChange::SetConfig`].
+    pub config_version: u64,
+}
+
+#[derive(Debug, Default)]
+struct Outcome {
+    incarnation: u64,
+    config_version: u64,
 }
 
 #[derive(Debug)]
@@ -126,6 +149,7 @@ struct Inner {
     core: Core,
     disk: Box<dyn Disk>,
     routing: Arc<RoutingInfo>,
+    cluster: Arc<ClusterState>,
     applied: u64,
     log_bytes: usize,
     waiters: BTreeMap<u64, (u64, Waiter)>,
@@ -138,6 +162,7 @@ struct Inner {
 /// for a disk write.
 struct View {
     routing: Arc<RoutingInfo>,
+    cluster: Arc<ClusterState>,
     lease_until: u64,
     /// Term for which `seen` is valid.
     term: u64,
@@ -172,18 +197,24 @@ fn not_leader() -> ThreeFsError {
     unavailable(NOT_LEADER)
 }
 
-fn encode_routing(routing: &RoutingInfo) -> Result<Bytes> {
+fn encode(value: &impl Serialize, limit: usize) -> Result<Bytes> {
     let mut out = BytesMut::new();
-    serde_json::to_writer((&mut out).limit(MAX_ROUTING_BYTES).writer(), routing)
-        .map_err(|_| invalid("routing table exceeds the size limit"))?;
+    serde_json::to_writer((&mut out).limit(limit).writer(), value)
+        .map_err(|_| invalid("management state exceeds the size limit"))?;
     Ok(out.freeze())
 }
 
-fn decode_routing(bytes: &[u8]) -> Result<RoutingInfo> {
-    let routing: RoutingInfo = serde_json::from_slice(bytes)
-        .map_err(|_| ThreeFsError::new(StatusCode::ChecksumMismatch, "invalid routing snapshot"))?;
-    routing.validate()?;
-    Ok(routing)
+fn encode_state(routing: &RoutingInfo, cluster: &ClusterState) -> Result<Bytes> {
+    encode(&Snapshotted { routing, cluster }, MAX_STATE_BYTES)
+}
+
+fn decode_state(bytes: &[u8]) -> Result<(Arc<RoutingInfo>, Arc<ClusterState>)> {
+    let state: Snapshotted<RoutingInfo, ClusterState> =
+        serde_json::from_slice(bytes).map_err(|_| {
+            ThreeFsError::new(StatusCode::ChecksumMismatch, "invalid management snapshot")
+        })?;
+    state.routing.validate()?;
+    Ok((Arc::new(state.routing), Arc::new(state.cluster)))
 }
 
 /// The state before the first command, for formatting a new manager. Every
@@ -202,7 +233,7 @@ pub fn initial_snapshot(members: BTreeMap<NodeId, Member>) -> Result<Snapshot> {
             members,
             ..Membership::default()
         },
-        data: encode_routing(&RoutingInfo::default())?,
+        data: encode_state(&RoutingInfo::default(), &ClusterState::default())?,
     })
 }
 
@@ -226,7 +257,7 @@ impl Replica {
         if config.node_timeout_micros < config.timing.heartbeat_micros {
             return Err(invalid("node timeout is too short"));
         }
-        let routing = Arc::new(decode_routing(&stored.snapshot.data)?);
+        let (routing, cluster) = decode_state(&stored.snapshot.data)?;
         let applied = stored.snapshot.index;
         let core = Core::new(
             identity.node,
@@ -251,6 +282,7 @@ impl Replica {
             queue: Mutex::default(),
             view: Mutex::new(View {
                 routing: Arc::clone(&routing),
+                cluster: Arc::clone(&cluster),
                 lease_until: 0,
                 term: 0,
                 seen: BTreeMap::new(),
@@ -261,6 +293,7 @@ impl Replica {
                 core,
                 disk: Box::new(disk),
                 routing,
+                cluster,
                 applied,
                 log_bytes: 0,
                 waiters: BTreeMap::new(),
@@ -291,6 +324,37 @@ impl Replica {
     /// [`RoutingSource::confirmed_snapshot`].
     pub fn snapshot(&self) -> Arc<RoutingInfo> {
         Arc::clone(&self.view().routing)
+    }
+
+    /// Shared configuration, client labels and adopted versions, confirmed
+    /// like [`RoutingSource::confirmed_snapshot`].
+    pub fn confirmed_cluster(&self) -> Result<Arc<ClusterState>> {
+        let view = self.view();
+        if self.clock.now_micros() >= view.lease_until {
+            return Err(not_leader());
+        }
+        Ok(Arc::clone(&view.cluster))
+    }
+
+    pub(crate) fn config_version(&self, kind: &str) -> u64 {
+        let view = self.view();
+        view.cluster
+            .config(kind, 0)
+            .map_or(0, |(version, _)| version)
+    }
+
+    pub(crate) fn now(&self) -> u64 {
+        self.clock.now_micros()
+    }
+
+    /// The term in which this manager currently leads, and the time.
+    pub(crate) fn leading(&self) -> Result<(u64, u64)> {
+        let view = self.view();
+        let now = self.clock.now_micros();
+        if now >= view.lease_until {
+            return Err(not_leader());
+        }
+        Ok((view.term, now))
     }
 
     /// Set once this manager can no longer trust its own state. The process
@@ -350,7 +414,7 @@ impl Replica {
             }
             let snapshot = Arc::clone(&inner.core.stored().snapshot);
             if inner.applied < snapshot.index {
-                inner.routing = Arc::new(decode_routing(&snapshot.data)?);
+                (inner.routing, inner.cluster) = decode_state(&snapshot.data)?;
                 inner.applied = snapshot.index;
                 inner.log_bytes = 0;
                 let later = inner.waiters.split_off(&(snapshot.index + 1));
@@ -362,7 +426,7 @@ impl Replica {
             }
             let behind = inner.applied - inner.core.stored().snapshot.index;
             if behind >= self.config.compact_entries.max(1) || inner.log_bytes >= COMPACT_BYTES {
-                let data = encode_routing(&inner.routing)?;
+                let data = encode_state(&inner.routing, &inner.cluster)?;
                 inner
                     .core
                     .compact(inner.applied, data, self.config.compact_entries / 4)?;
@@ -391,6 +455,7 @@ impl Replica {
             view.expiring.remove(node);
             view.seen.remove(node);
         }
+        view.cluster = Arc::clone(&inner.cluster);
         let changed = !Arc::ptr_eq(&view.routing, &inner.routing);
         if changed {
             view.routing = Arc::clone(&inner.routing);
@@ -437,7 +502,11 @@ impl Replica {
             expired
         };
         if !expired.is_empty() {
-            self.enqueue(None, Command::Expire(expired), None)?;
+            let operation = Operation::Route {
+                expected: None,
+                command: Command::Expire(expired),
+            };
+            self.enqueue(&operation, None)?;
             outgoing.extend(self.flush()?);
         }
         Ok(outgoing)
@@ -449,7 +518,7 @@ impl Replica {
             return Err(invalid("message for a different manager"));
         }
         if let crate::consensus::Request::Install(snapshot) = &envelope.request {
-            decode_routing(&snapshot.data)?;
+            decode_state(&snapshot.data)?;
         }
         self.step(|core, now| core.handle(envelope.from, envelope.term, envelope.request, now))
     }
@@ -473,19 +542,9 @@ impl Replica {
         Ok(outgoing)
     }
 
-    fn enqueue(
-        &self,
-        expected: Option<RoutingInfoVersion>,
-        command: Command,
-        waiter: Option<Waiter>,
-    ) -> Result<()> {
-        let mut bytes = BytesMut::new();
-        serde_json::to_writer(
-            (&mut bytes).limit(MAX_COMMAND_BYTES).writer(),
-            &Operation { expected, command },
-        )
-        .map_err(|_| invalid("oversized management command"))?;
-        self.queue.lock().unwrap().push((bytes.freeze(), waiter));
+    fn enqueue(&self, operation: &Operation, waiter: Option<Waiter>) -> Result<()> {
+        let bytes = encode(operation, MAX_COMMAND_BYTES)?;
+        self.queue.lock().unwrap().push((bytes, waiter));
         Ok(())
     }
 
@@ -496,11 +555,20 @@ impl Replica {
         expected: Option<RoutingInfoVersion>,
         command: Command,
     ) -> Result<Pending> {
+        self.queue(&Operation::Route { expected, command })
+    }
+
+    /// Like [`Replica::submit`], for state besides routing.
+    pub fn share(&self, change: ClusterChange) -> Result<Pending> {
+        self.queue(&Operation::Share(change))
+    }
+
+    fn queue(&self, operation: &Operation) -> Result<Pending> {
         if self.clock.now_micros() >= self.view().lease_until {
             return Err(not_leader());
         }
         let (waiter, pending) = oneshot::channel();
-        self.enqueue(expected, command, Some(waiter))?;
+        self.enqueue(operation, Some(waiter))?;
         Ok(pending)
     }
 
@@ -562,6 +630,7 @@ impl Replica {
             }
             view.routing
                 .observes(beat.node, beat.incarnation, &beat.reports)?
+                || view.cluster.learns(&view.routing, &beat.reports)
         };
         if !durable {
             return self.grant(beat.node, beat.incarnation).map(Heard::Lease);
@@ -628,7 +697,7 @@ impl Inner {
         self.log_bytes += entry.payload.size();
         let term = entry.term;
         let result = match &entry.payload {
-            Payload::Noop | Payload::Config(_) => Ok(0),
+            Payload::Noop | Payload::Config(_) => Ok(Outcome::default()),
             Payload::Data(bytes) => {
                 // Guessing would make this manager diverge from the others.
                 let operation: Operation = serde_json::from_slice(bytes).map_err(|error| {
@@ -637,7 +706,11 @@ impl Inner {
                         format!("unknown management command in the log: {error}"),
                     )
                 })?;
-                if let Command::Expire(nodes) = &operation.command {
+                if let Operation::Route {
+                    command: Command::Expire(nodes),
+                    ..
+                } = &operation
+                {
                     expired.extend(nodes);
                 }
                 self.apply(operation)
@@ -646,9 +719,10 @@ impl Inner {
         self.applied = index;
         if let Some((proposed, waiter)) = self.waiters.remove(&index) {
             let result = if proposed == term {
-                result.map(|incarnation| Applied {
+                result.map(|outcome| Applied {
                     version: self.routing.version,
-                    incarnation,
+                    incarnation: outcome.incarnation,
+                    config_version: outcome.config_version,
                 })
             } else {
                 Err(unavailable("another leader replaced this command"))
@@ -664,24 +738,60 @@ impl Inner {
         }
     }
 
-    fn apply(&mut self, operation: Operation) -> Result<u64> {
-        if operation
-            .expected
-            .is_some_and(|version| version != self.routing.version)
-        {
+    fn apply(&mut self, operation: Operation) -> Result<Outcome> {
+        let (expected, mut command) = match operation {
+            Operation::Route { expected, command } => (expected, command),
+            Operation::Share(change) => {
+                let config_version = match &change {
+                    ClusterChange::SetConfig { current, .. } => current.saturating_add(1),
+                    ClusterChange::TagClients { .. } | ClusterChange::SetGroup { .. } => 0,
+                };
+                self.cluster = Arc::new(self.cluster.changed(change)?);
+                return Ok(Outcome {
+                    config_version,
+                    ..Outcome::default()
+                });
+            }
+        };
+        if expected.is_some_and(|version| version != self.routing.version) {
             return Err(ThreeFsError::new(
                 StatusCode::VersionMismatch,
                 "routing changed since the expected version",
             ));
         }
-        let node = match &operation.command {
-            Command::Join { node, .. } | Command::Observe { node, .. } => Some(*node),
+        let node = match &mut command {
+            Command::Join {
+                node,
+                targets,
+                rolled_back,
+                ..
+            } => {
+                // Decided here, where all managers know the same versions.
+                *rolled_back = targets
+                    .iter()
+                    .filter(|target| self.cluster.is_rolled_back(&self.routing, target))
+                    .map(|target| target.id)
+                    .collect();
+                Some(*node)
+            }
+            Command::Observe { node, .. } => Some(*node),
             _ => None,
         };
-        if let Some(next) = self.routing.updated(operation.command)? {
-            encode_routing(&next)?;
+        let next = self.routing.updated(command.clone())?;
+        if let Some(next) = &next {
+            encode(next, MAX_ROUTING_BYTES)?;
+        }
+        let mut cluster = Arc::clone(&self.cluster);
+        if cluster.affected(&self.routing, &command) {
+            Arc::make_mut(&mut cluster).follow(&self.routing, &command);
+            self.cluster = cluster;
+        }
+        if let Some(next) = next {
             self.routing = Arc::new(next);
         }
-        Ok(node.map_or(0, |node| self.routing.nodes[&node].incarnation))
+        Ok(Outcome {
+            incarnation: node.map_or(0, |node| self.routing.nodes[&node].incarnation),
+            ..Outcome::default()
+        })
     }
 }
