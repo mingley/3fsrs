@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use threefs_chunk::EngineConfig;
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, LocalTargetState, NodeId,
     PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
@@ -75,7 +74,6 @@ pub struct StorageConfig {
     pub client_limits: ServerLimits,
     pub peer_limits: ServerLimits,
     pub targets: Vec<TargetPath>,
-    pub engine: EngineConfig,
     /// Limits each call to another storage server.
     pub peer_timeout: Duration,
     /// A disk operation that takes longer means that the disk is lost.
@@ -738,13 +736,15 @@ impl<M: Membership> StoragePeerService for Peer<M> {
         // The version is a durable fact and needs no lease. A closed epoch
         // still has work in progress, though its record is just as binding.
         let active = self.0.active.read().unwrap();
-        let version = active.get(&request.at.chain).map(|e| e.version());
+        let epoch = active.get(&request.at.chain).cloned();
         drop(active);
-        if version < Some(request.at.version) {
+        if epoch.as_ref().map(|e| e.version()) < Some(request.at.version) {
             self.0.wake.notify_one();
         }
+        let epoch = epoch.ok_or_else(|| unavailable("no chain version adopted"))?;
         Ok(EpochAdopted {
-            version: version.ok_or_else(|| unavailable("no chain version adopted"))?,
+            version: epoch.version(),
+            slot_size: epoch.core.target.engine.config().slot_size,
         })
     }
 
@@ -790,11 +790,11 @@ impl<M: Membership> StorageServer<M> {
         }
         config.security.expect(Role::Storage, config.node)?;
         let (disks, cluster) = (config.targets.clone(), config.cluster);
-        let (engine, limit) = (config.engine, config.disk_timeout);
+        let limit = config.disk_timeout;
         let targets = tokio::task::spawn_blocking(move || {
             disks
                 .iter()
-                .map(|disk| Target::open(&disk.path, cluster, disk.id, engine, limit))
+                .map(|disk| Target::open(&disk.path, cluster, disk.id, limit))
                 .collect::<Result<Vec<_>>>()
         })
         .await

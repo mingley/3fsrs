@@ -24,10 +24,22 @@ use crate::access::AccessLog;
 use crate::health::Health;
 use crate::membership::Claim;
 use crate::route::{nonce, publish, regular};
+use crate::wire::MAX_IMAGE;
 
 const FILE: &str = "target.identity";
-const MAGIC: &[u8; 8] = b"3FSTGT\0\x02";
-const SIZE: usize = 56;
+const MAGIC: &[u8; 8] = b"3FSTGT\0\x03";
+const SIZE: usize = 64;
+/// Magic and size of the records of earlier versions, which had no layout.
+const OUTDATED: [(&[u8; 8], u64); 2] = [(b"3FSTGT\0\x01", 64), (b"3FSTGT\0\x02", 56)];
+
+/// Slots for the largest value with all its receipts, and 16 GiB of them.
+/// Every chunk takes a whole slot. Chains of small chunks, for instance of
+/// erasure coded fragments, save space with smaller slots.
+pub const DEFAULT_LAYOUT: EngineConfig = EngineConfig {
+    slot_size: MAX_IMAGE as u32,
+    groups: 64,
+};
+const MIN_SLOT: u32 = 4096;
 
 /// What the data on this disk is good for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +63,7 @@ struct Record {
     chain: ChainId,
     version: ChainVersion,
     contents: Contents,
+    layout: EngineConfig,
 }
 
 fn refuse(reason: impl Into<String>) -> ThreeFsError {
@@ -63,7 +76,7 @@ fn corrupt() -> ThreeFsError {
 
 impl Record {
     // Network byte order: magic 8, cluster 8, disk 16, target 8, chain 4,
-    // version 4, contents 1, zero 3, CRC32C 4.
+    // version 4, contents 1, zero 3, slot size 4, groups 4, CRC32C 4.
     fn encode(&self) -> [u8; SIZE] {
         let mut out = [0; SIZE];
         out[..8].copy_from_slice(MAGIC);
@@ -73,8 +86,10 @@ impl Record {
         out[40..44].copy_from_slice(&self.chain.get().to_be_bytes());
         out[44..48].copy_from_slice(&self.version.get().to_be_bytes());
         out[48] = self.contents as u8;
-        let crc = crc32c(&out[..52]);
-        out[52..].copy_from_slice(&crc.to_be_bytes());
+        out[52..56].copy_from_slice(&self.layout.slot_size.to_be_bytes());
+        out[56..60].copy_from_slice(&self.layout.groups.to_be_bytes());
+        let crc = crc32c(&out[..60]);
+        out[60..].copy_from_slice(&crc.to_be_bytes());
         out
     }
 
@@ -94,9 +109,14 @@ impl Record {
                 3 => Contents::CaughtUp,
                 _ => return Err(corrupt()),
             },
+            layout: EngineConfig {
+                slot_size: word(52),
+                groups: word(56),
+            },
         };
         // Also checks the magic, the reserved bytes and the checksum.
         if record.encode() != *bytes
+            || !is_valid(record.layout)
             || (record.version.get() == 0) != (record.contents == Contents::Blank)
         {
             return Err(corrupt());
@@ -105,10 +125,52 @@ impl Record {
     }
 }
 
+fn is_valid(layout: EngineConfig) -> bool {
+    layout.slot_size.is_power_of_two()
+        && (MIN_SLOT..=DEFAULT_LAYOUT.slot_size).contains(&layout.slot_size)
+        && layout.groups > 0
+}
+
+fn load(path: &Path, id: TargetId) -> Result<Record> {
+    let len = match regular(path)? {
+        Some(len) => len,
+        None => return Err(refuse(format!("{id} has no formatted disk"))),
+    };
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(SIZE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if OUTDATED
+        .iter()
+        .any(|(magic, size)| bytes.starts_with(&magic[..]) && len == *size)
+    {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            format!("{id} was formatted by an earlier version. Format an empty directory instead"),
+        ));
+    }
+    Record::decode(bytes[..].try_into().map_err(|_| corrupt())?)
+}
+
 /// Prepare an empty directory as a new disk for `target`. A server refuses a
 /// directory without this step, so an unmounted or wiped disk cannot pass for
-/// a replica that holds no chunks.
-pub fn format_target(dir: &Path, cluster: u64, target: TargetId) -> Result<()> {
+/// a replica that holds no chunks. The layout is fixed from here on, see
+/// [`DEFAULT_LAYOUT`]. Slots are a power of two from 4 KiB to 1 MiB.
+///
+/// The smallest slots among the serving replicas of a chain limit its chunks.
+/// A target with smaller slots than that cannot join the chain.
+pub fn format_target(
+    dir: &Path,
+    cluster: u64,
+    target: TargetId,
+    layout: EngineConfig,
+) -> Result<()> {
+    if !is_valid(layout) {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            "expected slots of a power of two from 4 KiB to 1 MiB, and at least one group",
+        ));
+    }
     fs::create_dir_all(dir)?;
     if dir.is_symlink() || fs::read_dir(dir)?.next().is_some() {
         return Err(ThreeFsError::new(
@@ -123,6 +185,7 @@ pub fn format_target(dir: &Path, cluster: u64, target: TargetId) -> Result<()> {
         chain: ChainId(0),
         version: ChainVersion(0),
         contents: Contents::Blank,
+        layout,
     };
     publish(&dir.join(FILE), &record.encode())
 }
@@ -150,22 +213,9 @@ pub(crate) fn space(engine: &ChunkEngine) -> ChainSpace {
 }
 
 impl Target {
-    pub fn open(
-        dir: &Path,
-        cluster: u64,
-        id: TargetId,
-        config: EngineConfig,
-        disk_timeout: Duration,
-    ) -> Result<Self> {
+    pub fn open(dir: &Path, cluster: u64, id: TargetId, disk_timeout: Duration) -> Result<Self> {
         let path = dir.join(FILE);
-        match regular(&path)? {
-            Some(len) if len == SIZE as u64 => {}
-            Some(_) => return Err(corrupt()),
-            None => return Err(refuse(format!("{id} has no formatted disk"))),
-        }
-        let mut bytes = [0; SIZE];
-        File::open(&path)?.read_exact(&mut bytes)?;
-        let record = Record::decode(&bytes)?;
+        let record = load(&path, id)?;
         if record.cluster != cluster || record.target != id {
             return Err(refuse(format!(
                 "found the disk of {} instead of {id}, or of another cluster",
@@ -176,7 +226,7 @@ impl Target {
         if !blank && !matches!(regular(&dir.join("metadata.wal"))?, Some(1..)) {
             return Err(refuse(format!("{id} lost its chunk metadata")));
         }
-        let engine = ChunkEngine::open_with_config(dir, config)?;
+        let engine = ChunkEngine::open_with_config(dir, record.layout)?;
         if blank && engine.used_slots() != 0 {
             return Err(refuse(format!("{id} holds chunks of an unknown chain")));
         }
@@ -291,7 +341,7 @@ mod tests {
             Self(dir)
         }
         fn open(&self, id: u64) -> Result<Target> {
-            Target::open(&self.0, CLUSTER, TargetId(id), SMALL, Duration::MAX)
+            Target::open(&self.0, CLUSTER, TargetId(id), Duration::MAX)
         }
     }
 
@@ -311,10 +361,10 @@ mod tests {
         let dir = Dir::new("versions");
         fs::create_dir_all(&dir.0)?;
         assert_eq!(code(dir.open(1)), refused, "a blank mount is not a disk");
-        format_target(&dir.0, CLUSTER, TargetId(1))?;
-        assert!(format_target(&dir.0, CLUSTER, TargetId(1)).is_err());
+        format_target(&dir.0, CLUSTER, TargetId(1), SMALL)?;
+        assert!(format_target(&dir.0, CLUSTER, TargetId(1), SMALL).is_err());
         assert_eq!(code(dir.open(2)), refused);
-        let foreign = Target::open(&dir.0, 8, TargetId(1), SMALL, Duration::MAX);
+        let foreign = Target::open(&dir.0, 8, TargetId(1), Duration::MAX);
         assert_eq!(code(foreign), refused);
 
         let chain = ChainId(3);
@@ -353,7 +403,7 @@ mod tests {
     #[test]
     fn every_truncation_and_bit_flip_of_the_record_is_detected() -> Result<()> {
         let dir = Dir::new("bits");
-        format_target(&dir.0, CLUSTER, TargetId(1))?;
+        format_target(&dir.0, CLUSTER, TargetId(1), SMALL)?;
         dir.open(1)?.adopt(ChainId(1), ChainVersion(2), Serving)?;
         let path = dir.0.join(FILE);
         let valid = fs::read(&path)?;
@@ -365,8 +415,28 @@ mod tests {
             fs::write(&path, bad)?;
             assert_eq!(code(dir.open(1)), Some(StatusCode::ChecksumMismatch));
         }
+        for (magic, size) in OUTDATED {
+            let mut old = valid.clone();
+            old.resize(size as usize, 0);
+            old[..8].copy_from_slice(magic);
+            fs::write(&path, old)?;
+            let error = dir.open(1).err().unwrap();
+            assert_eq!(error.code(), StatusCode::InvalidArgument);
+            assert!(error.message().contains("earlier version"));
+        }
         fs::write(&path, valid)?;
-        dir.open(1)?;
+        assert_eq!(dir.open(1)?.engine.config(), SMALL);
         Ok(())
+    }
+
+    #[test]
+    fn only_layouts_that_some_value_can_use_are_formatted() {
+        let dir = Dir::new("layouts");
+        let layout = |slot_size, groups| EngineConfig { slot_size, groups };
+        for bad in [(4096, 0), (2048, 1), (5000, 1), (2 << 20, 1), (0, 1)] {
+            let refused = format_target(&dir.0, CLUSTER, TargetId(1), layout(bad.0, bad.1));
+            assert_eq!(code(refused), Some(StatusCode::InvalidArgument), "{bad:?}");
+            assert!(!dir.0.exists());
+        }
     }
 }

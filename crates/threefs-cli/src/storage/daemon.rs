@@ -12,8 +12,8 @@ use threefs_core::{NodeId, Result, StatusCode, TargetId, ThreeFsError};
 use threefs_mgmtd::{ManagerClient, SteadyClock};
 use threefs_net::{Security, ServerLimits};
 use threefs_storage::{
-    DISK_THREADS, ManagedMembership, StorageConfig, StorageServer, TargetPath, TargetStatus,
-    format_target,
+    DEFAULT_LAYOUT, DISK_THREADS, ManagedMembership, StorageConfig, StorageServer, TargetPath,
+    TargetStatus, format_target,
 };
 use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -29,14 +29,18 @@ const WATCH: Duration = Duration::from_millis(500);
 pub(super) const USAGE: &str = "\
 Networked storage servers, one process per host:
 
-       threefs storage format DIR CLUSTER TARGET
+       threefs storage format DIR CLUSTER TARGET [--slot-kib N] [--gib N]
        threefs storage run MANAGERS CLUSTER NODE TARGET=DIR [TARGET=DIR ...]
            [--client ADDR] [--peer ADDR] [--advertise CLIENT,PEER]
-           [--connections N] [--peer-connections N] [--gib N] [--allow-remote]
+           [--connections N] [--peer-connections N] [--allow-remote]
 
 Format an empty directory once for each target. TARGET is a number that is
 unique in the cluster, and CLUSTER is the number the managers were formatted
-with. MANAGERS is a comma-separated list of their addresses.
+with. A target holds --gib GiB (default 16) in slots of --slot-kib KiB, a power
+of two from 4 to 1024. This cannot be changed later. Every chunk takes a whole
+slot, for its data and 62 bytes for each client channel that changed it. The
+default of 1024 fits the largest chunk. The smallest slots in a chain limit its
+chunks, and a target with smaller ones than that cannot join it. MANAGERS is a comma-separated list of their addresses.
 
 Run serves clients on one address (default 127.0.0.1:7800) and replicates with
 other storage servers on another (default 127.0.0.1:7801). It prints
@@ -53,10 +57,7 @@ All addresses are numeric.
 
 A disk that fails a sync, or takes more than 10 s for any operation, leaves
 its chain at once. The other targets keep serving. Restart the server to use
-that disk again.
-
-Each target holds up to 16 GiB, or as many as --gib says when it is first run.
-Later runs must repeat the same number.";
+that disk again.";
 
 struct Options {
     managers: Vec<String>,
@@ -64,14 +65,46 @@ struct Options {
 }
 
 pub(super) fn format(args: &[String]) -> Result<()> {
-    let [dir, cluster, target] = args else {
+    let (mut slot_kib, mut gib) = (DEFAULT_LAYOUT.slot_size >> 10, 16);
+    let mut plain = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let option = match arg.as_str() {
+            "--slot-kib" => &mut slot_kib,
+            "--gib" => &mut gib,
+            _ if arg.starts_with("--") => return Err(invalid(&format!("unknown option {arg}"))),
+            _ => {
+                plain.push(arg.as_str());
+                continue;
+            }
+        };
+        let value = args
+            .next()
+            .ok_or_else(|| invalid(&format!("{arg} needs a value")))?;
+        *option = number(value, arg)?;
+    }
+    let [dir, cluster, target] = plain[..] else {
         return Err(invalid(USAGE));
     };
     if dir.is_empty() {
         return Err(invalid("missing target directory"));
     }
     let cluster = cluster_id(cluster)?;
-    format_target(Path::new(dir), cluster, target_id(target)?)
+    let layout = layout(slot_kib, gib)?;
+    format_target(Path::new(dir), cluster, target_id(target)?, layout)
+}
+
+fn layout(slot_kib: u32, gib: u32) -> Result<EngineConfig> {
+    if !slot_kib.is_power_of_two() || !(4..=1024).contains(&slot_kib) {
+        return Err(invalid("--slot-kib must be a power of two from 4 to 1024"));
+    }
+    let slot_size = slot_kib << 10;
+    let group = u64::from(slot_size) * CHUNKS_PER_GROUP as u64;
+    let groups = u32::try_from((u64::from(gib) << 30) / group)
+        .ok()
+        .filter(|&groups| groups > 0)
+        .ok_or_else(|| invalid("--gib is out of range"))?;
+    Ok(EngineConfig { slot_size, groups })
 }
 
 fn cluster_id(value: &str) -> Result<u64> {
@@ -115,7 +148,6 @@ fn parse(args: &[String], security: Security) -> Result<Options> {
         client_limits: limits("512")?,
         peer_limits: limits("256")?,
         targets: Vec::new(),
-        engine: EngineConfig::default(),
         peer_timeout: PEER_TIMEOUT,
         disk_timeout: DISK_TIMEOUT,
         background: true,
@@ -147,14 +179,6 @@ fn parse(args: &[String], security: Security) -> Result<Options> {
             }
             "--connections" => config.client_limits = limits(value)?,
             "--peer-connections" => config.peer_limits = limits(value)?,
-            "--gib" => {
-                let gib: u32 = number(value, "GiB")?;
-                let group = u64::from(config.engine.slot_size) * CHUNKS_PER_GROUP as u64;
-                config.engine.groups = u32::try_from((u64::from(gib) << 30) / group)
-                    .ok()
-                    .filter(|&groups| groups > 0)
-                    .ok_or_else(|| invalid("target size out of range"))?;
-            }
             _ => return Err(invalid(&format!("unknown option {arg}"))),
         }
     }
@@ -295,6 +319,26 @@ mod tests {
     }
 
     #[test]
+    fn the_layout_is_chosen_when_a_target_is_formatted() -> Result<()> {
+        assert_eq!(layout(1024, 16)?, DEFAULT_LAYOUT);
+        let small = layout(4, 3)?;
+        assert_eq!((small.slot_size, small.groups), (4096, 3 << 10));
+        for (slot_kib, gib) in [(4, u32::MAX), (0, 1), (2, 1), (48, 1), (2048, 1), (64, 0)] {
+            assert!(layout(slot_kib, gib).is_err(), "{slot_kib} {gib}");
+        }
+        for bad in [
+            "/none 1 1 --gib",
+            "/none 1 1 --slot 4",
+            "/none 1",
+            "/none 1 1 --gib x",
+        ] {
+            let args: Vec<_> = bad.split_whitespace().map(str::to_owned).collect();
+            assert!(format(&args).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_loopback_is_served_unless_the_network_is_declared_trusted() -> Result<()> {
         let base = "a:1,b:2 77 3 5=/disk/five 6=/disk/six";
         let config = parsed(base)?;
@@ -302,7 +346,6 @@ mod tests {
         assert_eq!(config.targets[1].id, TargetId(6));
         assert_eq!(config.targets[1].path, Path::new("/disk/six"));
         assert!(config.client.ip().is_loopback() && config.peer.ip().is_loopback());
-        assert_eq!(parsed(&format!("{base} --gib 16"))?.engine, config.engine);
 
         let public = "--client 10.0.0.1:1 --peer 10.1.0.1:2";
         assert!(parsed(&format!("{base} {public}")).is_err());
@@ -320,8 +363,7 @@ mod tests {
             "a:1 77 3 5",
             "a:1 77 3 5=/disk --client",
             "a:1 77 3 5=/disk --client host:1",
-            "a:1 77 3 5=/disk --gib 0",
-            "a:1 77 3 5=/disk --gib 4294967295",
+            "a:1 77 3 5=/disk --gib 16",
             "a:1 77 3 5=/disk --unknown 1",
         ] {
             let error = parsed(bad).err().map(|error| error.code());

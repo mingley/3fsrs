@@ -148,11 +148,15 @@ fn start() -> (Site, Vec<Process>) {
     let mut servers = vec![site.serve("manager-1", &["mgmtd", "run", &dir, managers])];
     for id in 1..=3 {
         let (dir, name) = (site.dir(&format!("target{id}")), id.to_string());
-        site.succeed("", &["storage", "format", &dir, "77", &name], b"");
+        site.succeed(
+            "",
+            &["storage", "format", &dir, "77", &name, "--gib", "1"],
+            b"",
+        );
         let target = format!("{id}={dir}");
         let run = ["storage", "run", managers, "77", &name, &target];
         let (client, peer) = (&addrs[2 * id - 1], &addrs[2 * id]);
-        let place = ["--client", client, "--peer", peer, "--gib", "1"];
+        let place = ["--client", client, "--peer", peer];
         servers.push(site.serve(&format!("storage-{id}"), &[&run[..], &place].concat()));
     }
     for change in [

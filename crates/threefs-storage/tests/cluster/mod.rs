@@ -32,7 +32,7 @@ pub const CHAIN: ChainId = ChainId(1);
 pub const LEASE: u64 = 1_000_000;
 /// The authority waits this much longer, in case clocks drift apart.
 pub const MARGIN: u64 = 100_000;
-const ENGINE: EngineConfig = EngineConfig {
+pub const LAYOUT: EngineConfig = EngineConfig {
     slot_size: 4096,
     groups: 8,
 };
@@ -275,7 +275,6 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
             id: TargetId(node.into()),
             path: root.join(node.to_string()),
         }],
-        engine: ENGINE,
         peer_timeout: Duration::from_secs(10),
         disk_timeout: Duration::from_secs(20),
         background,
@@ -294,7 +293,7 @@ impl Cluster {
             servers: BTreeMap::new(),
         };
         for node in 1..=n {
-            format_target(&cluster.path(node), CLUSTER, TargetId(node.into()))?;
+            format_target(&cluster.path(node), CLUSTER, TargetId(node.into()), LAYOUT)?;
             cluster.start(node).await?;
         }
         cluster.manager.apply(Command::SetChain {

@@ -311,7 +311,7 @@ async fn listings_during_a_catch_up_miss_no_acknowledged_write() -> Result<()> {
     c.expire().await;
     c.settle().await;
     fs::remove_dir_all(c.path(3))?;
-    format_target(&c.path(3), CLUSTER, TargetId(3))?;
+    format_target(&c.path(3), CLUSTER, TargetId(3), LAYOUT)?;
     c.start(3).await?;
 
     let stop = Arc::new(AtomicBool::new(false));

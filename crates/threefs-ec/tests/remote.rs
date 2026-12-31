@@ -15,7 +15,7 @@ use threefs_storage::{ClientConfig, StorageClient, format_target};
 
 #[path = "../../threefs-storage/tests/cluster/mod.rs"]
 mod cluster;
-use cluster::{CHAIN as SOURCE, CLUSTER, Cluster, LEASE, Manager, ManualClock};
+use cluster::{CHAIN as SOURCE, CLUSTER, Cluster, LAYOUT, LEASE, Manager, ManualClock};
 
 const NOW: Duration = Duration::ZERO;
 const COUNT: usize = 5;
@@ -31,7 +31,7 @@ async fn start(name: &str) -> Result<Cluster> {
         servers: BTreeMap::new(),
     };
     for node in 1..=6 {
-        format_target(&cluster.path(node), CLUSTER, TargetId(node.into()))?;
+        format_target(&cluster.path(node), CLUSTER, TargetId(node.into()), LAYOUT)?;
         cluster.start(node).await?;
     }
     let fragments = (4..=6).map(|n| (ChainId(n), vec![TargetId(n.into())]));

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use threefs_core::{
@@ -12,7 +12,9 @@ use tokio::sync::RwLock;
 
 use crate::gates::KeyGates;
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
-use crate::wire::{self, Image, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View};
+use crate::wire::{
+    self, Image, MAX_IMAGE, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View,
+};
 use crate::{ListPage, ListQuery, ReadRange, batch};
 
 /// A single coordinator for an ordered set of durable replicas. Share this
@@ -32,6 +34,8 @@ pub struct Chain<T> {
     serial: KeyGates,
     maintenance: RwLock<()>,
     next: AtomicU64,
+    /// The largest image that every member can store.
+    limit: AtomicUsize,
 }
 
 fn invalid(reason: &'static str) -> ThreeFsError {
@@ -72,6 +76,7 @@ impl<T: Transport> Chain<T> {
             serial: KeyGates::default(),
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
+            limit: AtomicUsize::new(MAX_IMAGE),
         })
     }
 
@@ -88,6 +93,11 @@ impl<T: Transport> Chain<T> {
         self.via_head = true;
         self.tail_stages = true;
         self
+    }
+
+    /// Refuse larger images before any member stages them.
+    pub(crate) fn set_limit(&self, bytes: usize) {
+        self.limit.store(bytes.min(MAX_IMAGE), Ordering::SeqCst);
     }
 
     fn tail(&self) -> NodeId {
@@ -247,6 +257,7 @@ impl<T: Transport> Chain<T> {
             .map_or(Request::Inspect, Request::InspectWrite);
         // Build the next image inside the request that will carry it.
         let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
+        let overhead = prefix.len() + 8;
         let outcome = match self.head_state(id, query).await? {
             Reply::Covered(old) => value::draft_covered(&old, prefix, request, guard, &op, flags)?,
             Reply::View(head) => {
@@ -268,6 +279,14 @@ impl<T: Transport> Chain<T> {
         match outcome {
             Outcome::Duplicate(version) => Ok(version),
             Outcome::Update(next) => {
+                let size = next.body.len() - overhead;
+                let limit = self.limit.load(Ordering::SeqCst);
+                if size > limit {
+                    return Err(ThreeFsError::new(
+                        StatusCode::InvalidArgument,
+                        format!("chunk needs {size} bytes, but slots of this chain hold {limit}"),
+                    ));
+                }
                 self.propagate(id, next.version, next.body.into(), false)
                     .await?;
                 Ok(next.version)

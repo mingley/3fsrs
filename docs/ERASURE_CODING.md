@@ -105,8 +105,8 @@ takes over by the steps above, and then a second server is killed. Every value m
 read back exactly after each loss.
 
 Limits: tombstones of removed fragments stay in the chunk store. A chain with 1 MiB
-slots gives each fragment a whole slot, so fragment chains need smaller slots before
-striping saves space on disk. If the worker dies right after it moved a stripe,
+slots gives each fragment a whole slot. Format the targets of fragment chains with a
+smaller `--slot-kib`, or striping saves no space on disk. If the worker dies right after it moved a stripe,
 fragments on a chain that has left the table but still serves are not removed.
 
 ## Experiment: stripe new data directly

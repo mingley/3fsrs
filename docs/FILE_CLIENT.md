@@ -49,8 +49,8 @@ metadata servers as separate processes, a 200 MB copy into a mount was correct
 although the head of the chain was killed during it. The copy took 10.5 s
 instead of 2.0 s, because a lost server's lease has to end first. After the
 primary metadata server was killed, the next write returned after 2.0 s. The
-storage servers had slots of 1 MiB for this. With the 64 KiB that `threefs
-storage run` uses at the moment, chunks over about 64 KiB are refused.
+storage servers had slots of 1 MiB, which is the default of `threefs storage
+format`. Smaller slots refuse chunks that do not fit.
 
 ## Updates over a network
 

@@ -73,11 +73,20 @@ impl Epoch {
     pub async fn advance(&self) -> Result<()> {
         self.check()?;
         if !self.joined() {
+            let limit = self.await_peers().await?;
             if self.core.role == PublicTargetState::Syncing {
+                // Every chunk of the chain fits into `limit`, because every
+                // serving member holds it.
+                let slot = self.core.target.engine.config().slot_size;
+                if slot < limit {
+                    let reason = format!("slots of {slot} bytes, but its chain needs {limit}");
+                    self.core.target.health.fail(&reason);
+                    return Err(unavailable(reason));
+                }
                 // The serving replicas know every write that matters.
                 on_disk(self, |engine| engine.discard_uncommitted_chunks(&[])).await?;
             } else {
-                self.await_peers().await?;
+                self.coordinator.set_limit(limit as usize);
                 self.resolve_staged().await?;
             }
             self.set_joined();
@@ -98,8 +107,13 @@ impl Epoch {
         Ok(())
     }
 
-    /// No serving member may still answer under an earlier version.
-    async fn await_peers(&self) -> Result<()> {
+    /// No serving member may still answer under an earlier version. Returns
+    /// the size of the smallest slots among all serving members.
+    async fn await_peers(&self) -> Result<u32> {
+        let mut limit = match self.core.role {
+            PublicTargetState::Serving => self.core.target.engine.config().slot_size,
+            _ => u32::MAX,
+        };
         for peer in self
             .core
             .route
@@ -107,12 +121,14 @@ impl Epoch {
             .filter(|m| m.node != self.core.node)
         {
             let query = QueryEpoch { at: self.at() };
-            let adopted = self.core.links.ask(peer.node, &query).await?.version;
-            if adopted != self.version() {
-                return Err(unavailable(format!("{} is at {adopted}", peer.node)));
+            let adopted = self.core.links.ask(peer.node, &query).await?;
+            if adopted.version != self.version() {
+                let version = adopted.version;
+                return Err(unavailable(format!("{} is at {version}", peer.node)));
             }
+            limit = limit.min(adopted.slot_size);
         }
-        Ok(())
+        Ok(limit)
     }
 
     /// Compare each staged image with the head and drop those it never had.

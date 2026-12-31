@@ -482,6 +482,13 @@ over the [replicated managers](MANAGEMENT.md) and says how they keep each
 promise. Tests with a simulated clock use the authority of section 7 instead.
 `threefs storage run` starts a server with its background tasks.
 
+**Layout.** Slot size and capacity are chosen when a target is formatted and
+stored in its identity, so targets of one server can differ. The default slot
+of 1 MiB holds the largest chunk. When a replica joins a chain version it asks
+the serving members for their slot sizes. The head refuses a larger image
+before anybody stages it. A returning target with smaller slots than all
+serving members gives itself up, since it could never hold their chunks.
+
 **Lease.** A server counts its lease on its own clock from before it sent the
 heartbeat. It checks lease and version on admission, after each local step and
 before each reply. When a heartbeat reports newer routing, the server closes

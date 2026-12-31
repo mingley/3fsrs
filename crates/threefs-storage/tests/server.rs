@@ -498,7 +498,7 @@ async fn swapped_replaced_and_rolled_back_disks_are_refused() -> Result<()> {
     assert_eq!(code(c.start(3).await), StatusCode::VersionMismatch);
     fs::remove_dir_all(c.path(3))?;
     assert_eq!(code(c.start(3).await), StatusCode::VersionMismatch);
-    format_target(&c.path(3), CLUSTER, TargetId(3))?;
+    format_target(&c.path(3), CLUSTER, TargetId(3), LAYOUT)?;
     assert_eq!(code(c.start(3).await), StatusCode::VersionMismatch);
 
     // Once the chain continues without it, either disk may catch up.
@@ -516,7 +516,7 @@ async fn swapped_replaced_and_rolled_back_disks_are_refused() -> Result<()> {
         if !replacement {
             c.servers.remove(&3).unwrap().shutdown().await?;
             fs::remove_dir_all(c.path(3))?;
-            format_target(&c.path(3), CLUSTER, TargetId(3))?;
+            format_target(&c.path(3), CLUSTER, TargetId(3), LAYOUT)?;
             c.settle().await;
         }
     }
@@ -538,7 +538,7 @@ async fn a_returning_disk_catches_up_while_writes_continue() -> Result<()> {
     }
     // A blank disk has to receive everything.
     fs::remove_dir_all(c.path(3))?;
-    format_target(&c.path(3), CLUSTER, TargetId(3))?;
+    format_target(&c.path(3), CLUSTER, TargetId(3), LAYOUT)?;
     c.start(3).await?;
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -658,7 +658,12 @@ async fn servers_run_unattended() -> Result<()> {
     let manager = Arc::new(Manager::new(SteadyClock::default(), 600_000));
     let mut servers = Vec::new();
     for node in 1..=3 {
-        format_target(&root.join(node.to_string()), CLUSTER, TargetId(node.into()))?;
+        format_target(
+            &root.join(node.to_string()),
+            CLUSTER,
+            TargetId(node.into()),
+            LAYOUT,
+        )?;
         let clock = Arc::new(SteadyClock::default());
         let config = config(&root, node, true);
         servers.push(StorageServer::start(config, Arc::clone(&manager), clock).await?);

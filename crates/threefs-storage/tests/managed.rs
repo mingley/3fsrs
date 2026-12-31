@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cluster::{CHAIN, CLUSTER, config, copy_dir, read, scratch};
+use cluster::{CHAIN, CLUSTER, LAYOUT, config, copy_dir, read, scratch};
 use threefs_core::{ChainVersion, ChunkId, NodeId, Result, StatusCode, TargetId, ThreeFsError};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member, Timing};
 use threefs_mgmtd::{
@@ -97,7 +97,7 @@ impl Site {
             _manager: manager,
         };
         for node in 1..=nodes {
-            format_target(&site.path(node), CLUSTER, TargetId(node.into()))?;
+            format_target(&site.path(node), CLUSTER, TargetId(node.into()), LAYOUT)?;
             site.start(node).await;
         }
         let create = Command::SetChain {
@@ -212,7 +212,7 @@ async fn servers_follow_the_managers_through_failover_and_return() -> Result<()>
     site.servers.remove(&3).unwrap().shutdown().await?;
     copy_dir(&site.path(3), &old);
     fs::remove_dir_all(site.path(3))?;
-    format_target(&site.path(3), CLUSTER, TargetId(3))?;
+    format_target(&site.path(3), CLUSTER, TargetId(3), LAYOUT)?;
     let refused = site.try_start(3).await.err().map(|error| error.code());
     assert_eq!(refused, Some(StatusCode::VersionMismatch));
     site.start(1).await;

@@ -81,12 +81,14 @@ fn free_address() -> String {
 }
 
 /// A storage server with one target of a replicated chain and one that holds
-/// fragments, numbered `node` and `node + 10`.
+/// fragments in smaller slots, numbered `node` and `node + 10`.
 fn storage(root: &Scratch, managers: &str, node: u32) -> Process {
-    let targets = [node, node + 10].map(|target| {
+    let targets = [(node, "1024"), (node + 10, "64")].map(|(target, slot)| {
         let dir = root.0.join(format!("target{target}"));
         let dir = dir.to_str().unwrap().to_owned();
-        succeed(&["storage", "format", &dir, "77", &target.to_string()]);
+        let id = target.to_string();
+        let layout = ["--slot-kib", slot, "--gib", "1"];
+        succeed(&[&["storage", "format", &dir, "77", &id], &layout[..]].concat());
         format!("{target}={dir}")
     });
     let (client, peer, node) = (free_address(), free_address(), node.to_string());
@@ -99,11 +101,10 @@ fn storage(root: &Scratch, managers: &str, node: u32) -> Process {
         &targets[0],
         &targets[1],
     ];
-    let addresses = ["--client", &client, "--peer", &peer, "--gib", "1"];
+    let addresses = ["--client", &client, "--peer", &peer];
     Process::start(&[&args[..], &addresses].concat(), "listening ")
 }
 
-/// A storage server refuses chunks above 64 KiB for now.
 fn value(seed: usize) -> Bytes {
     (0..30_000 + seed * 4_001)
         .map(|i| (i.wrapping_mul(31 + seed) >> 3) as u8)

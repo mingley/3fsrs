@@ -239,7 +239,8 @@ message! { QueryEpoch { at: ChainEpoch } }
 message! {
     /// The replica has drained all work of earlier versions and recorded this
     /// one. It never serves an earlier version again, even after a restart.
-    EpochAdopted { version: ChainVersion }
+    /// No chunk of the replica can be larger than its slots.
+    EpochAdopted { version: ChainVersion, slot_size: u32 }
 }
 message! {
     /// Every committed chunk of the predecessor is durable at the receiver,

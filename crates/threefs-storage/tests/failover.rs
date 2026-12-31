@@ -292,7 +292,7 @@ async fn run(seed: u64) -> Result<()> {
         // A server with a failed disk serves only after a restart.
         let failed = |server: &StorageServer<Manager>| {
             let trouble = server.status().remove(0).trouble;
-            trouble.is_some_and(|error| error.message().starts_with("disk failed"))
+            trouble.is_some_and(|error| error.message().starts_with("target failed"))
         };
         if c.servers.get(&node).is_some_and(failed) {
             c.kill(node);

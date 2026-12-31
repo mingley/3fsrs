@@ -42,7 +42,7 @@ impl Drop for Running {
 }
 
 fn lost(reason: &str) -> ThreeFsError {
-    ThreeFsError::new(StatusCode::Unavailable, format!("disk failed: {reason}"))
+    ThreeFsError::new(StatusCode::Unavailable, format!("target failed: {reason}"))
 }
 
 impl Health {

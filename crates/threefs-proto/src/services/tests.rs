@@ -476,12 +476,14 @@ fn storage_client_and_peer_methods_round_trip() {
         &query,
         Ok(EpochAdopted {
             version: at.version,
+            slot_size: 1 << 20,
         }),
     );
     assert_eq!(
         QueryEpoch::decode_response(1, &reply.unwrap()).unwrap(),
         EpochAdopted {
-            version: at.version
+            version: at.version,
+            slot_size: 1 << 20,
         }
     );
     let finish = FinishSync { at }.encode_request(2).unwrap();

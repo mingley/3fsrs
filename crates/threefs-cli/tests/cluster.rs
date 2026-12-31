@@ -17,7 +17,9 @@ use threefs_core::{ChainId, ChainVersion, ChunkId, NodeId, Result, StatusCode, T
 use threefs_mgmtd::ManagerClient;
 use threefs_net::{Protection, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{ChainEpoch, ChunkRange, ReadChunks, RpcRequest, WriteChunk};
-use threefs_storage::{ChainRoute, ClientConfig, ManagedMembership, RouteSource, StorageClient};
+use threefs_storage::{
+    ChainRoute, ClientConfig, MAX_VALUE, ManagedMembership, RouteSource, StorageClient,
+};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -454,6 +456,19 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
     assert_eq!(expected.len(), usize::from(WRITERS * KEYS));
     site.verify(&expected).await;
 
+    // Targets hold the largest chunk unless formatted otherwise.
+    let largest = ChunkId::new(b"largest");
+    let lane = client.lane()?;
+    let request = WriteChunk {
+        at: at(ChainVersion(0)),
+        chunk: largest.clone(),
+        tag: lane.tag(),
+        flags: 0,
+        offset: 0,
+        data: vec![7; MAX_VALUE].into(),
+    };
+    client.call(request, BUDGET).await?;
+
     // A complete stop and start, in an order that needs the last server back.
     for storage in &mut site.storage {
         storage.terminate();
@@ -462,6 +477,19 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
         storage.restart();
     }
     site.verify(&expected).await;
+    for _ in 0..3 {
+        // Reads take turns between the replicas.
+        let request = ReadChunks {
+            ranges: vec![ChunkRange {
+                chunk: largest.clone(),
+                offset: 0,
+                len: MAX_VALUE as u32,
+            }],
+            ..read(&largest, ChainVersion(0))
+        };
+        let value = client.call(request, BUDGET).await?.values.remove(0);
+        assert!(value.is_some_and(|value| value == vec![7; MAX_VALUE]));
+    }
     println!(
         "{:?}: verified {} writes and {} reads",
         start.elapsed(),
