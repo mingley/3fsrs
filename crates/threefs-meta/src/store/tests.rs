@@ -1323,3 +1323,30 @@ async fn a_directory_of_blobs_has_no_entries_here() {
     });
     assert_eq!(gone.await.unwrap().inodes, vec![None, None]);
 }
+
+#[tokio::test]
+async fn a_write_replaces_a_time_from_the_future() {
+    let f = fixture().await;
+    let opened = f.store.create_file(creation(&root(), "/f", Some(9))).await;
+    let file = opened.unwrap().inode;
+    let report = async |modified| {
+        let mut request = syncing(file.id, 9);
+        request.modified = Some(modified);
+        f.store.sync_file(request).await.unwrap().modified
+    };
+    f.clock.sleep(10);
+    let future = file.modified + 36_000 * SECOND;
+    let set = SetAttributes {
+        modified: Some(SetTime::At(future)),
+        ..attributes(&root(), "/f")
+    };
+    let changed = f.store.set_attributes(set).await.unwrap().changed;
+    f.clock.sleep(10);
+    // This write happened before the time was set, and is only reported late.
+    assert_eq!(report(changed - SECOND).await, future);
+    let write = changed + 15 * SECOND;
+    f.clock.sleep(10);
+    assert_eq!(report(write).await, write);
+    // An older write that is reported after it changes nothing.
+    assert_eq!(report(write - SECOND).await, write);
+}

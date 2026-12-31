@@ -353,7 +353,15 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             let now = self.now();
             // A client clock far in the future must not stick to the file.
             let sample = report.modified.unwrap_or(now).min(now);
-            inode.modified = inode.modified.max(sample);
+            // Reports can arrive late and out of order, so the latest write
+            // counts. But a time ahead of the last change was set by a user,
+            // and a write after that change replaces it.
+            let ahead = inode.modified > inode.changed;
+            inode.modified = if ahead && sample > inode.changed {
+                sample
+            } else {
+                inode.modified.max(sample)
+            };
             advance(&mut inode.changed, now);
         }
         if let Some(accessed) = report.accessed {
