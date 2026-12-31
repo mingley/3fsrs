@@ -320,7 +320,7 @@ async fn run(seed: u64) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acknowledged_operations_stay_linearizable_across_failovers() -> Result<()> {
-    let seeds = std::env::var("THREEFS_SEEDS").map_or(0..6, |range| {
+    let seeds = std::env::var("THREEFS_SEEDS").map_or(0..20, |range| {
         let (from, to) = range.split_once("..").expect("FROM..TO");
         from.parse().unwrap()..to.parse().unwrap()
     });

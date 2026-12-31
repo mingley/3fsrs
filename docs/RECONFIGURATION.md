@@ -3,8 +3,9 @@
 **Rotate only after the old tail can no longer publish and every old reader
 has lost permission to serve.** A larger epoch in a routing table alone
 cannot establish either fact. The local implementation changes the order
-of three healthy members under one exclusive authority. Independent hosts,
-automatic promotion after tail loss and repair during writes are open work.
+of three healthy members under one exclusive authority. The [networked
+servers](ARCHITECTURE.md#9-networked-storage-servers) fence with leases
+instead, and also promote replicas and repair during writes.
 
 ## Two histories a new protocol must reject
 

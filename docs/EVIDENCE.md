@@ -16,7 +16,7 @@ tests exist and pass.
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority, relay and [replicated managers](MANAGEMENT.md) on one machine. Configuration distribution, client sessions, tags and authentication are `unimplemented` |
-| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission. Multi-host reconfiguration, online repair and device scheduling are `unimplemented` |
+| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission, and for failover and online repair between servers on loopback with an in-process authority. Replacing a replica with a failed disk and device scheduling are `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `partial` ([design and results](METADATA.md)): names, attributes, sessions, garbage collection and a durable KV with a strict serializability checker under power loss. The KV is one unreplicated process. Missing: read sessions, blob directories, the meta cache directory, and a storage client in the daemon |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `partial`: names, open files, sessions, lost replies and storage faults on an in-memory store with the real metadata service. Replicated chains and CLI commands are `unimplemented` |
 | `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `pass` for the [codec](ERASURE_CODING.md), and for conversion and fragment repair on simulated chains. On real chains and as a daemon `unimplemented` |
@@ -138,7 +138,22 @@ first page boundary and checks that the next pass installs only three images.
 It verifies tombstone replay, refuses an extra key and rejects a stale epoch.
 Crash tests also try to resync before resolving pending writes.
 The queue tests measure waiting in dispatches under mixed load. No device
-latency guarantee, exhaustive proof or independent-host failover is implied.
+latency guarantee or exhaustive proof is implied.
+
+`tests/server.rs` and `tests/failover.rs` run three storage servers over
+loopback TCP with a simulated clock and an in-process management authority.
+They cover the loss of each role during writes, isolation past the lease,
+reordering with interrupted writes, restarts, wrong or outdated disks and a
+blank disk that catches up under load. The randomized test draws crashes,
+isolation, rotation and outdated client routes from a seed and checks each key
+for linearizability. The interleaving still depends on the host. Set
+`THREEFS_SEEDS=0..150` for more seeds than the default 20. Seven deliberate
+defects were each caught by at least one of the two files: ignoring the lease,
+skipping the wait for other members, a new tail that commits alone, serving
+reads before inherited writes finish, extending a lease before closing old
+versions, not forwarding to a returning replica, and committing a write that
+the head does not hold. Separate machines, network partitions between servers
+that keep their connections, and power loss were not tested.
 
 Run `cargo test --locked -p threefs-cli --test storage` for separate CLI
 processes on a common cluster directory. The tests check stable acknowledgements,

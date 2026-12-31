@@ -406,8 +406,7 @@ through disk completion. Relays release local replica locks and admission
 while waiting for a successor, then seek fresh admission to commit.
 [Rotation](RECONFIGURATION.md) blocks late work and drains admitted tasks.
 Private endpoints then recover and verify the old order before the
-coordinator journals the new one. Independent hosts still need a way to
-fence disconnected readers and writers.
+coordinator journals the new one. Section 9 covers independent hosts.
 
 The CLI refuses ordinary access when a disk is missing. `LocalChain::resync`
 can replace the head or middle of a clean chain offline. A synced marker
@@ -426,3 +425,43 @@ have independent CRC32C checks. A synced transitional root is the durable
 decision, followed by member stamps and a stable root. Replay accepts only
 the exact predecessor and successor of that decision. Interruption before
 rename may leave unused temporary files.
+
+## 9. Networked storage servers
+
+A [`StorageServer`](../crates/threefs-storage/src/server.rs) is one process
+per host with one engine per target. Clients use the typed `StorageService` on
+one address. Other storage servers use the replication RPCs of section 8 and
+`StoragePeerService` on a second address. Every request names the chain and
+its version. The head runs the coordinator of section 8 for client writes.
+Any serving replica answers reads and asks the tail about dirty keys.
+
+**Authority.** The [`Membership`](../crates/threefs-storage/src/membership.rs)
+trait is all a server knows of the management service. It states the promises
+that safety depends on. The important one is that a replica is removed from
+service only after its last lease and a drift margin have passed. Tests
+implement it on the authority of section 7 in the same process. No networked
+implementation exists yet, so there is no `threefs storage` daemon command.
+
+**Lease.** A server counts its lease on its own clock from before it sent the
+heartbeat. It checks lease and version on admission, after each local step and
+before each reply. When a heartbeat reports newer routing, the server closes
+every replaced chain version before it extends the lease.
+
+**One version at a time.** On a new version a server drains its admitted work,
+records the version on the [target's identity](../crates/threefs-storage/src/target.rs)
+and then waits until all other serving members have done the same. Reads and
+writes of that chain pause for this exchange. If another member fails during
+it, they pause until the authority removes that member too.
+
+**Interrupted writes.** The [new head decides](../crates/threefs-storage/src/reconfigure.rs).
+A replica drops a staged write that the head does not hold and keeps one that
+it does. The head then sends its staged writes through the chain before it
+accepts new ones. A new tail must not commit on its own. After a reordering,
+its predecessors could lack that write and return the older value.
+
+**Catching up.** A returning target receives each new write as a complete image
+before the last serving replica commits it. In parallel, that replica compares
+both indexes by key, version and SHA-256 and copies what is missing. The copy
+waits until all writes from earlier versions are finished, because a lost tail
+may have shown them to a reader. A stuck replica that keeps its lease blocks
+writes, whether it serves or catches up.
