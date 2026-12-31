@@ -3,12 +3,14 @@
 //! This speaks the kernel protocol directly, without libfuse. A few threads
 //! read requests. Each request then runs as its own task, so a slow one holds
 //! up nothing else. Node numbers are derived from inode IDs, which are never
-//! reused. The kernel can forget and ask again without any table here.
+//! reused. The kernel can forget and ask again without any table here. Only
+//! directories of blobs need one.
 //!
 //! Closing a file publishes its length. A process on another machine that
 //! opens the file afterwards sees all of its data. Attributes and names can
 //! be out of date by the times in [`MountOptions`].
 
+mod blobs;
 mod ops;
 mod wire;
 
@@ -330,6 +332,9 @@ where
             return Err(io::Error::from(Errno::PROTO));
         };
         if filesystem.needs_no_reply(&request) {
+            if request.opcode != wire::INTERRUPT {
+                filesystem.forget(&request)?;
+            }
             continue;
         }
         let (device, filesystem, pending) = (device.clone(), filesystem.clone(), pending.clone());

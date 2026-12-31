@@ -3,6 +3,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rustix::io::Errno;
+use threefs_core::{Gid, Uid};
 use threefs_proto::services::{EntryKind, Inode, InodeData};
 
 pub const LOOKUP: u32 = 1;
@@ -55,6 +56,7 @@ pub const MAX_PAGES: u32 = 1 << 22;
 pub const CACHE_SYMLINKS: u32 = 1 << 23;
 
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
+pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 pub const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
 
 pub const SET_MODE: u32 = 1 << 0;
@@ -142,6 +144,49 @@ impl Body {
     }
 }
 
+/// The changes that a `SETATTR` asks for.
+#[derive(Debug, Default)]
+pub struct Change {
+    /// The open file that the change of the size goes through.
+    pub handle: Option<u64>,
+    pub size: Option<u64>,
+    /// Microseconds. `Some(None)` is the present time.
+    pub accessed: Option<Option<i64>>,
+    pub modified: Option<Option<i64>>,
+    pub mode: Option<u32>,
+    pub uid: Option<Uid>,
+    pub gid: Option<Gid>,
+}
+
+impl Change {
+    pub fn read(mut body: Body) -> Answer<Self> {
+        let valid = body.u32()?;
+        let has = |bit| valid & bit != 0;
+        body.skip(4)?;
+        let handle = body.u64()?;
+        let size = body.u64()?;
+        body.skip(8)?;
+        let seconds = [body.u64()?, body.u64()?];
+        body.skip(8)?;
+        let nanos = [body.u32()?, body.u32()?];
+        body.skip(4)?;
+        let mode = body.u32()?;
+        body.skip(4)?;
+        let (uid, gid) = (body.u32()?, body.u32()?);
+        let time =
+            |bit, now, n: usize| has(bit).then(|| (!has(now)).then(|| join(seconds[n], nanos[n])));
+        Ok(Self {
+            handle: has(SET_FH).then_some(handle),
+            size: has(SET_SIZE).then_some(size),
+            accessed: time(SET_ATIME, SET_ATIME_NOW, 0),
+            modified: time(SET_MTIME, SET_MTIME_NOW, 1),
+            mode: has(SET_MODE).then_some(mode),
+            uid: has(SET_UID).then_some(Uid(uid)),
+            gid: has(SET_GID).then_some(Gid(gid)),
+        })
+    }
+}
+
 /// Node IDs start at one, for the root. Inode IDs start at zero.
 pub fn node_id(inode: threefs_core::InodeId) -> u64 {
     inode.get().wrapping_add(1)
@@ -168,7 +213,7 @@ fn split(micros: i64) -> (u64, u32) {
     (seconds as u64, nanos as u32)
 }
 
-pub fn join(seconds: u64, nanos: u32) -> i64 {
+fn join(seconds: u64, nanos: u32) -> i64 {
     (seconds as i64)
         .saturating_mul(1_000_000)
         .saturating_add(i64::from(nanos / 1000))

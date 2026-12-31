@@ -206,3 +206,48 @@ without that change, in alternating runs of the same load:
 The other rows did not change beyond their noise. All data was in the page cache
 of the servers. Reads from the disk itself were not measured. A small write replaces the
 whole chunk on every replica.
+
+## Directories of blobs in a mount
+
+A mount shows [directories of blobs](METADATA.md#directories-of-blobs) like any
+other. Programs can create, read, replace, change, list and remove files there.
+These rules differ from ordinary files:
+
+- A file appears, or its new content does, when the program closes or syncs it.
+  Only the open file itself shows the data before. An error on `close` means that
+  nothing was published, or after a timeout that nobody knows.
+- Creating a file with `O_EXCL` publishes an empty one at once, so lock files
+  work.
+- Changing an existing file without truncating it copies the whole file first. A
+  program that syncs a large file again and again copies it each time.
+- If someone else replaced the file since it was opened, such a change fails with
+  `ESTALE`. A write that starts from an empty file replaces whatever is there.
+- A reader keeps the version that it opened. Once that was replaced or removed,
+  parts that it has not read fail with `ESTALE`.
+- A file has the owner and rights of its directory, without the right to execute.
+  `chmod` and `chown` fail with `EPERM`. Modification times can be set, and there
+  are no access times.
+- `rename` fails with `EXDEV`, so `mv` copies. Directories, symbolic links, hard
+  links and special files are refused with `EPERM`.
+- A file that stays open for writing for more than a day cannot be published.
+
+Each version is an inode of its own to the kernel, under the same inode number.
+Its pages can therefore stay cached from one open to the next.
+
+The load test of the last section, on the same kind of cluster, once in each kind
+of directory and all of it twice. 16 threads, with the page cache:
+
+| | Ordinary | Blobs |
+| --- | ---: | ---: |
+| Write 1 MiB | 401, 458 MB/s | 361, 451 MB/s |
+| Read 1 MiB | 1,806, 2,019 MB/s | 1,637, 1,914 MB/s |
+| Append 4 KiB | 1,660, 1,574/s | 52,650, 60,171/s |
+| Create, write 4 KiB, sync | 822, 904/s | 1,425, 1,502/s |
+| Stat | 34,959, 39,974/s | 32,350, 34,466/s |
+| Open, read 4 KiB | 12,263, 13,911/s | 21,948, 22,309/s |
+| Remove | 1,305, 1,734/s | 395, 424/s |
+
+An append to an ordinary file is in storage when the call returns. One to a blob
+stays in memory until it fills a chunk, or until the file is synced. Removing a
+blob waits for its storage chain. The kernel allows one removal at a time in a
+directory, so more threads do not help: one thread removed 454 blobs per second.

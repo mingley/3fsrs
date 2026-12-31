@@ -9,24 +9,27 @@ use bytes::{BufMut, Bytes, BytesMut};
 use rustix::io::Errno;
 use threefs_core::{Gid, InodeId, StatusCode, ThreeFsError, Uid, UserInfo};
 use threefs_proto::services::{
-    Access, EntryKind, Inode, InodeData, ListedEntry, MetaService, PERMISSION_BITS, PathAt,
-    RemoveKind, RenameKind, SetTime, SpecialKind,
+    Access, EntryKind, Inode, InodeData, MetaService, PERMISSION_BITS, PathAt, RemoveKind,
+    RenameKind, SetTime, SpecialKind,
 };
 
 use super::MountOptions;
+use super::blobs::{BlobFile, Blobs, Listed, is_blob};
 use super::wire::{self, Answer, Body, Request, inode_id, node_id};
+use crate::fs::BlobDirectory;
 use crate::store::FileStore;
 use crate::{File, FsClient, OpenOptions};
 
 const O_ACCMODE: u32 = 0o3;
-const O_EXCL: u32 = 0o200;
-const O_TRUNC: u32 = 0o1000;
-const S_IFMT: u32 = 0o170_000;
+pub(super) const O_EXCL: u32 = 0o200;
+pub(super) const O_TRUNC: u32 = 0o1000;
+pub(super) const O_APPEND: u32 = 0o2000;
+pub(super) const S_IFMT: u32 = 0o170_000;
 /// How long the supplementary groups of a process are remembered.
 const GROUPS_FOR: Duration = Duration::from_secs(1);
 const MAX_GROUPS_CACHED: usize = 4096;
 
-fn errno(error: ThreeFsError) -> Errno {
+pub(super) fn errno(error: ThreeFsError) -> Errno {
     match error.code() {
         StatusCode::InvalidArgument | StatusCode::NotFile => Errno::INVAL,
         StatusCode::NotFound => Errno::NOENT,
@@ -48,7 +51,7 @@ fn errno(error: ThreeFsError) -> Errno {
 }
 
 /// An open directory. Positions count entries, with `.` and `..` first.
-struct Directory {
+pub(super) struct Directory {
     user: UserInfo,
     inode: InodeId,
     parent: InodeId,
@@ -61,13 +64,14 @@ struct Listing {
     marks: Vec<(u64, Bytes)>,
     /// The page that starts at the last used mark.
     start: u64,
-    entries: Vec<ListedEntry>,
+    entries: Vec<Listed>,
     more: bool,
 }
 
-enum Handle<M: MetaService + Send, S: FileStore> {
+pub(super) enum Handle<M: MetaService + Send, S: FileStore> {
     File(Arc<File<M, S>>),
     Directory(Arc<Directory>),
+    Blob(Arc<BlobFile<M, S>>),
 }
 
 type Writers<M, S> = HashMap<InodeId, Vec<Arc<File<M, S>>>>;
@@ -75,14 +79,15 @@ type Writers<M, S> = HashMap<InodeId, Vec<Arc<File<M, S>>>>;
 type Process = (u32, u32, u32);
 
 pub struct Filesystem<M: MetaService + Send, S: FileStore> {
-    fs: FsClient<M, S>,
-    options: MountOptions,
-    handles: RwLock<HashMap<u64, Handle<M, S>>>,
+    pub(super) fs: FsClient<M, S>,
+    pub(super) options: MountOptions,
+    pub(super) handles: RwLock<HashMap<u64, Handle<M, S>>>,
     next_handle: AtomicU64,
     /// Files open for writing in this mount, by inode. Their length is not
     /// known to the metadata service until they are synced.
     writers: Mutex<Writers<M, S>>,
     groups: Mutex<HashMap<Process, (Instant, Vec<Gid>)>>,
+    pub(super) blobs: Blobs<M, S>,
 }
 
 impl<M, S> Filesystem<M, S>
@@ -98,6 +103,7 @@ where
             next_handle: AtomicU64::new(1),
             writers: Mutex::default(),
             groups: Mutex::default(),
+            blobs: Blobs::default(),
         }
     }
 
@@ -112,6 +118,26 @@ where
     pub async fn serve(&self, request: Request) -> Answer<Bytes> {
         let node = inode_id(request.node);
         let mut body = request.body.clone();
+        if is_blob(request.node) {
+            if let Some(answer) = self.serve_blob(&request, body.clone()).await {
+                return answer;
+            }
+        } else if matches!(
+            request.opcode,
+            wire::LOOKUP
+                | wire::CREATE
+                | wire::MKNOD
+                | wire::MKDIR
+                | wire::SYMLINK
+                | wire::LINK
+                | wire::UNLINK
+                | wire::RMDIR
+                | wire::RENAME
+                | wire::RENAME2
+        ) && let Some(answer) = self.serve_names(&request, body.clone()).await?
+        {
+            return Ok(answer);
+        }
         match request.opcode {
             wire::LOOKUP => {
                 let name = body.name()?;
@@ -195,7 +221,7 @@ where
                 let (_, handle) = self
                     .open(&self.user(&request), PathAt::inode(node), options)
                     .await?;
-                Ok(self.open_reply(handle))
+                Ok(self.open_reply(handle, 0))
             }
             wire::CREATE => {
                 let flags = body.u32()?;
@@ -207,7 +233,7 @@ where
                 let path = PathAt::new(node, body.name()?);
                 let (inode, handle) = self.open(&self.user(&request), path, options).await?;
                 let mut out = BytesMut::from(&self.entry(inode).await?[..]);
-                out.extend_from_slice(&self.open_reply(handle));
+                out.extend_from_slice(&self.open_reply(handle, 0));
                 Ok(out.freeze())
             }
             wire::READ => {
@@ -266,7 +292,7 @@ where
         }
     }
 
-    fn user(&self, request: &Request) -> UserInfo {
+    pub(super) fn user(&self, request: &Request) -> UserInfo {
         UserInfo {
             uid: Uid(request.uid),
             gid: Gid(request.gid),
@@ -311,7 +337,7 @@ where
         }
     }
 
-    fn missing_entry(&self) -> Bytes {
+    pub(super) fn missing_entry(&self) -> Bytes {
         let mut out = BytesMut::with_capacity(128);
         out.put_u64_ne(0);
         out.put_u64_ne(0);
@@ -320,20 +346,21 @@ where
         out.freeze()
     }
 
-    fn entry_reply(&self, inode: &Inode) -> Bytes {
+    pub(super) fn entry_reply(&self, node: u64, inode: &Inode, cached: bool) -> Bytes {
         let mut out = BytesMut::with_capacity(128);
-        out.put_u64_ne(node_id(inode.id));
+        out.put_u64_ne(node);
         out.put_u64_ne(0); // generation
         let options = &self.options;
-        Self::put_timeout(
-            &mut out,
-            &[options.entry_timeout, options.attribute_timeout],
-        );
+        let mut timeouts = [options.entry_timeout, options.attribute_timeout];
+        if !cached {
+            timeouts = [Duration::ZERO; 2];
+        }
+        Self::put_timeout(&mut out, &timeouts);
         wire::put_attributes(&mut out, inode);
         out.freeze()
     }
 
-    fn attributes_reply(&self, inode: &Inode) -> Bytes {
+    pub(super) fn attributes_reply(&self, inode: &Inode) -> Bytes {
         let mut out = BytesMut::with_capacity(104);
         Self::put_timeout(&mut out, &[self.options.attribute_timeout]);
         out.put_u32_ne(0);
@@ -342,7 +369,14 @@ where
     }
 
     async fn entry(&self, inode: Inode) -> Answer<Bytes> {
-        Ok(self.entry_reply(&self.refresh(inode).await?))
+        let inode = self.refresh(inode).await?;
+        Ok(self.found_entry(&inode))
+    }
+
+    /// The kernel will know this inode.
+    fn found_entry(&self, inode: &Inode) -> Bytes {
+        self.found(inode);
+        self.entry_reply(node_id(inode.id), inode, true)
     }
 
     /// Attributes that came from the service, unless this mount knows better.
@@ -358,7 +392,7 @@ where
         writers.contains_key(&inode)
     }
 
-    async fn attributes(&self, inode: InodeId) -> Answer<Inode> {
+    pub(super) async fn attributes(&self, inode: InodeId) -> Answer<Inode> {
         self.publish(inode, None).await?;
         let found = self.fs.stat_inodes(vec![inode]).await.map_err(errno)?;
         found.into_iter().flatten().next().ok_or(Errno::STALE)
@@ -382,14 +416,14 @@ where
         Ok(())
     }
 
-    fn insert(&self, handle: Handle<M, S>) -> u64 {
+    pub(super) fn insert(&self, handle: Handle<M, S>) -> u64 {
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let mut handles = self.handles.write().expect("handle lock");
         handles.insert(id, handle);
         id
     }
 
-    fn take(&self, id: u64) -> Option<Handle<M, S>> {
+    pub(super) fn take(&self, id: u64) -> Option<Handle<M, S>> {
         self.handles.write().expect("handle lock").remove(&id)
     }
 
@@ -417,8 +451,8 @@ where
         Ok((inode, self.insert(Handle::File(file))))
     }
 
-    fn open_reply(&self, handle: u64) -> Bytes {
-        let mut flags = wire::FOPEN_PARALLEL_DIRECT_WRITES;
+    pub(super) fn open_reply(&self, handle: u64, extra: u32) -> Bytes {
+        let mut flags = wire::FOPEN_PARALLEL_DIRECT_WRITES | extra;
         if self.options.direct_io {
             flags |= wire::FOPEN_DIRECT_IO;
         }
@@ -447,8 +481,10 @@ where
     async fn close_all(&self) {
         let handles = std::mem::take(&mut *self.handles.write().expect("handle lock"));
         for handle in handles.into_values() {
-            if let Handle::File(file) = handle {
-                let _ = self.release(&file).await;
+            match handle {
+                Handle::File(file) => drop(self.release(&file).await),
+                Handle::Blob(file) => drop(self.release_blob(&file).await),
+                Handle::Directory(_) => {}
             }
         }
     }
@@ -465,7 +501,7 @@ where
                     .create(permissions)
                     .exclusive();
                 let file = self.fs.open(&user, path, options).await.map_err(errno)?;
-                return Ok(self.entry_reply(&file.inode()));
+                return Ok(self.found_entry(&file.inode()));
             }
             0o010_000 => SpecialKind::Fifo,
             0o140_000 => SpecialKind::Socket,
@@ -475,62 +511,38 @@ where
         self.entry(made.map_err(errno)?).await
     }
 
-    async fn set_attributes(
-        &self,
-        request: &Request,
-        inode: InodeId,
-        mut body: Body,
-    ) -> Answer<Bytes> {
-        let valid = body.u32()?;
-        body.skip(4)?;
-        let handle = body.u64()?;
-        let size = body.u64()?;
-        body.skip(8)?;
-        let times = [body.u64()?, body.u64()?];
-        body.skip(8)?;
-        let nanos = [body.u32()?, body.u32()?];
-        body.skip(4)?;
-        let mode = body.u32()?;
-        body.skip(4)?;
-        let (uid, gid) = (body.u32()?, body.u32()?);
+    async fn set_attributes(&self, request: &Request, inode: InodeId, body: Body) -> Answer<Bytes> {
+        let change = wire::Change::read(body)?;
         let user = self.user(request);
-        let has = |bit| valid & bit != 0;
-        if has(wire::SET_SIZE) {
+        if let Some(size) = change.size {
             // A truncation counts from what the service knows.
             self.publish(inode, None).await?;
-            if has(wire::SET_FH) {
+            if let Some(handle) = change.handle {
                 self.file(handle)?.truncate(size).await.map_err(errno)?;
             } else {
                 let path = PathAt::inode(inode);
                 self.fs.truncate(&user, path, size).await.map_err(errno)?;
             }
         }
-        let time = |bit, now, index: usize| {
-            has(bit).then(|| {
-                if has(now) {
-                    SetTime::Now
-                } else {
-                    SetTime::At(wire::join(times[index], nanos[index]))
-                }
-            })
-        };
-        let accessed = time(wire::SET_ATIME, wire::SET_ATIME_NOW, 0);
-        let modified = time(wire::SET_MTIME, wire::SET_MTIME_NOW, 1);
-        if has(wire::SET_MODE | wire::SET_UID | wire::SET_GID)
-            || accessed.is_some()
-            || modified.is_some()
+        if change.mode.is_some()
+            || change.uid.is_some()
+            || change.gid.is_some()
+            || change.accessed.is_some()
+            || change.modified.is_some()
         {
             // A later sync of earlier writes would move the time again.
             self.publish(inode, None).await?;
             let path = PathAt::inode(inode);
-            let changed = self.fs.set_attributes(&user, path, false, |change| {
-                change.mode = has(wire::SET_MODE).then_some(mode & PERMISSION_BITS);
-                change.uid = has(wire::SET_UID).then_some(Uid(uid));
-                change.gid = has(wire::SET_GID).then_some(Gid(gid));
-                change.accessed = accessed;
-                change.modified = modified;
+            let time = |time: Option<i64>| time.map_or(SetTime::Now, SetTime::At);
+            let changed = self.fs.set_attributes(&user, path, false, |request| {
+                request.mode = change.mode.map(|mode| mode & PERMISSION_BITS);
+                request.uid = change.uid;
+                request.gid = change.gid;
+                request.accessed = change.accessed.map(time);
+                request.modified = change.modified.map(time);
             });
             let changed = changed.await.map_err(errno)?;
+            self.directory_changed(&changed);
             return Ok(self.attributes_reply(&changed));
         }
         Ok(self.attributes_reply(&self.attributes(inode).await?))
@@ -595,28 +607,36 @@ where
                 position += 1;
             }
         }
+        let blobs = self
+            .blob_directory(directory.inode, &directory.user)
+            .await?;
+        let blobs = blobs.as_ref();
         let mut listing = directory.listing.lock().await;
         if position == 2 {
             // Also after `rewinddir`, which must show new entries.
             *listing = Listing::default();
         }
         loop {
-            self.seek(&directory, &mut listing, position, plus).await?;
+            self.seek(&directory, blobs, &mut listing, position, plus)
+                .await?;
             let skip = (position - listing.start) as usize;
             let page = listing.entries.get(skip..).unwrap_or_default();
             if page.is_empty() {
                 return Ok(out.freeze());
             }
-            for entry in page {
+            for listed in page {
+                let entry = &listed.entry;
                 let mut head = None;
                 if plus {
-                    head = Some(match &entry.attributes {
-                        Some(inode) => match self.refresh(inode.clone()).await {
-                            Ok(inode) => self.entry_reply(&inode),
-                            Err(_) => Bytes::from_static(&[0; 128]),
-                        },
-                        None => Bytes::from_static(&[0; 128]),
-                    });
+                    let found = match (blobs, &entry.attributes) {
+                        (Some(blobs), _) => self.listed_blob(blobs, directory.inode, listed).await,
+                        (None, Some(inode)) => {
+                            let inode = self.refresh(inode.clone()).await.ok();
+                            inode.map(|inode| self.found_entry(&inode))
+                        }
+                        (None, None) => None,
+                    };
+                    head = Some(found.unwrap_or_else(|| Bytes::from_static(&[0; 128])));
                 }
                 let node = node_id(entry.inode);
                 let next = position + 1;
@@ -629,6 +649,9 @@ where
                     entry.kind,
                     &entry.name,
                 ) {
+                    if let Some(head) = head {
+                        self.unsent(&head);
+                    }
                     return Ok(out.freeze());
                 }
                 position = next;
@@ -640,6 +663,7 @@ where
     async fn seek(
         &self,
         directory: &Directory,
+        blobs: Option<&BlobDirectory<M, S>>,
         listing: &mut Listing,
         position: u64,
         attributes: bool,
@@ -647,12 +671,12 @@ where
         if listing.marks.is_empty() {
             listing.marks.push((2, Bytes::new()));
             listing.start = 2;
-            self.load(directory, listing, attributes).await?;
+            self.load(directory, blobs, listing, attributes).await?;
         }
         if position < listing.start {
             let index = listing.marks.partition_point(|(at, _)| *at <= position);
             listing.start = listing.marks[index.saturating_sub(1)].0;
-            self.load(directory, listing, attributes).await?;
+            self.load(directory, blobs, listing, attributes).await?;
         }
         loop {
             let end = listing.start + listing.entries.len() as u64;
@@ -668,16 +692,17 @@ where
                 return Ok(());
             };
             if listing.marks.last().is_some_and(|(at, _)| *at < end) {
-                listing.marks.push((end, last.name.clone()));
+                listing.marks.push((end, last.entry.name.clone()));
             }
             listing.start = end;
-            self.load(directory, listing, attributes).await?;
+            self.load(directory, blobs, listing, attributes).await?;
         }
     }
 
     async fn load(
         &self,
         directory: &Directory,
+        blobs: Option<&BlobDirectory<M, S>>,
         listing: &mut Listing,
         attributes: bool,
     ) -> Answer<()> {
@@ -687,19 +712,24 @@ where
             .rev()
             .find(|(at, _)| *at == listing.start);
         let after = mark.map(|(_, name)| name.clone()).unwrap_or_default();
+        if let Some(blobs) = blobs {
+            (listing.entries, listing.more) = self.list_blobs(blobs, &after, 256).await?;
+            return Ok(());
+        }
         let path = PathAt::inode(directory.inode);
         let page = self
             .fs
             .list(&directory.user, path, after, 256, attributes)
             .await
             .map_err(errno)?;
-        listing.entries = page.entries;
+        let plain = |entry| Listed { entry, blob: None };
+        listing.entries = page.entries.into_iter().map(plain).collect();
         listing.more = page.more;
         Ok(())
     }
 }
 
-fn access(flags: u32) -> Answer<Access> {
+pub(super) fn access(flags: u32) -> Answer<Access> {
     match flags & O_ACCMODE {
         0 => Ok(Access::Read),
         1 => Ok(Access::Write),

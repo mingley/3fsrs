@@ -15,9 +15,9 @@ use support::{Rng, chains, pattern};
 use threefs_client::fs::{ChainTables, StoredFiles};
 use threefs_client::fuse::{Mount, MountOptions};
 use threefs_client::{FsClient, FsConfig, MemoryStore};
-use threefs_core::{ChainTableId, ChainTableVersion};
+use threefs_core::{ChainTableId, ChainTableVersion, Gid, Uid, UserInfo};
 use threefs_meta::{FixedChains, MetaStore, PartitionedKv, StoreOptions, SystemClock};
-use threefs_proto::services::Layout;
+use threefs_proto::services::{Layout, PathAt};
 
 type Data = Arc<MemoryStore>;
 type Fs = FsClient<MetaStore<PartitionedKv, StoredFiles<Data>>, Data>;
@@ -392,4 +392,268 @@ fn other_users_get_their_own_permissions() {
         (1234, 1234, 0o100_600)
     );
     cluster.unmount(mount);
+}
+
+impl Cluster {
+    fn blob_directory(&self, name: &str) {
+        let root = UserInfo {
+            uid: Uid(0),
+            gid: Gid(0),
+            groups: vec![],
+        };
+        let fs = (self.client)();
+        let made = fs.make_blob_directory(&root, PathAt::root(name.to_owned()), 0o755, None);
+        self.runtime.block_on(made).unwrap();
+    }
+}
+
+fn errno<T>(result: io::Result<T>) -> Option<i32> {
+    result.err().and_then(|error| error.raw_os_error())
+}
+
+const EPERM: Option<i32> = Some(1);
+const EXDEV: Option<i32> = Some(18);
+
+#[test]
+fn programs_use_directories_of_blobs() {
+    let Some(cluster) = Cluster::new("blobs") else {
+        return;
+    };
+    cluster.blob_directory("b");
+    let mount = cluster.mount("m", MountOptions::default());
+    let at = |name: &str| mount.path().join("b").join(name);
+    let shell = |script: &str| {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-ec", script]).current_dir(at(""));
+        assert!(command.status().unwrap().success(), "{script}");
+    };
+    let data = pattern(3_000_000, 1);
+    fs::write(at("f"), &data).unwrap();
+    assert_eq!(fs::read(at("f")).unwrap(), data);
+    let info = fs::metadata(at("f")).unwrap();
+    assert_eq!((info.len(), info.mode()), (3_000_000, 0o100_644));
+    assert!(info.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
+
+    // Nothing shows before the end, except to the one who writes.
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(at("new"))
+        .unwrap();
+    file.write_all(&data[..200_001]).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 200_001);
+    assert_eq!(file.stream_position().unwrap(), 200_001);
+    let mut back = vec![0; 150_000];
+    file.read_exact_at(&mut back, 50_001).unwrap();
+    assert_eq!(back, data[50_001..200_001]);
+    assert_eq!(names(&at("")), ["f"]);
+    drop(file);
+    assert_eq!(names(&at("")), ["f", "new"]);
+    assert_eq!(fs::read(at("new")).unwrap(), data[..200_001]);
+
+    // Overwriting shows at once in this mount, with length and time.
+    fs::write(at("f"), b"short").unwrap();
+    assert_eq!(fs::metadata(at("f")).unwrap().len(), 5);
+    assert_eq!(fs::read(at("f")).unwrap(), b"short");
+    let mut file = File::options().append(true).open(at("f")).unwrap();
+    file.write_all(b" tail").unwrap();
+    file.write_all(b" end").unwrap();
+    assert_eq!(fs::read(at("f")).unwrap_or(b"short".into()), b"short");
+    drop(file);
+    assert_eq!(fs::read(at("f")).unwrap(), b"short tail end");
+    // Each command closes the same open file.
+    shell("(echo a; /bin/echo b; /bin/echo c) > g; echo d >> g");
+    assert_eq!(fs::read(at("g")).unwrap(), b"a\nb\nc\nd\n");
+    shell(
+        "mv g h; cp h i; cmp h i; rm h; touch j; tar cf ../t . ; mkdir ../x; tar xf ../t -C ../x",
+    );
+    assert_eq!(names(&at("")), ["f", "i", "j", "new"]);
+    assert_eq!(names(&at("../x")), ["f", "i", "j", "new"]);
+
+    assert_eq!(errno(fs::rename(at("i"), at("k"))), EXDEV);
+    assert_eq!(errno(fs::rename(at("i"), at("../k"))), EXDEV);
+    assert_eq!(errno(fs::rename(at("../t"), at("k"))), EXDEV);
+    assert_eq!(errno(fs::create_dir(at("k"))), EPERM);
+    assert_eq!(errno(symlink("x", at("k"))), EPERM);
+    assert_eq!(errno(fs::hard_link(at("i"), at("k"))), EPERM);
+    assert_eq!(errno(fs::hard_link(at("i"), at("../k"))), EPERM);
+    let mode = fs::Permissions::from_mode;
+    assert_eq!(errno(fs::set_permissions(at("i"), mode(0o600))), EPERM);
+    fs::set_permissions(at("i"), mode(0o644)).unwrap();
+    let error = File::create_new(at("i")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    let error = File::open(at("none")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let error = fs::remove_dir(at("")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
+
+    // Times, of a published file and of one that is being written.
+    let time = SystemTime::UNIX_EPOCH + Duration::from_micros(1_234_567_890_123_456);
+    fs::write(at("big"), &data).unwrap();
+    let reader = File::open(at("big")).unwrap();
+    let file = File::options().write(true).open(at("big")).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(at("big")).unwrap().modified().unwrap(), time);
+    assert_eq!(fs::read(at("big")).unwrap(), data);
+    let mut back = vec![0; data.len()];
+    reader.read_exact_at(&mut back, 0).unwrap();
+    assert_eq!(back, data);
+    let mut file = File::create(at("k")).unwrap();
+    file.write_all(b"x").unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(at("k")).unwrap().modified().unwrap(), time);
+
+    // Removed while open, also before the first close.
+    fs::remove_file(at("big")).unwrap();
+    assert_eq!(reader.metadata().unwrap().nlink(), 0);
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(at("temporary"))
+        .unwrap();
+    assert!(at("temporary").exists());
+    assert!(File::create_new(at("temporary")).is_err());
+    file.write_all(&data).unwrap();
+    fs::remove_file(at("temporary")).unwrap();
+    file.write_all(b"more").unwrap();
+    file.read_exact_at(&mut back, 0).unwrap();
+    assert_eq!(back, data);
+    drop((file, reader));
+    assert_eq!(names(&at("")), ["f", "i", "j", "k", "new"]);
+
+    for name in names(&at("")) {
+        fs::remove_file(at(&name)).unwrap();
+    }
+    for name in ["x", "t"] {
+        shell(&format!("rm -r ../{name}"));
+    }
+    fs::remove_dir(at("")).unwrap();
+    cluster.unmount(mount);
+}
+
+/// Files that are opened, changed and closed on two mounts, against local ones.
+#[test]
+fn random_blob_files_match_local_ones() {
+    let Some(cluster) = Cluster::new("blob-files") else {
+        return;
+    };
+    cluster.blob_directory("b");
+    let local = cluster.root.join("local");
+    fs::create_dir(&local).unwrap();
+    let mounts = [
+        cluster.mount("a", strict()),
+        cluster.mount(
+            "b",
+            MountOptions {
+                direct_io: true,
+                ..strict()
+            },
+        ),
+    ];
+    let mut rng = Rng(9);
+    for step in 0..300 {
+        let name = format!("n{}", rng.below(4));
+        let paths = [
+            mounts[rng.below(2) as usize].path().join("b"),
+            local.clone(),
+        ];
+        let paths = paths.map(|path| path.join(&name));
+        if rng.below(8) == 0 {
+            let removed = [&paths[0], &paths[1]].map(|path| errno(fs::remove_file(path)));
+            assert_eq!(removed[0], removed[1], "step {step}");
+            continue;
+        }
+        let (append, truncate, new) = (rng.below(4) == 0, rng.below(3) == 0, rng.below(6) == 0);
+        let mut options = File::options();
+        options.read(true).create(true).create_new(new);
+        options
+            .write(true)
+            .append(append)
+            .truncate(truncate && !append);
+        let files = [&paths[0], &paths[1]].map(|path| options.open(path));
+        let [Ok(file), Ok(copy)] = files else {
+            let codes = files.map(errno);
+            assert_eq!(codes[0], codes[1], "step {step}");
+            continue;
+        };
+        for _ in 0..rng.below(8) {
+            let offset = rng.below(300_000);
+            let most = [5000, 150_000][rng.below(2) as usize];
+            let len = rng.below(most) as usize;
+            match rng.below(8) {
+                0 => {
+                    file.set_len(offset).unwrap();
+                    copy.set_len(offset).unwrap();
+                }
+                1 => {
+                    file.sync_all().unwrap();
+                }
+                2 => {
+                    let (a, b) = (file.metadata().unwrap(), copy.metadata().unwrap());
+                    assert_eq!(a.len(), b.len(), "step {step}");
+                }
+                3 | 4 => {
+                    let (mut a, mut b) = (vec![1; len], vec![1; len]);
+                    let n = file.read_at(&mut a, offset).unwrap();
+                    let m = copy.read_at(&mut b, offset).unwrap();
+                    assert!((n, &a[..n]) == (m, &b[..m]), "step {step}");
+                }
+                _ => {
+                    let data = pattern(len, rng.next());
+                    file.write_all_at(&data, offset).unwrap();
+                    copy.write_all_at(&data, offset).unwrap();
+                }
+            }
+        }
+        drop((file, copy));
+        for mount in &mounts {
+            let path = mount.path().join("b");
+            assert_eq!(names(&path), names(&local));
+            let expected = fs::read(&paths[1]).unwrap();
+            assert_eq!(
+                fs::metadata(path.join(&name)).unwrap().len(),
+                expected.len() as u64
+            );
+            assert!(
+                fs::read(path.join(&name)).unwrap() == expected,
+                "step {step}"
+            );
+        }
+    }
+
+    // Rights are those of the directory, as soon as they change here.
+    let directory = mounts[0].path().join("b");
+    fs::write(directory.join("y"), "").unwrap();
+    for (mode, shown) in [(0o500, 0o400), (0o755, 0o644)] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        let info = fs::metadata(directory.join("y")).unwrap();
+        assert_eq!(info.mode() & 0o777, shown);
+    }
+
+    // Someone who has a file open keeps its version, or gets an error.
+    let [a, b] = [&mounts[0], &mounts[1]].map(|mount| mount.path().join("b/x"));
+    fs::write(&a, "old").unwrap();
+    let reader = File::open(&a).unwrap();
+    let late = File::options().append(true).open(&a).unwrap();
+    fs::write(&b, "a new version").unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"a new version");
+    assert_eq!(reader.metadata().unwrap().len(), 3);
+    let mut old = [0; 3];
+    reader.read_exact_at(&mut old, 0).unwrap();
+    assert_eq!(&old, b"old");
+    // Its bytes belong to a version that is no more.
+    (&late).write_all(b"er").unwrap();
+    assert!(late.sync_all().is_err());
+    drop((reader, late));
+    assert_eq!(fs::read(&a).unwrap(), b"a new version");
+    for name in names(&mounts[0].path().join("b")) {
+        fs::remove_file(mounts[1].path().join("b").join(name)).unwrap();
+    }
+    assert_eq!(cluster.data.len(), 0, "chunks were left behind");
+    mounts.into_iter().for_each(|mount| cluster.unmount(mount));
 }

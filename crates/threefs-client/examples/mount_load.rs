@@ -1,10 +1,11 @@
 //! File load on any directory, through system calls only. It runs unchanged
 //! on a mount of 3fsrs, on one of DeepSeek 3FS, and on a local disk.
 //!
-//! `mount_load DIR [THREADS] [SECONDS] [MIB] [--direct]` creates a new
-//! directory in DIR and removes it in the end. Every thread has a file of MIB
-//! MiB, 128 by default. Without `--direct`, reads can come from the page cache
-//! of this machine.
+//! `mount_load DIR [THREADS] [SECONDS] [MIB] [--direct] [--whole]` creates a
+//! new directory in DIR and removes it in the end. Every thread has a file of
+//! MIB MiB, 128 by default. Without `--direct`, reads can come from the page
+//! cache of this machine. With `--whole`, it puts its files into DIR itself and
+//! changes none that exists, for a directory of blobs.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, Result};
@@ -49,6 +50,7 @@ struct Load {
     /// Bytes in the large file of each thread.
     size: u64,
     direct: bool,
+    whole: bool,
 }
 
 impl Load {
@@ -218,7 +220,20 @@ impl Load {
         self.sequential("write 1 MiB", true)?;
         self.sequential("read 1 MiB", false)?;
         self.random("random read 4 KiB", false)?;
-        self.random("random write 4 KiB", true)?;
+        if !self.whole {
+            self.random("random write 4 KiB", true)?;
+        }
+        self.measure(
+            "append 4 KiB",
+            SMALL,
+            Some(self.time),
+            |thread| self.open(&self.dir.join(format!("log-{thread}")), true),
+            |file, buffer, n| {
+                file.write_all_at(buffer.get(SMALL), n * SMALL as u64)?;
+                Ok(true)
+            },
+            |file| file.sync_all(),
+        )?;
         let counts = self.measure(
             "create file of 4 KiB",
             SMALL,
@@ -241,24 +256,39 @@ impl Load {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: mount_load DIR [THREADS] [SECONDS] [MIB] [--direct]";
+    const USAGE: &str = "usage: mount_load DIR [THREADS] [SECONDS] [MIB] [--direct] [--whole]";
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     let direct = args.iter().any(|arg| arg == "--direct");
-    args.retain(|arg| arg != "--direct");
+    let whole = args.iter().any(|arg| arg == "--whole");
+    args.retain(|arg| arg != "--direct" && arg != "--whole");
     let number = |at: usize, default| args.get(at).map_or(default, |n| n.parse().expect(USAGE));
     let (threads, seconds, mib) = (number(1, 16), number(2, 3), number(3, 128));
     assert!(threads > 0 && seconds > 0 && mib > 0, "{USAGE}");
+    let mut dir = PathBuf::from(args.first().expect(USAGE));
+    if !whole {
+        dir.push(format!("load-{}", std::process::id()));
+    }
     let load = Load {
-        dir: Path::new(args.first().expect(USAGE)).join(format!("load-{}", std::process::id())),
+        dir,
         threads,
         time: Duration::from_secs(seconds),
         size: mib << 20,
         direct,
+        whole,
     };
-    fs::create_dir(&load.dir)?;
+    if !whole {
+        fs::create_dir(&load.dir)?;
+    }
     let kind = if direct { ", direct" } else { "" };
     println!("{threads} threads{kind}");
     let result = load.run();
-    fs::remove_dir_all(&load.dir)?;
+    if whole {
+        for thread in 0..threads {
+            fs::remove_file(load.data(thread))?;
+            fs::remove_file(load.dir.join(format!("log-{thread}")))?;
+        }
+    } else {
+        fs::remove_dir_all(&load.dir)?;
+    }
     result
 }

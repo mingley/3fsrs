@@ -330,6 +330,8 @@ tasks, 4 KiB, three runs):
 The gain is only 10 to 30 percent here, because the disk limits both. What this
 is for is not measured: many storage servers behind one metadata primary.
 
+[Mounts](FILE_CLIENT.md#directories-of-blobs-in-a-mount) show these directories too.
+
 ## No cache directory for metadata
 
 DeepSeek's service coordinates caches that its servers keep in front of
@@ -357,4 +359,3 @@ Reports of open files are kept by the primary.
   `threefs meta serve` has no storage, so the data stays there, and lengths that
   must come from storage fail with `Unavailable`.
 - The server trusts the identity in each request.
-- Directories of blobs cannot be used through a mount yet.

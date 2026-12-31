@@ -63,6 +63,13 @@ pub struct Blob {
 }
 
 impl Blob {
+    /// Whether both have the same content for the same reason. Their times can
+    /// differ.
+    #[must_use]
+    pub fn same_data(&self, other: &Self) -> bool {
+        self.stamp == other.stamp
+    }
+
     /// Bytes of data that the head can hold.
     fn inline(&self) -> u64 {
         u64::from(self.chunk) - HEAD_BYTES as u64
@@ -230,9 +237,31 @@ struct Seen {
 
 /// A directory whose inode [holds blobs](Inode::holds_blobs), as one user.
 /// Rights come from the directory alone, and are checked by this client.
+/// Clones share what they know about it.
 pub struct BlobDirectory<M, S> {
-    fs: FsClient<M, S>,
+    shared: Arc<Shared<M, S>>,
     user: UserInfo,
+}
+
+impl<M, S> Clone for BlobDirectory<M, S> {
+    fn clone(&self) -> Self {
+        self.for_user(&self.user)
+    }
+}
+
+impl<M, S> BlobDirectory<M, S> {
+    /// The same directory with the rights of someone else.
+    #[must_use]
+    pub fn for_user(&self, user: &UserInfo) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            user: user.clone(),
+        }
+    }
+}
+
+struct Shared<M, S> {
+    fs: FsClient<M, S>,
     id: InodeId,
     chunk: u32,
     chains: Vec<ChainId>,
@@ -266,30 +295,40 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
         }
         Ok(BlobDirectory {
             user: user.clone(),
-            id: inode.id,
-            chunk: layout.chunk_size,
-            chains: stripe(layout, &self.0.tables).await?,
-            stamper: Stamper::new(self.0.client, system_clock()),
-            seen: Mutex::new(Seen {
-                inode,
-                at: Instant::now(),
+            shared: Arc::new(Shared {
+                id: inode.id,
+                chunk: layout.chunk_size,
+                chains: stripe(layout, &self.0.tables).await?,
+                stamper: Stamper::new(self.0.client, system_clock()),
+                seen: Mutex::new(Seen {
+                    inode,
+                    at: Instant::now(),
+                }),
+                fs: self.clone(),
             }),
-            fs: self.clone(),
         })
     }
 }
 
 impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
     fn store(&self) -> &Arc<S> {
-        &self.fs.0.store
+        &self.shared.fs.0.store
     }
 
     fn limit(&self) -> usize {
-        self.fs.0.config.concurrency
+        self.shared.fs.0.config.concurrency
     }
 
-    fn inode(&self) -> Inode {
-        self.seen.lock().expect("directory lock").inode.clone()
+    /// The directory as seen at most half a minute ago, or a moment ago after
+    /// [`Self::notice`].
+    #[must_use]
+    pub fn inode(&self) -> Inode {
+        self.shared
+            .seen
+            .lock()
+            .expect("directory lock")
+            .inode
+            .clone()
     }
 
     /// A number for `stat`. It depends on the directory and the name alone, and
@@ -297,20 +336,49 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
     /// with a probability of 1 in 2^63.
     #[must_use]
     pub fn inode_number(&self, name: &[u8]) -> u64 {
-        blob_number(self.id.get(), name)
+        blob_number(self.shared.id.get(), name)
+    }
+
+    /// Like [`Self::inode_number`], and different for each version of the data.
+    #[must_use]
+    pub fn version_number(&self, name: &[u8], blob: &Blob) -> u64 {
+        self.number_of(name, blob.stamp)
+    }
+
+    fn number_of(&self, name: &[u8], stamp: Stamp) -> u64 {
+        blob_number(self.shared.id.get(), &[&stamp.0, name].concat())
+    }
+
+    /// Use a newer state of the directory than the last one.
+    pub fn notice(&self, inode: Inode) {
+        let at = Instant::now();
+        *self.shared.seen.lock().expect("directory lock") = Seen { inode, at };
     }
 
     /// Look at the directory again if the last time is too long ago.
     async fn check(&self, access: &[Access]) -> Result<()> {
-        let old = self.seen.lock().expect("directory lock").at.elapsed() > CONFIRM;
+        let old = self
+            .shared
+            .seen
+            .lock()
+            .expect("directory lock")
+            .at
+            .elapsed()
+            > CONFIRM;
         if old {
             let at = Instant::now();
-            let found = self.fs.stat_inodes(vec![self.id]).await?.pop().flatten();
+            let found = self
+                .shared
+                .fs
+                .stat_inodes(vec![self.shared.id])
+                .await?
+                .pop()
+                .flatten();
             let inode = found.filter(|inode| inode.links > 0);
             let inode = inode.ok_or_else(|| {
                 ThreeFsError::new(StatusCode::NotFound, "the directory was removed")
             })?;
-            *self.seen.lock().expect("directory lock") = Seen { inode, at };
+            *self.shared.seen.lock().expect("directory lock") = Seen { inode, at };
         }
         let inode = self.inode();
         for &access in access {
@@ -326,15 +394,20 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
     }
 
     fn head(&self, name: &[u8]) -> (ChainId, ChunkId) {
-        let slot = blob_slot(self.id.get(), name, self.chains.len());
-        let id = [&head_prefix(self.id)[..], name].concat();
-        (self.chains[slot], ChunkId::new(id))
+        let slot = blob_slot(self.shared.id.get(), name, self.shared.chains.len());
+        let id = [&head_prefix(self.shared.id)[..], name].concat();
+        (self.shared.chains[slot], ChunkId::new(id))
     }
 
     fn part(&self, stamp: Stamp, index: u32) -> (ChainId, ChunkId) {
-        let slot = part_slot(&stamp.0, index, self.chains.len());
-        let id = [&part_prefix(self.id)[..], &stamp.0, &index.to_be_bytes()].concat();
-        (self.chains[slot], ChunkId::new(id))
+        let slot = part_slot(&stamp.0, index, self.shared.chains.len());
+        let id = [
+            &part_prefix(self.shared.id)[..],
+            &stamp.0,
+            &index.to_be_bytes(),
+        ]
+        .concat();
+        (self.shared.chains[slot], ChunkId::new(id))
     }
 
     async fn read_heads(&self, names: &[Bytes], len: usize) -> Vec<Result<Option<Versioned>>> {
@@ -358,6 +431,12 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
         found.map(|found| Blob::decode(&found)).transpose()
     }
 
+    /// Like [`Self::stat`] for someone who found the blob before.
+    pub async fn look(&self, name: &[u8]) -> Result<Option<Blob>> {
+        self.check(&[]).await?;
+        self.find(name).await
+    }
+
     /// `None` if there is no such blob.
     pub async fn stat(&self, name: &[u8]) -> Result<Option<Blob>> {
         check_name(name)?;
@@ -366,11 +445,11 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
     }
 
     /// Open the present version for reading.
-    pub async fn open(&self, name: &[u8]) -> Result<BlobReader<'_, M, S>> {
+    pub async fn open(&self, name: &[u8]) -> Result<BlobReader<M, S>> {
         check_name(name)?;
         self.check(&[Access::Execute, Access::Read]).await?;
         let name = Bytes::copy_from_slice(name);
-        let len = FIRST_READ.min(self.chunk as usize);
+        let len = FIRST_READ.min(self.shared.chunk as usize);
         let found = self.read_heads(std::slice::from_ref(&name), len).await;
         let found = found.into_iter().next().expect("one read")?;
         let found = found
@@ -378,44 +457,118 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
         Ok(BlobReader {
             blob: Blob::decode(&found)?,
             first: found.data.slice(HEAD_BYTES..),
-            directory: self,
+            directory: self.clone(),
             name,
         })
     }
 
     /// Start a new blob or a new version. Nobody sees it before the commit.
-    pub async fn begin(&self, name: &[u8], mode: PutMode) -> Result<BlobWriter<'_, M, S>> {
+    pub async fn begin(&self, name: &[u8], mode: PutMode) -> Result<BlobWriter<M, S>> {
         check_name(name)?;
         self.check(&[Access::Execute, Access::Write]).await?;
         if mode == PutMode::Create && self.find(name).await?.is_some() {
             return Err(exists());
         }
-        Ok(BlobWriter {
-            directory: self,
+        Ok(self.writer(name, mode))
+    }
+
+    fn writer(&self, name: &[u8], mode: PutMode) -> BlobWriter<M, S> {
+        BlobWriter {
+            directory: self.clone(),
             name: Bytes::copy_from_slice(name),
             mode,
-            stamp: self.stamper.next(),
-            started: self.stamper.start(),
+            base: None,
+            stamp: self.shared.stamper.next(),
+            started: self.shared.stamper.start(),
             first: BytesMut::new(),
             parts: BTreeMap::new(),
+            tail: None,
             length: 0,
-        })
+            modified: None,
+            failed: false,
+        }
+    }
+
+    /// Start a new version with the first `limit` bytes of the one that
+    /// `reader` has open. They are copied. The commit fails with
+    /// `VersionMismatch` if someone else replaces that version first. If
+    /// someone removes it, the commit succeeds and the new version is gone
+    /// too, like a file that is removed while it is open.
+    pub async fn revise(&self, reader: &BlobReader<M, S>, limit: u64) -> Result<BlobWriter<M, S>> {
+        self.check(&[Access::Execute, Access::Write]).await?;
+        let mut writer = self.writer(&reader.name, PutMode::Replace);
+        writer.base = Some(reader.blob.clone());
+        let end = limit.min(reader.blob.length);
+        // Whole parts, except in front of the first one.
+        let step = u64::from(self.shared.chunk) * self.limit() as u64;
+        let mut copied = async || {
+            while writer.length < end {
+                let len = step - (writer.length + HEAD_BYTES as u64) % step;
+                let len = len.min(end - writer.length) as usize;
+                let data = reader.read_at(writer.length, len).await?;
+                writer.write_at(writer.length, data).await?;
+            }
+            Ok(())
+        };
+        if let Err(error) = copied().await {
+            let _ = writer.abort().await;
+            return Err(error);
+        }
+        Ok(writer)
+    }
+
+    /// A reader for a version that this client has just written.
+    #[must_use]
+    pub fn reader(&self, name: &[u8], blob: Blob) -> BlobReader<M, S> {
+        BlobReader {
+            directory: self.clone(),
+            name: Bytes::copy_from_slice(name),
+            blob,
+            first: Bytes::new(),
+        }
+    }
+
+    /// Change the time of the present version without writing its data again.
+    pub async fn set_modified(&self, name: &[u8], modified: i64) -> Result<Blob> {
+        check_name(name)?;
+        self.check(&[Access::Execute, Access::Write]).await?;
+        let (chain, id) = self.head(name);
+        let names = [Bytes::copy_from_slice(name)];
+        for _ in 0..ATTEMPTS {
+            let found = self.read_heads(&names, self.shared.chunk as usize).await;
+            let found = found.into_iter().next().expect("one read")?;
+            let found = found.ok_or_else(|| {
+                ThreeFsError::new(StatusCode::NotFound, "no such file in storage")
+            })?;
+            let mut blob = Blob::decode(&found)?;
+            blob.modified = modified;
+            let value = blob.encode(&found.data[HEAD_BYTES..]);
+            let expect = Expect::Version(blob.version);
+            let put = self.store().put(chain, id.clone(), value, expect).await?;
+            match put {
+                Decision::Applied(version) => {
+                    blob.version = version;
+                    return Ok(blob);
+                }
+                // An earlier attempt inside the store may have been this one.
+                Decision::Conflict => {
+                    if let Some(present) = self.find(name).await?
+                        && present.stamp == blob.stamp
+                        && present.modified == modified
+                    {
+                        return Ok(present);
+                    }
+                }
+            }
+        }
+        Err(busy())
     }
 
     /// Store a whole blob.
     pub async fn put(&self, name: &[u8], data: Bytes, mode: PutMode) -> Result<Blob> {
         check_name(name)?;
         self.check(&[Access::Execute, Access::Write]).await?;
-        let mut writer = BlobWriter {
-            directory: self,
-            name: Bytes::copy_from_slice(name),
-            mode,
-            stamp: self.stamper.next(),
-            started: self.stamper.start(),
-            first: BytesMut::new(),
-            parts: BTreeMap::new(),
-            length: 0,
-        };
+        let mut writer = self.writer(name, mode);
         if let Err(error) = writer.write_at(0, data).await {
             let _ = writer.abort().await;
             return Err(error);
@@ -462,11 +615,11 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
     pub async fn list(&self, after: &[u8], limit: usize) -> Result<BlobPage> {
         self.check(&[Access::Read]).await?;
         let limit = limit.clamp(1, PAGE);
-        let chains = distinct(&self.chains);
+        let chains = distinct(&self.shared.chains);
         // Names spread evenly, so each chain has its share of the page. A
         // little more makes up for chance.
         let share = (limit / chains.len() + 8).min(limit + 1);
-        let prefix = head_prefix(self.id);
+        let prefix = head_prefix(self.shared.id);
         let start = (!after.is_empty()).then(|| ChunkId::new([&prefix[..], after].concat()));
         let mut tasks: Vec<Task<'_, _>> = Vec::new();
         for &chain in &chains {
@@ -525,10 +678,14 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobDirectory<M, S> {
 
     async fn sweep_after(&self, grace: Duration) -> Result<u64> {
         self.check(&[Access::Execute, Access::ReadWrite]).await?;
-        let before = self.stamper.now().saturating_sub(grace.as_micros() as u64);
-        let prefix = part_prefix(self.id);
+        let before = self
+            .shared
+            .stamper
+            .now()
+            .saturating_sub(grace.as_micros() as u64);
+        let prefix = part_prefix(self.shared.id);
         let mut old = BTreeMap::<Stamp, Vec<_>>::new();
-        for chain in distinct(&self.chains) {
+        for chain in distinct(&self.shared.chains) {
             let mut after = None;
             loop {
                 let ids = self
@@ -580,14 +737,14 @@ fn busy() -> ThreeFsError {
 
 /// One version of a blob. After it was replaced or removed, reads beyond the
 /// first chunk fail with `VersionMismatch`.
-pub struct BlobReader<'a, M, S> {
-    directory: &'a BlobDirectory<M, S>,
+pub struct BlobReader<M, S> {
+    directory: BlobDirectory<M, S>,
     name: Bytes,
     blob: Blob,
     first: Bytes,
 }
 
-impl<M: MetaService + Send, S: FileStore + 'static> BlobReader<'_, M, S> {
+impl<M: MetaService + Send, S: FileStore + 'static> BlobReader<M, S> {
     #[must_use]
     pub fn blob(&self) -> &Blob {
         &self.blob
@@ -595,7 +752,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobReader<'_, M, S> {
 
     /// Read up to `len` bytes. A shorter result ends at the end of the blob.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        let (blob, directory) = (&self.blob, self.directory);
+        let (blob, directory) = (&self.blob, &self.directory);
         let end = blob.length.min(offset.saturating_add(len as u64));
         if offset >= end {
             return Ok(Bytes::new());
@@ -630,17 +787,36 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobReader<'_, M, S> {
         let found = fetch(&**directory.store(), directory.limit(), &reads).await;
         let mut data = BytesMut::with_capacity((end - offset) as usize);
         for (index, (read, found)) in reads.iter().zip(found).enumerate() {
-            let whole = found?.filter(|found| {
+            let whole = found?.ok_or(None).and_then(|found| {
                 let same = index > 0 || offset >= inline || found.version == blob.version;
-                same && found.data.len() == read.range.len as usize
-            });
-            let Some(found) = whole else {
-                let present = directory.find(&self.name).await?;
-                return Err(if present.as_ref() == Some(blob) {
-                    corrupt("part of a blob is missing")
+                if same && found.data.len() == read.range.len as usize {
+                    Ok(found)
                 } else {
-                    moved_on()
-                });
+                    Err(Some(found))
+                }
+            });
+            let found = match whole {
+                Ok(found) => found,
+                Err(found) => {
+                    let present = directory.find(&self.name).await?;
+                    let present = present.filter(|present| present.stamp == blob.stamp);
+                    let present = present.ok_or_else(moved_on)?;
+                    // A new time gives the head another version with the same data.
+                    found
+                        .filter(|found| {
+                            index == 0
+                                && offset < inline
+                                && found.version == present.version
+                                && found.data.len() == read.range.len as usize
+                        })
+                        .ok_or_else(|| {
+                            if present.version == blob.version {
+                                corrupt("part of a blob is missing")
+                            } else {
+                                moved_on()
+                            }
+                        })?
+                }
             };
             if reads.len() == 1 {
                 return Ok(found.data);
@@ -654,22 +830,41 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobReader<'_, M, S> {
 /// A blob in the making. Writes can come in any order. One that is dropped
 /// without [`Self::commit`] or [`Self::abort`] leaves its parts for
 /// [`BlobDirectory::sweep`].
-pub struct BlobWriter<'a, M, S> {
-    directory: &'a BlobDirectory<M, S>,
+pub struct BlobWriter<M, S> {
+    directory: BlobDirectory<M, S>,
     name: Bytes,
     mode: PutMode,
+    /// The version whose data this one continues.
+    base: Option<Blob>,
     stamp: Stamp,
     started: Started,
     /// Contents of the head.
     first: BytesMut,
     /// The length of each part that exists.
     parts: BTreeMap<u32, u32>,
+    /// The end of the last write, until its part is full.
+    tail: Option<Tail>,
     length: u64,
+    modified: Option<i64>,
+    failed: bool,
 }
 
-impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
+/// Bytes of one part that storage does not have yet.
+struct Tail {
+    index: u32,
+    start: u32,
+    data: BytesMut,
+}
+
+impl Tail {
+    fn end(&self) -> u32 {
+        self.start + self.data.len() as u32
+    }
+}
+
+impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<M, S> {
     fn inline(&self) -> u64 {
-        u64::from(self.directory.chunk) - HEAD_BYTES as u64
+        u64::from(self.directory.shared.chunk) - HEAD_BYTES as u64
     }
 
     #[must_use]
@@ -677,20 +872,46 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
         self.length
     }
 
-    /// After an error, the same bytes have to be written again before a commit.
-    pub async fn write_at(&mut self, offset: u64, mut data: Bytes) -> Result<()> {
+    /// See [`BlobDirectory::version_number`].
+    #[must_use]
+    pub fn version_number(&self) -> u64 {
+        self.directory.number_of(&self.name, self.stamp)
+    }
+
+    /// The time that the blob will show, in place of that of the commit. A
+    /// later write or change of the length withdraws it.
+    pub fn set_modified(&mut self, modified: i64) {
+        self.modified = Some(modified);
+    }
+
+    /// The time that the blob would show if it were published now.
+    #[must_use]
+    pub fn modified(&self) -> i64 {
+        self.modified.unwrap_or_else(now)
+    }
+
+    /// Consecutive small writes are collected until they fill a chunk, so an
+    /// error can also be that of an earlier write. After one, a commit fails.
+    pub async fn write_at(&mut self, offset: u64, data: Bytes) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
-        let directory = self.directory;
-        let (inline, chunk) = (self.inline(), u64::from(directory.chunk));
+        let limit = u64::from(self.directory.shared.chunk) * u64::from(u32::MAX);
         let end = offset.saturating_add(data.len() as u64);
-        if end > chunk * u64::from(u32::MAX) {
+        if end > limit {
             return Err(ThreeFsError::new(
                 StatusCode::FileTooLarge,
                 "a blob cannot be this large",
             ));
         }
+        self.modified = None;
+        self.store(offset, data).await?;
+        self.length = self.length.max(end);
+        Ok(())
+    }
+
+    async fn store(&mut self, offset: u64, mut data: Bytes) -> Result<()> {
+        let (inline, chunk) = (self.inline(), self.directory.shared.chunk);
         let mut at = offset;
         if at < inline {
             let part = data.split_to((inline - at).min(data.len() as u64) as usize);
@@ -701,33 +922,104 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
             self.first[from..to].copy_from_slice(&part);
             at = to as u64;
         }
-        let mut tasks: Vec<Task<'_, Result<()>>> = Vec::new();
-        let mut written = Vec::new();
+        let mut whole = Vec::new();
         while !data.is_empty() {
-            let index = ((at - inline) / chunk) as u32;
-            let within = (at - inline) % chunk;
-            let part = data.split_to((chunk - within).min(data.len() as u64) as usize);
+            let index = ((at - inline) / u64::from(chunk)) as u32;
+            let start = ((at - inline) % u64::from(chunk)) as u32;
+            let part = data.split_to(((chunk - start) as usize).min(data.len()));
             at += part.len() as u64;
-            written.push((index, within as u32 + part.len() as u32));
-            let (chain, id) = directory.part(self.stamp, index);
-            let store = directory.store();
-            tasks.push(Box::pin(store.write(chain, id, within as u32, part)));
+            match &mut self.tail {
+                Some(tail) if tail.index == index && tail.end() == start => {
+                    tail.data.extend_from_slice(&part);
+                }
+                _ if part.len() == chunk as usize => {
+                    // It replaces all that was there.
+                    self.tail.take_if(|tail| tail.index == index);
+                    whole.push((index, 0, part));
+                    continue;
+                }
+                _ => {
+                    // What it overlaps has to be there first.
+                    self.flush().await?;
+                    let mut data = BytesMut::with_capacity((chunk - start) as usize);
+                    data.extend_from_slice(&part);
+                    self.tail = Some(Tail { index, start, data });
+                }
+            }
+            if let Some(tail) = self.tail.take_if(|tail| tail.end() == chunk) {
+                whole.push((tail.index, tail.start, tail.data.freeze()));
+            }
         }
+        self.send(whole).await
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        let tail = self.tail.take();
+        let tail = tail.map(|tail| (tail.index, tail.start, tail.data.freeze()));
+        self.send(tail.into_iter().collect()).await
+    }
+
+    async fn send(&mut self, data: Vec<(u32, u32, Bytes)>) -> Result<()> {
         // Even a failed write may have made the part.
-        for (index, end) in written {
-            let length = self.parts.entry(index).or_default();
-            *length = end.max(*length);
+        for (index, start, data) in &data {
+            let length = self.parts.entry(*index).or_default();
+            *length = (*length).max(start + data.len() as u32);
         }
-        for result in join_all(directory.limit(), tasks).await {
-            result?;
+        let directory = &self.directory;
+        let tasks = data.into_iter().map(|(index, start, data)| {
+            let (chain, id) = directory.part(self.stamp, index);
+            Box::pin(directory.store().write(chain, id, start, data)) as Task<'_, Result<()>>
+        });
+        let results = join_all(directory.limit(), tasks.collect()).await;
+        let result = results.into_iter().collect();
+        self.failed |= Result::is_err(&result);
+        result
+    }
+
+    /// What was written so far. A shorter result ends at the end of the blob.
+    pub async fn read_at(&mut self, offset: u64, len: usize) -> Result<Bytes> {
+        self.flush().await?;
+        let (inline, chunk) = (self.inline(), u64::from(self.directory.shared.chunk));
+        let end = self.length.min(offset.saturating_add(len as u64));
+        let mut out = BytesMut::zeroed(end.saturating_sub(offset) as usize);
+        if offset < inline.min(end) {
+            let to = end.min(self.first.len() as u64) as usize;
+            let data = self.first.get(offset as usize..to).unwrap_or_default();
+            out[..data.len()].copy_from_slice(data);
         }
-        self.length = self.length.max(end);
-        Ok(())
+        let (mut reads, mut places) = (Vec::new(), Vec::new());
+        let mut at = offset.max(inline);
+        while at < end {
+            let index = ((at - inline) / chunk) as u32;
+            let start = (at - inline) % chunk;
+            let len = (chunk - start).min(end - at);
+            if self.parts.contains_key(&index) {
+                let (chain, id) = self.directory.part(self.stamp, index);
+                let range = ReadRange {
+                    id,
+                    offset: start as u32,
+                    len: len as u32,
+                };
+                reads.push(Fetch { chain, range });
+                places.push((at - offset) as usize);
+            }
+            at += len;
+        }
+        let directory = &self.directory;
+        let found = fetch(&**directory.store(), directory.limit(), &reads).await;
+        for (place, found) in places.into_iter().zip(found) {
+            // A gap at the end of a part has no bytes there yet.
+            let data = found?.map(|found| found.data).unwrap_or_default();
+            out[place..place + data.len()].copy_from_slice(&data);
+        }
+        Ok(out.freeze())
     }
 
     /// Cut the blob, or extend it with zeros.
     pub async fn set_length(&mut self, length: u64) -> Result<()> {
-        let (inline, chunk) = (self.inline(), u64::from(self.directory.chunk));
+        let (inline, chunk) = (self.inline(), u64::from(self.directory.shared.chunk));
+        self.flush().await?;
+        self.modified = None;
         if length < self.length {
             self.first
                 .truncate(length.min(self.first.len() as u64) as usize);
@@ -736,7 +1028,9 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
                 let keep = length.saturating_sub(start).min((*size).into()) as u32;
                 if keep < *size {
                     let (chain, id) = self.directory.part(self.stamp, index);
-                    self.directory.store().resize(chain, id, keep).await?;
+                    let resized = self.directory.store().resize(chain, id, keep).await;
+                    self.failed |= resized.is_err();
+                    resized?;
                     *size = keep;
                 }
             }
@@ -753,7 +1047,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
     /// Give every part its full length, so that a reader can tell a hole from
     /// a loss. Parts behind the end are not needed.
     async fn fill(&mut self, blob: &Blob) -> Result<()> {
-        let (inline, chunk) = (self.inline(), u64::from(self.directory.chunk));
+        let (inline, chunk) = (self.inline(), u64::from(self.directory.shared.chunk));
         let mut tasks: Vec<Task<'_, Result<()>>> = Vec::new();
         for index in 0..blob.parts() {
             let start = inline + u64::from(index) * chunk;
@@ -778,7 +1072,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
     pub async fn abort(self) -> Result<()> {
         let parts = self.parts.keys();
         let chunks = parts.map(|&index| self.directory.part(self.stamp, index));
-        let directory = self.directory;
+        let directory = &self.directory;
         discard(&**directory.store(), directory.limit(), chunks.collect()).await
     }
 
@@ -790,9 +1084,9 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
     pub async fn commit(mut self) -> Result<Blob> {
         let mut blob = Blob {
             length: self.length,
-            modified: now(),
+            modified: self.modified(),
             stamp: self.stamp,
-            chunk: self.directory.chunk,
+            chunk: self.directory.shared.chunk,
             version: ChunkVer(0),
         };
         let prepared = self.prepare(&blob).await;
@@ -810,6 +1104,17 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
                 PutMode::Create => None,
                 PutMode::Replace => self.directory.find(&self.name).await?,
             };
+            if let Some(base) = &self.base
+                && old.as_ref().is_none_or(|old| old.stamp != base.stamp)
+                && !self.published().await?
+            {
+                let _ = self.abort().await;
+                return if old.is_some() {
+                    Err(moved_on())
+                } else {
+                    Ok(blob)
+                };
+            }
             let expect = old
                 .as_ref()
                 .map_or(Expect::Absent, |old| Expect::Version(old.version));
@@ -839,11 +1144,17 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
                 }
                 // Someone changed the old version after this commit began.
                 // That is the same as if they had changed the new one.
-                Ok(Decision::Conflict) if old.is_some() => {
-                    let _ = self.abort().await;
-                    return Ok(blob);
+                Ok(Decision::Conflict) => {
+                    let Some(old) = old.filter(|_| self.base.is_none()) else {
+                        continue;
+                    };
+                    // Only its time can change without a replacement.
+                    let present = self.directory.find(&self.name).await?;
+                    if present.is_none_or(|present| present.stamp != old.stamp) {
+                        let _ = self.abort().await;
+                        return Ok(blob);
+                    }
                 }
-                Ok(Decision::Conflict) => {}
                 Err(error) => {
                     return match self.directory.find(&self.name).await {
                         Ok(Some(found)) if found.stamp == self.stamp => {
@@ -868,8 +1179,20 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<'_, M, S> {
     }
 
     async fn prepare(&mut self, blob: &Blob) -> Result<()> {
+        self.flush().await?;
+        if self.failed {
+            return Err(ThreeFsError::new(
+                StatusCode::Unavailable,
+                "an earlier write of this blob failed",
+            ));
+        }
         self.fill(blob).await?;
-        if self.directory.stamper.is_late(self.started, ORPHAN_GRACE) {
+        if self
+            .directory
+            .shared
+            .stamper
+            .is_late(self.started, ORPHAN_GRACE)
+        {
             return Err(ThreeFsError::new(
                 StatusCode::TimedOut,
                 "writing the blob took too long",
@@ -929,10 +1252,10 @@ mod tests {
         let mut writer = directory.begin(b"lost", PutMode::Create).await.unwrap();
         writer.write_at(0, data.clone()).await.unwrap();
         drop(writer);
-        assert_eq!(store.len(), live + 5);
+        assert_eq!(store.len(), live + 4);
         tokio::time::sleep(Duration::from_millis(2)).await;
         assert_eq!(directory.sweep().await.unwrap(), 0);
-        assert_eq!(directory.sweep_after(Duration::ZERO).await.unwrap(), 5);
+        assert_eq!(directory.sweep_after(Duration::ZERO).await.unwrap(), 4);
         assert_eq!(store.len(), live);
         let reader = directory.open(b"whole").await.unwrap();
         assert_eq!(reader.read_at(0, 9999).await.unwrap(), data);
@@ -941,7 +1264,7 @@ mod tests {
         directory.remove(b"whole").await.unwrap();
         fs.remove(&user, path(), RemoveKind::Any).await.unwrap();
         let long_ago = Instant::now().checked_sub(CONFIRM * 2).unwrap();
-        directory.seen.lock().unwrap().at = long_ago;
+        directory.shared.seen.lock().unwrap().at = long_ago;
         let late = directory.put(b"late", data, PutMode::Create).await;
         assert_eq!(late.unwrap_err().code(), StatusCode::NotFound);
         assert_eq!(store.len(), 0);
