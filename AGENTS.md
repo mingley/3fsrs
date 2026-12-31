@@ -46,5 +46,6 @@ runtime code.
   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   cargo test --workspace --all-targets --all-features --locked
   ```
-- Work on a topic branch and open a reviewable PR for milestone work. Only the
-  initial Phase 0 bootstrap is committed directly to `main`.
+- Push finished, verified work directly to `main`. Do not open pull requests.
+  Rebase onto the latest `main` first, rerun the checks above, and never
+  force-push it.
