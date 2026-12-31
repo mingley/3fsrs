@@ -1,0 +1,27 @@
+# A design experiment, outside the workspace because it needs `unsafe` for
+# io_uring. No 3fsrs crate depends on it.
+[package]
+name = "cold-read"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+io-uring = "0.7.17"
+libc = "0.2"
+rustix = "1"
+threefs-core = { path = "../../crates/threefs-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace]

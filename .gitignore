@@ -5,3 +5,4 @@
 .DS_Store
 /bench/upstream/target/
 /bench/isal/target/
+/bench/cold_read/target/
