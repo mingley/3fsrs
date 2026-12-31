@@ -193,6 +193,9 @@ pub enum InodeData {
     Directory(DirectoryData),
     Symlink(Bytes),
     Special(SpecialKind),
+    /// A directory whose files are known to storage only. It has no entries
+    /// here, its layout is complete, and its lock is never taken.
+    Blobs(DirectoryData),
 }
 
 impl Body for InodeData {
@@ -214,6 +217,10 @@ impl Body for InodeData {
                 3_u8.write(out)?;
                 kind.write(out)
             }
+            Self::Blobs(directory) => {
+                4_u8.write(out)?;
+                directory.write(out)
+            }
         }
     }
 
@@ -223,6 +230,7 @@ impl Body for InodeData {
             1 => Self::Directory(Body::read(input)?),
             2 => Self::Symlink(Body::read(input)?),
             3 => Self::Special(Body::read(input)?),
+            4 => Self::Blobs(Body::read(input)?),
             _ => return Err(invalid("unknown inode type")),
         })
     }
@@ -255,7 +263,7 @@ impl Inode {
     pub const fn kind(&self) -> EntryKind {
         match self.data {
             InodeData::File(_) => EntryKind::File,
-            InodeData::Directory(_) => EntryKind::Directory,
+            InodeData::Directory(_) | InodeData::Blobs(_) => EntryKind::Directory,
             InodeData::Symlink(_) => EntryKind::Symlink,
             InodeData::Special(SpecialKind::Fifo) => EntryKind::Fifo,
             InodeData::Special(SpecialKind::Socket) => EntryKind::Socket,
@@ -265,7 +273,7 @@ impl Inode {
     pub fn file(&self) -> Result<&FileData> {
         match &self.data {
             InodeData::File(file) => Ok(file),
-            InodeData::Directory(_) => Err(is_directory()),
+            InodeData::Directory(_) | InodeData::Blobs(_) => Err(is_directory()),
             _ => Err(not_file()),
         }
     }
@@ -273,21 +281,26 @@ impl Inode {
     pub fn file_mut(&mut self) -> Result<&mut FileData> {
         match &mut self.data {
             InodeData::File(file) => Ok(file),
-            InodeData::Directory(_) => Err(is_directory()),
+            InodeData::Directory(_) | InodeData::Blobs(_) => Err(is_directory()),
             _ => Err(not_file()),
         }
     }
 
+    #[must_use]
+    pub const fn holds_blobs(&self) -> bool {
+        matches!(self.data, InodeData::Blobs(_))
+    }
+
     pub fn directory(&self) -> Result<&DirectoryData> {
         match &self.data {
-            InodeData::Directory(directory) => Ok(directory),
+            InodeData::Directory(directory) | InodeData::Blobs(directory) => Ok(directory),
             _ => Err(not_directory()),
         }
     }
 
     pub fn directory_mut(&mut self) -> Result<&mut DirectoryData> {
         match &mut self.data {
-            InodeData::Directory(directory) => Ok(directory),
+            InodeData::Directory(directory) | InodeData::Blobs(directory) => Ok(directory),
             _ => Err(not_directory()),
         }
     }
@@ -454,13 +467,15 @@ message! {
 
 message! {
     /// With `recursive`, also create missing parents. An existing final
-    /// directory is an error in either case.
+    /// directory is an error in either case. With `blobs`, the final directory
+    /// is one for files that only storage knows. See [`InodeData::Blobs`].
     MakeDirectory {
         caller: Caller,
         path: PathAt,
         mode: u32,
         recursive: bool,
         layout: Option<Layout>,
+        blobs: bool,
     }
 }
 message! { MakeSymlink { caller: Caller, path: PathAt, target: Bytes } }

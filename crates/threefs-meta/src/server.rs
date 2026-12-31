@@ -274,6 +274,7 @@ mod tests {
                 mode: 0o700,
                 recursive: false,
                 layout: None,
+                blobs: false,
             };
             call(&client, request).await.unwrap();
         }
@@ -387,6 +388,7 @@ mod tests {
                         mode: 0o755,
                         recursive: false,
                         layout: None,
+                        blobs: false,
                     };
                     let packet = request.encode_request(1).unwrap();
                     if let Ok(reply) = peers.call(node, packet).await

@@ -130,6 +130,33 @@ pub struct FileData {
     chains: Vec<ChainId>,
 }
 
+/// The chain of each stripe position.
+fn known_stripe(layout: &Layout, tables: &ChainTables) -> Result<Vec<ChainId>> {
+    if layout.chunk_size as usize > MAX_VALUE {
+        return Err(invalid("file chunk size exceeds the storage chunk limit"));
+    }
+    let map = StripeMap::new(layout)?;
+    map.chains(u64::MAX).map(|at| tables.resolve(at)).collect()
+}
+
+/// Waits for a chain table that the managers may have published a moment ago.
+pub(super) async fn stripe(layout: &Layout, tables: &ChainTables) -> Result<Vec<ChainId>> {
+    let end = Instant::now() + TABLE_WAIT;
+    loop {
+        match known_stripe(layout, tables) {
+            Err(error)
+                if error.code() == StatusCode::VersionMismatch
+                    && tables.0.followed.load(Ordering::Relaxed)
+                    && Instant::now() < end =>
+            {
+                tables.0.wanted.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The part of a byte range that falls into one chunk.
 struct Piece {
     chunk: u32,
@@ -144,35 +171,19 @@ impl FileData {
     /// Like [`Self::new`], but waits for a chain table that the managers may
     /// have published a moment ago.
     pub async fn resolve(inode: &Inode, tables: &ChainTables) -> Result<Self> {
-        let end = Instant::now() + TABLE_WAIT;
-        loop {
-            match Self::new(inode, tables) {
-                Err(error)
-                    if error.code() == StatusCode::VersionMismatch
-                        && tables.0.followed.load(Ordering::Relaxed)
-                        && Instant::now() < end =>
-                {
-                    tables.0.wanted.notify_one();
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                result => return result,
-            }
-        }
+        let chains = stripe(&inode.file()?.layout, tables).await?;
+        Self::with(inode, chains)
     }
 
     pub fn new(inode: &Inode, tables: &ChainTables) -> Result<Self> {
-        let layout = &inode.file()?.layout;
-        if layout.chunk_size as usize > MAX_VALUE {
-            return Err(invalid("file chunk size exceeds the storage chunk limit"));
-        }
-        let map = StripeMap::new(layout)?;
+        Self::with(inode, known_stripe(&inode.file()?.layout, tables)?)
+    }
+
+    fn with(inode: &Inode, chains: Vec<ChainId>) -> Result<Self> {
         Ok(Self {
             inode: inode.id,
-            chains: map
-                .chains(u64::MAX)
-                .map(|at| tables.resolve(at))
-                .collect::<Result<_>>()?,
-            layout: layout.clone(),
+            chains,
+            layout: inode.file()?.layout.clone(),
         })
     }
 

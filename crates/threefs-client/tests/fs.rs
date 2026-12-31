@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use support::{Flaky, Rng, chains, pattern, run};
-use threefs_client::fs::{ChainTables, RemoteMeta, StoredFiles};
+use threefs_client::fs::{BlobDirectory, ChainTables, PutMode, RemoteMeta, StoredFiles};
 use threefs_client::{File, FsClient, FsConfig, OpenOptions};
 use threefs_core::{
     ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, Result, StatusCode, ThreeFsError, Uid,
@@ -978,5 +978,230 @@ fn a_remote_service_can_restart() {
         let options = OpenOptions::new(Access::Read);
         let file = fs.open(&user, at("f"), options).await.unwrap();
         assert_eq!(file.read_at(0, 9999).await.unwrap(), pattern(5000, 1));
+    });
+}
+
+async fn blobs(fs: &Fs, user: &UserInfo, path: &str) -> BlobDirectory<Meta, Flaky> {
+    fs.blob_directory(user, at(path)).await.unwrap()
+}
+
+async fn whole(directory: &BlobDirectory<Meta, Flaky>, name: &[u8]) -> Result<Bytes> {
+    let reader = directory.open(name).await?;
+    let data = reader.read_at(0, 1 << 20).await?;
+    assert_eq!(data.len() as u64, reader.blob().length);
+    Ok(data)
+}
+
+/// Two clients with faults everywhere. Every interrupted change either
+/// happened or did not.
+#[test]
+fn random_blob_operations_match_a_map() {
+    for seed in 0..60 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let clients = [cluster.client(), cluster.client()];
+            let user = root();
+            let made = clients[0].make_blob_directory(&user, at("b"), 0o755, None);
+            let id = made.await.unwrap().id;
+            let views = [
+                blobs(&clients[0], &root(), "b").await,
+                blobs(&clients[1], &root(), "b").await,
+            ];
+            cluster.data.0.fail.store(60, Ordering::Relaxed);
+            let calls = cluster.meta.calls.load(Ordering::Relaxed);
+            let mut rng = Rng(seed);
+            let mut model = std::collections::BTreeMap::<Vec<u8>, Bytes>::new();
+            for step in 0..150 {
+                let view = &views[rng.below(2) as usize];
+                let name = format!("n{}", rng.below(12)).into_bytes();
+                match rng.below(6) {
+                    0 | 1 => {
+                        let len = [10, 900, 957, 2000, 5000][rng.below(5) as usize];
+                        let data = pattern(len + rng.below(3) as usize, seed * 1000 + step);
+                        let mode = [PutMode::Create, PutMode::Replace][rng.below(2) as usize];
+                        match view.put(&name, data.clone(), mode).await {
+                            Ok(blob) => {
+                                assert!(mode == PutMode::Replace || !model.contains_key(&name));
+                                assert_eq!(blob.length, data.len() as u64);
+                                model.insert(name, data);
+                            }
+                            Err(error) if error.code() == StatusCode::AlreadyExists => {
+                                assert!(mode == PutMode::Create && model.contains_key(&name));
+                            }
+                            Err(error) => {
+                                assert_eq!(error.code(), StatusCode::TimedOut);
+                                let found = view.stat(&name).await.unwrap();
+                                if found.is_some() {
+                                    let found = whole(view, &name).await.unwrap();
+                                    assert!(found == data || model.get(&name) == Some(&found));
+                                    model.insert(name, found);
+                                } else {
+                                    assert!(!model.contains_key(&name));
+                                }
+                            }
+                        }
+                    }
+                    2 => match view.remove(&name).await {
+                        Ok(()) => assert!(model.remove(&name).is_some()),
+                        Err(error) if error.code() == StatusCode::NotFound => {
+                            assert!(!model.contains_key(&name));
+                        }
+                        Err(error) => {
+                            assert_eq!(error.code(), StatusCode::TimedOut);
+                            assert!(view.stat(&name).await.unwrap().is_some());
+                        }
+                    },
+                    3 => {
+                        let limit = 1 + rng.below(5) as usize;
+                        let (mut after, mut names) = (Bytes::new(), Vec::new());
+                        loop {
+                            let page = view.list(&after, limit).await.unwrap();
+                            assert!(page.entries.len() <= limit);
+                            for (name, blob) in &page.entries {
+                                assert_eq!(blob.length, model[&name[..]].len() as u64);
+                                names.push(name.to_vec());
+                            }
+                            match page.entries.last() {
+                                Some((name, _)) if page.more => after = name.clone(),
+                                _ => break,
+                            }
+                        }
+                        assert!(names.iter().eq(model.keys()));
+                    }
+                    _ => match model.get(&name) {
+                        None => assert_eq!(code(view.open(&name).await), StatusCode::NotFound),
+                        Some(data) => {
+                            let reader = view.open(&name).await.unwrap();
+                            let from = rng.below(data.len() as u64 + 1) as usize;
+                            let to = data.len().min(from + rng.below(3000) as usize);
+                            let found = reader.read_at(from as u64, to - from).await.unwrap();
+                            assert_eq!(found, data.slice(from..to));
+                        }
+                    },
+                }
+            }
+            // The metadata service had no part in any of this.
+            assert_eq!(cluster.meta.calls.load(Ordering::Relaxed), calls);
+
+            // Removing the directory leaves nothing, orphans included.
+            cluster.data.heal();
+            let fs = &clients[0];
+            if !model.is_empty() {
+                let kept = fs.remove(&root(), at("b"), RemoveKind::Any).await;
+                assert_eq!(code(kept), StatusCode::NotEmpty);
+            }
+            fs.remove(&root(), at("b"), RemoveKind::Recursive)
+                .await
+                .unwrap();
+            cluster.later(HOUR);
+            cluster.meta.store.collect().await.unwrap();
+            assert_eq!(cluster.data.live(), 0, "directory {id:?}");
+        });
+    }
+}
+
+#[test]
+fn a_blob_reader_sees_one_version_or_fails() {
+    for seed in 0..40 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let fs = cluster.client();
+            fs.make_blob_directory(&root(), at("b"), 0o755, None)
+                .await
+                .unwrap();
+            let view = blobs(&fs, &root(), "b").await;
+            view.put(b"x", pattern(4000, 0), PutMode::Create)
+                .await
+                .unwrap();
+            let write = async |n: u64| {
+                for step in 0..10 {
+                    let data = pattern(3000 + n as usize * 700, n * 100 + step);
+                    view.put(b"x", data, PutMode::Replace).await.unwrap();
+                }
+            };
+            let read = async || {
+                let mut good = 0;
+                for _ in 0..30 {
+                    match whole(&view, b"x").await {
+                        Ok(data) => {
+                            let versions = (0..10)
+                                .flat_map(|step| (1..=2).map(move |n| (n, step)))
+                                .map(|(n, step)| pattern(3000 + n as usize * 700, n * 100 + step));
+                            let first = pattern(4000, 0);
+                            assert!(data == first || versions.into_iter().any(|v| v == data));
+                            good += 1;
+                        }
+                        Err(error) => assert_eq!(error.code(), StatusCode::VersionMismatch),
+                    }
+                }
+                assert!(good > 0);
+            };
+            tokio::join!(write(1), write(2), read(), read());
+            // Replaced and defeated versions are gone.
+            let parts = whole(&view, b"x").await.unwrap().len() - (CHUNK as usize - 44);
+            assert_eq!(
+                cluster.data.live(),
+                1 + parts.div_ceil(CHUNK as usize),
+                "{seed}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_blob_is_written_in_any_order() {
+    run(async {
+        let cluster = Cluster::new(5).await;
+        let fs = cluster.client();
+        fs.make_blob_directory(&root(), at("b"), 0o750, None)
+            .await
+            .unwrap();
+        let view = blobs(&fs, &root(), "b").await;
+        for seed in 0..60 {
+            let mut rng = Rng(seed);
+            let mut writer = view.begin(b"x", PutMode::Create).await.unwrap();
+            let mut model = Vec::new();
+            for step in 0..8 {
+                let offset = rng.below(6000) as usize;
+                if rng.below(4) == 0 {
+                    writer.set_length(offset as u64).await.unwrap();
+                    model.resize(offset, 0);
+                    continue;
+                }
+                let data = pattern(1 + rng.below(2500) as usize, seed * 10 + step);
+                writer.write_at(offset as u64, data.clone()).await.unwrap();
+                model.resize(model.len().max(offset + data.len()), 0);
+                model[offset..offset + data.len()].copy_from_slice(&data);
+            }
+            assert_eq!(code(view.open(b"x").await), StatusCode::NotFound);
+            writer.commit().await.unwrap();
+            assert_eq!(whole(&view, b"x").await.unwrap(), model, "{seed}");
+            view.remove(b"x").await.unwrap();
+            assert_eq!(cluster.data.live(), 0, "{seed}");
+        }
+        let mut writer = view.begin(b"x", PutMode::Create).await.unwrap();
+        writer.write_at(3000, pattern(3000, 1)).await.unwrap();
+        assert!(cluster.data.live() > 0);
+        writer.abort().await.unwrap();
+        assert_eq!(cluster.data.live(), 0);
+
+        let stranger = UserInfo {
+            uid: Uid(7),
+            ..root()
+        };
+        fs.set_attributes(&root(), at("b"), true, |change| change.mode = Some(0o755))
+            .await
+            .unwrap();
+        let other = blobs(&fs, &stranger, "b").await;
+        assert!(other.list(b"", 10).await.unwrap().entries.is_empty());
+        let refused = other.put(b"y", Bytes::new(), PutMode::Create).await;
+        assert_eq!(code(refused), StatusCode::PermissionDenied);
+        for name in [&b""[..], b".", b"..", b"a/b", b"a\0"] {
+            let refused = view.put(name, Bytes::new(), PutMode::Create).await;
+            assert_eq!(code(refused), StatusCode::InvalidArgument);
+        }
+        let number = view.inode_number(b"x");
+        assert!(number >> 63 == 1 && number == other.inode_number(b"x"));
+        assert_ne!(number, view.inode_number(b"y"));
     });
 }

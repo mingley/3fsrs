@@ -5,6 +5,7 @@
 //! Another client therefore sees all data once the writer has synced or
 //! closed the file. It may see it earlier.
 
+mod blobdir;
 mod combine;
 mod data;
 mod file;
@@ -29,6 +30,7 @@ use threefs_proto::services::{
     StatInodes, StatPath,
 };
 
+pub use blobdir::{Blob, BlobDirectory, BlobPage, BlobReader, BlobWriter, PutMode};
 pub use data::{ChainTables, FileData, ReadOutcome};
 pub use file::File;
 pub use remote::RemoteMeta;
@@ -88,6 +90,12 @@ impl Retry {
         self.pause = (self.pause * 2).min(Duration::from_secs(1));
         Ok(())
     }
+}
+
+/// Microseconds since the Unix epoch.
+fn now() -> i64 {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    elapsed.map_or(0, |elapsed| elapsed.as_micros() as i64)
 }
 
 /// Unpredictable, so that clients and opens cannot collide.
@@ -397,6 +405,28 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
             mode,
             recursive,
             layout,
+            blobs: false,
+        };
+        call!(self, make_directory, request)
+    }
+
+    /// Make a directory for [`Self::blob_directory`]. Its files never reach the
+    /// metadata service. The chains, chunk size and stripe are fixed from now
+    /// on. Without a layout, they come from the directory above.
+    pub async fn make_blob_directory(
+        &self,
+        user: &UserInfo,
+        path: PathAt,
+        mode: u32,
+        layout: Option<Layout>,
+    ) -> Result<Inode> {
+        let request = MakeDirectory {
+            caller: self.caller(user),
+            path,
+            mode,
+            recursive: false,
+            layout,
+            blobs: true,
         };
         call!(self, make_directory, request)
     }

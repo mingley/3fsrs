@@ -542,6 +542,7 @@ mod tests {
             mode: 0o755,
             recursive: false,
             layout: None,
+            blobs: false,
         };
         let deadline = tokio::time::Instant::now() + BUDGET;
         while tokio::time::Instant::now() < deadline {

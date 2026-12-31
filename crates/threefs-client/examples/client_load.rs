@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use threefs_client::fs::{ChainTables, StoredFiles};
+use threefs_client::fs::{ChainTables, PutMode, StoredFiles};
 use threefs_client::kvcache::{BlobKey, ReadBlob, WriteBlob};
 use threefs_client::{
     FsClient, FsConfig, KvCacheClient, KvCacheConfig, OpenOptions, Placement, ReplicatedStore,
@@ -155,6 +155,55 @@ async fn main() -> Result<()> {
         })
         .await;
     }
+    // The same files again, without the metadata service.
+    let path = || PathAt::root("blobs");
+    fs.make_blob_directory(&user, path(), 0o755, None).await?;
+    let blobs = Arc::new(fs.blob_directory(&user, path()).await?);
+    for n in 0..1000 {
+        let options = OpenOptions::new(Access::Write).create(0o644);
+        let path = PathAt::root(format!("old-{n}"));
+        let file = fs.open(&user, path, options).await?;
+        file.write_at(0, Bytes::from_static(&[1; 4096])).await?;
+        file.close().await?;
+        let name = format!("old-{n}");
+        let data = Bytes::from_static(&[1; 4096]);
+        blobs.put(name.as_bytes(), data, PutMode::Create).await?;
+    }
+    {
+        let blobs = blobs.clone();
+        measure("blob put 4 KiB", 32, 4096, time, move |n| {
+            let blobs = blobs.clone();
+            async move {
+                let (name, data) = (format!("small-{n}"), Bytes::from_static(&[1; 4096]));
+                let put = blobs.put(name.as_bytes(), data, PutMode::Create);
+                put.await.map(|_| ())
+            }
+        })
+        .await;
+    }
+    {
+        let (fs, user) = (fs.clone(), user.clone());
+        measure("open, read 4 KiB", 32, 4096, time, move |n| {
+            let (fs, user) = (fs.clone(), user.clone());
+            async move {
+                let path = PathAt::root(format!("old-{}", scatter(n, 1000)));
+                let file = fs.open(&user, path, OpenOptions::new(Access::Read)).await?;
+                assert_eq!(file.read_at(0, 4096).await?.len(), 4096);
+                Ok(())
+            }
+        })
+        .await;
+    }
+    measure("blob open, read 4 KiB", 32, 4096, time, move |n| {
+        let blobs = blobs.clone();
+        async move {
+            let name = format!("old-{}", scatter(n, 1000));
+            let blob = blobs.open(name.as_bytes()).await?;
+            assert_eq!(blob.read_at(0, 4096).await?.len(), 4096);
+            Ok(())
+        }
+    })
+    .await;
     let placement = Placement::new(ids, CHAINS as usize, Spread::Key)?;
     let config = KvCacheConfig::new("bench", placement);
     let cache = Arc::new(KvCacheClient::new(store, ClientId(1), config)?);

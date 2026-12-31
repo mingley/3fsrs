@@ -68,6 +68,7 @@ async fn make(store: &Store, path: String) -> Result<()> {
         mode: 0o755,
         recursive: false,
         layout: None,
+        blobs: false,
     };
     store.make_directory(request).await.map(|_| ())
 }

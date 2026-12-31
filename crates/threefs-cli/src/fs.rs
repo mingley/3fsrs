@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 
 use bytes::Bytes;
+use threefs_client::fs::{BlobDirectory, PutMode};
 use threefs_client::{FileStore, FsClient, FsConfig, OpenOptions};
 use threefs_core::{ChainTableId, Gid, Result, Uid, UserInfo};
 use threefs_proto::services::{
@@ -24,14 +25,26 @@ Usage: threefs fs ls DIR PATH
        threefs fs rm DIR PATH
        threefs fs rmtree DIR PATH
        threefs fs migrate DIR PATH TABLE CHUNK_SIZE STRIPE_SIZE
+       threefs fs mkblobs DIR PATH
+       threefs fs blob-ls DIR PATH
+       threefs fs blob-put DIR PATH NAME < file
+       threefs fs blob-get DIR PATH NAME > file
+       threefs fs blob-rm DIR PATH NAME
+       threefs fs blob-sweep DIR PATH
        threefs fs df DIR
        threefs fs gc DIR
 
 Work on files as root. Mkdir also creates missing parents. Write replaces the
 file. Ln makes a symbolic link. Rm removes a file or an empty directory, rmtree
 everything below a path. Migrate copies a file to the chains of TABLE in chunks
-of CHUNK_SIZE bytes, while others can go on reading it. Gc frees the data of removed files, five minutes after
-their removal at the earliest. Only a local cluster needs it.";
+of CHUNK_SIZE bytes, while others can go on reading it. Gc frees the data of
+removed files, five minutes after their removal at the earliest. Only a local
+cluster needs it.
+
+Mkblobs makes a directory whose files only the storage servers know. They are
+written once as a whole and never change, and the blob commands are the way to
+them. Blob-sweep frees what puts left behind that were interrupted more than two
+days ago.";
 
 /// Bytes moved by one read or write call.
 const STEP: usize = 4 << 20;
@@ -47,7 +60,9 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             "ls" | "stat" | "mkdir" | "read" | "write" | "append" | "rm" | "rmtree",
             _,
             _
-        ] | ["truncate" | "mv" | "ln", _, _, _]
+        ] | ["mkblobs" | "blob-ls" | "blob-sweep", _, _]
+            | ["blob-put" | "blob-get" | "blob-rm", _, _, _]
+            | ["truncate" | "mv" | "ln", _, _, _]
             | ["migrate", _, _, _, _, _]
             | ["df" | "gc", _]
     );
@@ -92,6 +107,14 @@ where
     };
     let at = |path: &str| PathAt::root(path.to_owned());
     match args[..] {
+        ["mkblobs", _, path] => {
+            fs.make_blob_directory(&user, at(path), 0o755, None).await?;
+        }
+        [op, _, path, ref name @ ..] if op.starts_with("blob-") => {
+            let directory = fs.blob_directory(&user, at(path)).await?;
+            let name = name.first().copied().unwrap_or_default();
+            blobs(&directory, op, name.as_bytes(), out).await?;
+        }
         ["ls", _, path] => list(fs, &user, path, out).await?,
         ["df", _] => {
             let space = fs.stat_filesystem(&user).await?;
@@ -171,6 +194,68 @@ where
         _ => return Err(invalid(USAGE)),
     }
     out.flush()?;
+    Ok(())
+}
+
+async fn blobs<M, S>(
+    directory: &BlobDirectory<M, S>,
+    op: &str,
+    name: &[u8],
+    out: &mut impl Write,
+) -> Result<()>
+where
+    M: MetaService + Send + 'static,
+    S: FileStore + 'static,
+{
+    match op {
+        "blob-put" => {
+            let mut writer = directory.begin(name, PutMode::Replace).await?;
+            loop {
+                let mut data = Vec::with_capacity(STEP);
+                let step = STEP as u64;
+                let read = std::io::stdin().lock().take(step).read_to_end(&mut data);
+                let len = data.len();
+                let written = match read {
+                    Ok(_) => writer.write_at(writer.length(), data.into()).await,
+                    Err(error) => Err(error.into()),
+                };
+                if let Err(error) = written {
+                    let _ = writer.abort().await;
+                    return Err(error);
+                }
+                if len < STEP {
+                    break;
+                }
+            }
+            writer.commit().await?;
+        }
+        "blob-get" => {
+            let reader = directory.open(name).await?;
+            let mut offset = 0;
+            while offset < reader.blob().length {
+                let data = reader.read_at(offset, STEP).await?;
+                out.write_all(&data)?;
+                offset += data.len() as u64;
+            }
+        }
+        "blob-rm" => directory.remove(name).await?,
+        "blob-sweep" => writeln!(out, "removed {} chunks", directory.sweep().await?)?,
+        _ => {
+            let mut after = Bytes::new();
+            loop {
+                let page = directory.list(&after, 1000).await?;
+                for (name, blob) in &page.entries {
+                    write!(out, "{:>12} {:>16} ", blob.length, blob.modified)?;
+                    out.write_all(name)?;
+                    writeln!(out)?;
+                }
+                match page.entries.last() {
+                    Some((last, _)) if page.more => after = last.clone(),
+                    _ => break,
+                }
+            }
+        }
+    }
     Ok(())
 }
 

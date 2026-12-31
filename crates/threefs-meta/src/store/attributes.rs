@@ -119,6 +119,9 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         }
         if let Some(layout) = &request.layout {
             inode.directory()?;
+            if inode.holds_blobs() {
+                return Err(only_blobs());
+            }
             inode.acl.check(user, Access::Write)?;
             layout.validate()?;
         }
@@ -135,6 +138,9 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             .ok_or_else(|| missing("inode does not exist"))?;
         inode.acl.check(&request.caller.user(), Access::Write)?;
         let links = inode.links;
+        if inode.holds_blobs() {
+            return Err(only_blobs());
+        }
         let directory = inode.directory_mut()?;
         if links == 0 {
             return Err(missing("the directory was removed"));
@@ -167,6 +173,9 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         let user = request.caller.user();
         let directory = find(txn, &user, &request.path, true, false).await?;
         directory.directory()?;
+        if directory.holds_blobs() {
+            return Err(only_blobs());
+        }
         directory.acl.check(&user, Access::Read)?;
         if request.attributes {
             directory.acl.check(&user, Access::Execute)?;

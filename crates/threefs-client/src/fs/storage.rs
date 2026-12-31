@@ -8,7 +8,7 @@ use threefs_proto::services::{FilesystemStats, Inode};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use super::{ChainTables, FileData};
+use super::{ChainTables, FileData, blobdir};
 use crate::store::FileStore;
 
 /// A server that has not caught up with the routing is a matter of time, but the
@@ -55,9 +55,18 @@ impl<S: FileStore + 'static> FileStorage for StoredFiles<S> {
     }
 
     async fn remove(&self, file: &Inode) -> Result<()> {
+        if file.holds_blobs() {
+            let removed = blobdir::remove_all(&self.store, &self.tables, self.concurrency, file);
+            return removed.await.map_err(later);
+        }
         let data = FileData::resolve(file, &self.tables).await.map_err(later)?;
         let removed = data.truncate(&self.store, self.concurrency, 0).await;
         removed.map_err(later)
+    }
+
+    async fn holds_blobs(&self, directory: &Inode) -> Result<bool> {
+        let any = blobdir::any(&self.store, &self.tables, self.concurrency, directory);
+        any.await.map_err(later)
     }
 
     async fn stats(&self) -> Result<FilesystemStats> {

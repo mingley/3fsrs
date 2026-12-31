@@ -17,7 +17,7 @@ use threefs_proto::services::{
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use super::combine::Combiner;
-use super::{FileData, FsClient, call};
+use super::{FileData, FsClient, call, now};
 use crate::codec::invalid;
 use crate::store::FileStore;
 
@@ -125,11 +125,6 @@ impl Drop for Attempt<'_> {
             });
         }
     }
-}
-
-fn now() -> i64 {
-    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    elapsed.map_or(0, |elapsed| elapsed.as_micros() as i64)
 }
 
 impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {

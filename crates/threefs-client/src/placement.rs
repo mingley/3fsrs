@@ -113,6 +113,21 @@ impl Placement {
     }
 }
 
+/// The slot of a blob directory's stripe that holds the head of this name.
+pub(crate) fn blob_slot(directory: u64, name: &[u8], slots: usize) -> usize {
+    (hash64(4, &[&directory.to_be_bytes(), name]) % slots as u64) as usize
+}
+
+/// The slot for one part of a blob. Consecutive parts take consecutive ones.
+pub(crate) fn part_slot(stamp: &[u8; 16], index: u32, slots: usize) -> usize {
+    ((hash64(5, &[stamp]) % slots as u64 + u64::from(index)) % slots as u64) as usize
+}
+
+/// Inode numbers of the metadata service stay below 2^63.
+pub(crate) fn blob_number(directory: u64, name: &[u8]) -> u64 {
+    1 << 63 | hash64(6, &[&directory.to_be_bytes(), name]) >> 1
+}
+
 /// Place an independent key, such as a BlobKV record.
 pub(crate) fn place(chains: &[ChainId], table: &[u8], key: &[u8]) -> ChainId {
     chains[jump(hash64(3, &[table, key]), chains.len())]

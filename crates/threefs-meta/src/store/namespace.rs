@@ -68,7 +68,8 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
     ) -> Result<Inode> {
         check_change(&place.parent, caller, user)?;
         let now = self.now();
-        let near = (!matches!(data, InodeData::Directory(_))).then_some(place.parent.id);
+        let directory = matches!(data, InodeData::Directory(_) | InodeData::Blobs(_));
+        let near = (!directory).then_some(place.parent.id);
         let mut inode = Inode {
             id: self.new_id(near).await?,
             acl: Acl {
@@ -84,8 +85,17 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             data,
         };
         inode.acl = new_acl(&place.parent, caller, user, mode, inode.kind());
-        if let InodeData::File(file) = &mut inode.data {
-            file.layout = self.assign_chains(&file.layout, inode.id)?;
+        match &mut inode.data {
+            InodeData::File(file) => {
+                file.layout = self.assign_chains(&file.layout, inode.id)?;
+            }
+            InodeData::Blobs(directory) => {
+                // Each blob picks its chain by its name.
+                let mut layout = directory.layout.clone();
+                (layout.progressive_quota, layout.progressive_growth) = (0, 0);
+                directory.layout = self.assign_chains(&layout, inode.id)?;
+            }
+            _ => {}
         }
         put_inode(txn, &inode)?;
         put_entry(txn, caller, place, &inode)?;
@@ -113,7 +123,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             }
             return Err(exists());
         }
-        if place.directory && !matches!(data, InodeData::Directory(_)) {
+        if place.directory {
             return Err(missing("only a directory can have a trailing slash"));
         }
         self.insert(txn, caller, &user, &place, mode, data).await
@@ -140,7 +150,8 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
                 if let Place::Name(place) = resolve(txn, &user, &above, true).await?
                     && place.entry.is_none()
                 {
-                    self.subdirectory(txn, request, &user, &place).await?;
+                    self.subdirectory(txn, request, &user, &place, false)
+                        .await?;
                 }
             }
         }
@@ -151,7 +162,10 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         match &place.entry {
             Some(entry) if is_retry(entry, &request.caller) => follow(txn, entry, true).await,
             Some(_) => Err(exists()),
-            None => self.subdirectory(txn, request, &user, &place).await,
+            None => {
+                self.subdirectory(txn, request, &user, &place, request.blobs)
+                    .await
+            }
         }
     }
 
@@ -161,14 +175,20 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         request: &MakeDirectory,
         user: &UserInfo,
         place: &Name,
+        blobs: bool,
     ) -> Result<Inode> {
         let inherited = &place.parent.directory()?.layout;
-        let data = InodeData::Directory(DirectoryData {
+        let data = DirectoryData {
             parent: place.parent.id,
             name: place.name.clone(),
             layout: request.layout.as_ref().unwrap_or(inherited).clone(),
             lock: None,
-        });
+        };
+        let data = if blobs {
+            InodeData::Blobs(data)
+        } else {
+            InodeData::Directory(data)
+        };
         self.insert(txn, &request.caller, user, place, request.mode, data)
             .await
     }
@@ -273,15 +293,54 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         touch(txn, place.parent.id, now)?;
         if !directory {
             self.unlink(txn, inode, now)?;
-        } else if is_empty(txn, inode.id).await? {
-            drop_directory(txn, inode.id)?;
         } else if request.kind == RemoveKind::Recursive {
             self.check_tree(txn, &inode, &user).await?;
-            detach(txn, inode, now)?;
+            self.detach(txn, inode, now)?;
         } else {
-            return Err(error(StatusCode::NotEmpty, "directory is not empty"));
+            self.drop_empty(txn, inode, now).await?;
         }
         self.remember(txn, caller, &request.path, Bytes::new())
+    }
+
+    /// Remove a directory that lost its entry, unless there is something in it.
+    pub(super) async fn drop_empty(
+        &self,
+        txn: &mut K::Transaction,
+        inode: Inode,
+        now: i64,
+    ) -> Result<()> {
+        let empty = if inode.holds_blobs() {
+            !self.0.storage.holds_blobs(&inode).await?
+        } else {
+            is_empty(txn, inode.id).await?
+        };
+        if !empty {
+            return Err(error(StatusCode::NotEmpty, "directory is not empty"));
+        }
+        if inode.holds_blobs() {
+            // A client may just be adding one.
+            return self.detach(txn, inode, now);
+        }
+        drop_directory(txn, inode.id)
+    }
+
+    /// Leave a directory that lost its entry to the collector, contents
+    /// included. Clients look at a directory of blobs only now and then, and
+    /// have the removal delay to notice.
+    pub(super) fn detach(
+        &self,
+        txn: &mut K::Transaction,
+        mut inode: Inode,
+        now: i64,
+    ) -> Result<()> {
+        inode.links = 0;
+        let due = if inode.holds_blobs() {
+            now.saturating_add(micros(self.0.options.removal_delay))
+        } else {
+            now
+        };
+        txn.set(&keys::garbage(inode.id, due), Bytes::new())?;
+        put_inode(txn, &inode)
     }
 
     /// Take one link away, and leave an inode without links to the collector.
@@ -404,13 +463,6 @@ pub(super) async fn is_empty(txn: &mut impl Transaction, directory: InodeId) -> 
 pub(super) fn drop_directory(txn: &mut impl Transaction, id: InodeId) -> Result<()> {
     txn.clear(&keys::inode(id))?;
     txn.clear(&keys::times(id))
-}
-
-/// Leave a directory that lost its entry to the collector, contents included.
-pub(super) fn detach(txn: &mut impl Transaction, mut inode: Inode, now: i64) -> Result<()> {
-    inode.links = 0;
-    txn.set(&keys::garbage(inode.id, now), Bytes::new())?;
-    put_inode(txn, &inode)
 }
 
 pub(super) fn opened(inode: Inode, created: bool, must_truncate: bool) -> OpenedFile {

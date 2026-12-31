@@ -292,6 +292,51 @@ two clients, one at each server, the rate was 27,200 instead of 40,000. Clients
 do best with the primary until it is busy. These runs share one machine, so a
 real network changes the numbers.
 
+## Directories of blobs
+
+`threefs fs mkblobs` makes a directory whose files the metadata service never
+hears of. A put is one update on a storage chain for data that fits into a
+chunk, so these files add no work to the one primary. They are written as a whole and never
+change. [`blobdir.rs`](../crates/threefs-client/src/fs/blobdir.rs) describes the
+format.
+
+- The first chunk of a blob holds its attributes and first bytes. More data goes
+  to other chunks before that, and replacing the first chunk publishes all of it.
+  A reader sees one version, or fails once that version was replaced.
+- A listing asks every chain of the directory and merges the names in order. It
+  continues after a name, so changes elsewhere cannot make it skip or repeat one.
+- The directory's chains, chunk size and stripe are fixed when it is made. It has
+  no locks, and entries of any other kind are refused.
+- Only the directory has rights. The client checks them, not the storage servers.
+  A client can use an answer about the directory for 30 seconds, so a change of
+  its rights takes that long to reach everyone.
+- Removing the directory asks storage whether it is empty. Its data goes after
+  the removal delay. A client that has not looked for 30 seconds looks again
+  before it publishes a blob, so none appears after that.
+- A put that is interrupted can leave chunks behind. `threefs fs blob-sweep` removes them
+  after two days. Nothing calls it automatically.
+
+Tests run two clients with lost requests and replies against a model, race
+readers with writers, and count the chunks that remain.
+
+With durable three-way chains in one process on one disk (`client_load`, 32
+tasks, 4 KiB, three runs):
+
+| | Ordinary file | Blob |
+|---|---:|---:|
+| Create, write, close | 3,185 to 3,753/s | 3,959 to 4,186/s |
+| Open, read | 97,537 to 99,120/s | 109,597 to 110,854/s |
+
+The gain is only 10 to 30 percent here, because the disk limits both. What this
+is for is not measured: many storage servers behind one metadata primary.
+
+## No cache directory for metadata
+
+DeepSeek's service coordinates caches that its servers keep in front of
+FoundationDB. Here every server has all metadata in memory, and a backup confirms
+with the primary that its copy is current. There is no cache to coordinate.
+Reports of open files are kept by the primary.
+
 ## Limits
 
 - All servers have run on one machine only. Nothing here is tested across hosts.
@@ -312,4 +357,4 @@ real network changes the numbers.
   `threefs meta serve` has no storage, so the data stays there, and lengths that
   must come from storage fail with `Unavailable`.
 - The server trusts the identity in each request.
-- Blob directories and the meta cache directory are not implemented.
+- Directories of blobs cannot be used through a mount yet.

@@ -83,8 +83,12 @@ pub trait FileStorage: Send + Sync + 'static {
     /// stripe, or zero without any chunks. The recorded length can be shorter.
     fn length(&self, file: &Inode) -> impl Future<Output = Result<u64>> + Send;
 
-    /// Remove every chunk of this file. An error leaves the rest for later.
+    /// Remove every chunk of this file, or of all files in a directory that
+    /// [holds blobs](Inode::holds_blobs). An error leaves the rest for later.
     fn remove(&self, file: &Inode) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether there is any file in a directory of blobs.
+    fn holds_blobs(&self, directory: &Inode) -> impl Future<Output = Result<bool>> + Send;
 
     fn stats(&self) -> impl Future<Output = Result<FilesystemStats>> + Send;
 }
@@ -106,6 +110,10 @@ impl FileStorage for NoStorage {
     }
 
     async fn remove(&self, _file: &Inode) -> Result<()> {
+        no_storage()
+    }
+
+    async fn holds_blobs(&self, _directory: &Inode) -> Result<bool> {
         no_storage()
     }
 
@@ -438,11 +446,19 @@ async fn with_times(txn: &mut impl Transaction, mut inode: Inode) -> Result<Inod
     Ok(inode)
 }
 
+/// Clients have to look at the inode, and then go to storage.
+fn only_blobs() -> ThreeFsError {
+    invalid("the files of this directory are known to storage only")
+}
+
 /// Checks before adding, removing or replacing an entry.
 fn check_change(directory: &Inode, caller: &Caller, user: &UserInfo) -> Result<()> {
     let data = directory.directory()?;
     if directory.links == 0 {
         return Err(missing("the directory was removed"));
+    }
+    if directory.holds_blobs() {
+        return Err(only_blobs());
     }
     directory.acl.check(user, Access::Write)?;
     directory.acl.check(user, Access::Execute)?;

@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
         mode: 0o755,
         recursive: false,
         layout: None,
+        blobs: false,
     });
     if let Err(error) = made.await
         && error.code() != StatusCode::AlreadyExists

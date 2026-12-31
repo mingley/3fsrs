@@ -83,6 +83,11 @@ impl FileStorage for Disk {
         Ok(())
     }
 
+    /// The length of a file with the directory's ID stands for its contents.
+    async fn holds_blobs(&self, directory: &Inode) -> Result<bool> {
+        Ok(self.length(directory).await? > 0)
+    }
+
     async fn stats(&self) -> Result<FilesystemStats> {
         Ok(FilesystemStats {
             capacity_bytes: 100,
@@ -270,6 +275,7 @@ impl Fixture {
                 mode,
                 recursive: false,
                 layout: None,
+                blobs: false,
             })
             .await
     }
@@ -491,6 +497,7 @@ async fn creation_reports_existing_names_and_inherits() {
         mode: 0o755,
         recursive: true,
         layout: None,
+        blobs: false,
     };
     let made = f.store.make_directory(deep.clone()).await.unwrap();
     assert_eq!(f.stat("/x/y/z").await.unwrap().id, made.id);
@@ -1253,4 +1260,66 @@ async fn data_of_many_files_goes_at_the_same_time() {
     assert_eq!(f.disk.count(), 0);
     let peak = f.disk.removing.lock().unwrap().1;
     assert!(peak > 1 && peak <= 64, "{peak} at once");
+}
+
+#[tokio::test]
+async fn a_directory_of_blobs_has_no_entries_here() {
+    let f = fixture().await;
+    let make = async |path: &str, recursive| {
+        let request = MakeDirectory {
+            caller: root(),
+            path: at(path),
+            mode: 0o755,
+            recursive,
+            layout: None,
+            blobs: true,
+        };
+        f.store.make_directory(request).await
+    };
+    let inode = make("/a/b/blobs", true).await.unwrap();
+    assert!(inode.holds_blobs());
+    let layout = &inode.directory().unwrap().layout;
+    assert!(!matches!(layout.chains, ChainSelection::Unassigned));
+    let above = f.store.stat_path(StatPath {
+        caller: root(),
+        path: at("/a/b"),
+        follow: true,
+    });
+    assert!(!above.await.unwrap().holds_blobs());
+
+    let refused = StatusCode::InvalidArgument;
+    let create = creation(&root(), "/a/b/blobs/f", None);
+    fails(f.store.create_file(create).await, refused);
+    f.touch("/f").await;
+    let into = renaming(&root(), "/f", "/a/b/blobs/f", RenameKind::Replace);
+    fails(f.store.rename_entry(into).await, refused);
+    let change = SetAttributes {
+        layout: Some(Layout::template(TABLE, 4096, 2)),
+        ..attributes(&root(), "/a/b/blobs")
+    };
+    fails(f.store.set_attributes(change).await, refused);
+
+    // Its files count when it is removed or replaced.
+    f.disk.write(inode.id, 1);
+    let kept = f.remove("/a/b/blobs", RemoveKind::Any).await;
+    fails(kept, StatusCode::NotEmpty);
+    let other = make("/other", false).await.unwrap();
+    let over = || renaming(&root(), "/other", "/a/b/blobs", RenameKind::Replace);
+    fails(f.store.rename_entry(over()).await, StatusCode::NotEmpty);
+    f.disk.cut(inode.id, 0);
+    f.store.rename_entry(over()).await.unwrap();
+
+    // The replaced one lasts until every client has noticed. So does one in a
+    // tree that is removed as a whole.
+    f.disk.write(other.id, 1);
+    f.remove("/a", RemoveKind::Recursive).await.unwrap();
+    f.collect().await;
+    assert_eq!(f.disk.count(), 2);
+    f.clock.sleep(301);
+    f.collect().await;
+    assert_eq!(f.disk.count(), 0);
+    let gone = f.store.stat_inodes(StatInodes {
+        inodes: vec![inode.id, other.id],
+    });
+    assert_eq!(gone.await.unwrap().inodes, vec![None, None]);
 }

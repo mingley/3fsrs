@@ -2,7 +2,7 @@
 
 use threefs_proto::services::{EntryKind, RenameEntry, RenameKind};
 
-use super::namespace::{drop_directory, is_empty, put_entry};
+use super::namespace::put_entry;
 use super::resolve::{Name, follow, resolve};
 use super::*;
 
@@ -103,10 +103,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
                 "a file cannot replace a directory",
             ));
         }
-        if !is_empty(txn, other.id).await? {
-            return Err(error(StatusCode::NotEmpty, "the new name is not empty"));
-        }
-        drop_directory(txn, other.id)
+        self.drop_empty(txn, other, now).await
     }
 }
 
@@ -147,7 +144,7 @@ async fn check_ancestors(
 }
 
 fn relocate(inode: &mut Inode, place: &Name, now: i64) -> Result<()> {
-    if let InodeData::Directory(directory) = &mut inode.data {
+    if let Ok(directory) = inode.directory_mut() {
         directory.parent = place.parent.id;
         directory.name = place.name.clone();
     }

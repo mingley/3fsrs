@@ -18,7 +18,7 @@ use threefs_proto::services::{
 
 use super::file::{Session, has_writer};
 use super::migrate::copy_of;
-use super::namespace::{detach, drop_directory};
+use super::namespace::drop_directory;
 use super::*;
 
 /// Keys handled per scan and entries removed per transaction.
@@ -188,6 +188,9 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         })?;
         match inode {
             Some(inode) if inode.kind() == EntryKind::Directory => {
+                if inode.holds_blobs() {
+                    self.0.storage.remove(&inode).await?;
+                }
                 while !transact!(self, write, |txn| self.empty(&mut txn, id, key))? {}
                 done.directories += 1;
             }
@@ -228,7 +231,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             // includes the first removal.
             let inode = load(txn, entry.inode).await?.ok_or_else(conflict)?;
             if entry.kind == EntryKind::Directory {
-                detach(txn, inode, now)?;
+                self.detach(txn, inode, now)?;
             } else {
                 self.unlink(txn, inode, now)?;
             }

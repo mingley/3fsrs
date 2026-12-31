@@ -288,6 +288,7 @@ fn reads_see_earlier_changes_on_every_metadata_server() {
                             mode: 0o755,
                             recursive: false,
                             layout: None,
+                            blobs: false,
                         };
                         let made = patiently(|| meta.make_directory(make.clone())).await;
                         for _ in 0..8 {
@@ -395,6 +396,9 @@ fn outlive_a_storage_server(certified: bool) {
         assert!(start.elapsed() < LIMIT, "the data of a removed file stays");
         std::thread::sleep(Duration::from_millis(200));
     }
+    run(&["fs", "mkblobs", "blobs"], b"");
+    run(&["fs", "blob-put", "blobs", "small"], b"few bytes");
+    run(&["fs", "blob-put", "blobs", "large"], &data);
     run(&["kvcache", "put", "t", "k"], b"cached");
     run(&["blobkv", "put", "t", "k"], b"value");
 
@@ -423,6 +427,15 @@ fn outlive_a_storage_server(certified: bool) {
     assert!(run(&["kvcache", "ls", "t"], b"").is_empty());
     run(&["blobkv", "put", "t", "k"], b"newer");
     assert_eq!(run(&["blobkv", "get", "t", "k"], b""), b"newer");
+
+    assert_eq!(run(&["fs", "blob-get", "blobs", "large"], b""), data);
+    run(&["fs", "blob-rm", "blobs", "large"], b"");
+    let listed = String::from_utf8(run(&["fs", "blob-ls", "blobs"], b"")).unwrap();
+    assert!(listed.starts_with("           9 ") && listed.trim_end().ends_with(" small"));
+    assert_eq!(listed.lines().count(), 1);
+    let kept = [&["fs", "rm", &cluster, "blobs"][..]].concat();
+    assert!(!cli(certificate.as_deref(), &kept, b"").status.success());
+    run(&["fs", "rmtree", "blobs"], b"");
 
     let refused = cli(certificate.as_deref(), &["fs", "gc", &cluster], b"");
     assert!(!refused.status.success());

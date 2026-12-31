@@ -144,6 +144,7 @@ async fn fill(site: &Site) {
                 mode: 0o755,
                 recursive: false,
                 layout: None,
+                blobs: false,
             };
             while ask(&peers, NodeId(1), &request).await.is_err() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
