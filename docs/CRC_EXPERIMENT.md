@@ -38,8 +38,9 @@ The dispatch in [core][core] requires every instruction a path executes
 before entering it. This matters on AArch64, where `crc-fast` 1.10 checks
 only `aes` before using CRC instructions as well. The tests compare each
 available path with the tables at every length to 1,200 bytes and all 64
-alignments. The AArch64 path is compiled in our checks but has not been
-run or timed. Neither has x86-64 without AVX-512.
+alignments. They also pass under Valgrind, which hides AVX-512 and so runs
+the SSE folding path, but that path has not been timed. The AArch64 path
+has been type-checked and neither run nor timed.
 
 ## The earlier change: three lanes instead of tables
 
