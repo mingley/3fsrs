@@ -104,9 +104,14 @@ servers in separate processes. One server is killed and never returns, a new one
 takes over by the steps above, and then a second server is killed. Every value must
 read back exactly after each loss.
 
-Limits: tombstones of removed fragments stay in the chunk store. A chain with 1 MiB
-slots gives each fragment a whole slot. Format the targets of fragment chains with a
-smaller `--slot-kib`, or striping saves no space on disk. If the worker dies right after it moved a stripe,
+The chunks are as large as storage allows. Four of them, 4.1 MB, took 12.6 MB on disk
+as three copies and 6.4 MB as 2+1 stripes. The files of the replicated chain do not
+shrink after a conversion. New chunks reuse the space.
+
+Limits: tombstones of removed fragments stay in the chunk store. A fragment takes a
+whole slot, so format fragment targets with slots of the largest chunk divided by
+`k`, rounded up to a power of two: `threefs storage format --slot-kib 256` for 4+2.
+With `k` that is not a power of two, the rounding costs space. If the worker dies right after it moved a stripe,
 fragments on a chain that has left the table but still serves are not removed.
 
 ## Experiment: stripe new data directly

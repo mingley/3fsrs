@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command as Program, Stdio};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use threefs_core::{
 };
 use threefs_ec::{Chains, Change, Descriptor, EcStore, RemoteChains, State};
 use threefs_mgmtd::{Codec, Command, EncodingArgs, ManagerClient};
-use threefs_storage::{ClientConfig, ManagedMembership, StorageClient};
+use threefs_storage::{ClientConfig, MAX_VALUE, ManagedMembership, StorageClient};
 
 const BUDGET: Duration = Duration::from_secs(60);
 const SOURCE: ChainId = ChainId(1);
@@ -75,6 +76,17 @@ fn succeed(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// Space that the files of these targets take up on disk.
+fn occupied(root: &Scratch, targets: [u32; 3]) -> u64 {
+    let files = targets.into_iter().flat_map(|target| {
+        let dir = root.0.join(format!("target{target}"));
+        fs::read_dir(dir).unwrap()
+    });
+    files
+        .map(|file| file.unwrap().metadata().unwrap().blocks() * 512)
+        .sum()
+}
+
 fn free_address() -> String {
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     probe.local_addr().unwrap().to_string()
@@ -83,7 +95,7 @@ fn free_address() -> String {
 /// A storage server with one target of a replicated chain and one that holds
 /// fragments in smaller slots, numbered `node` and `node + 10`.
 fn storage(root: &Scratch, managers: &str, node: u32) -> Process {
-    let targets = [(node, "1024"), (node + 10, "64")].map(|(target, slot)| {
+    let targets = [(node, "1024"), (node + 10, "512")].map(|(target, slot)| {
         let dir = root.0.join(format!("target{target}"));
         let dir = dir.to_str().unwrap().to_owned();
         let id = target.to_string();
@@ -105,8 +117,9 @@ fn storage(root: &Scratch, managers: &str, node: u32) -> Process {
     Process::start(&[&args[..], &addresses].concat(), "listening ")
 }
 
+/// As large as a chunk can be, or a little less.
 fn value(seed: usize) -> Bytes {
-    (0..30_000 + seed * 4_001)
+    (0..MAX_VALUE - seed * 1_001)
         .map(|i| (i.wrapping_mul(31 + seed) >> 3) as u8)
         .collect()
 }
@@ -226,25 +239,28 @@ async fn the_daemon_converts_and_refills_a_replaced_server() -> Result<()> {
         })
         .await;
     };
+    let empty = [[1, 2, 3], [11, 12, 13]].map(|targets| occupied(&root, targets));
     for index in 0..KEYS {
         put(index).await;
     }
+    let copies = occupied(&root, [1, 2, 3]);
 
     // A single pass, then the daemon for whatever comes next.
-    let report = succeed(&["ec-worker", "once", &managers, "--min-bytes=1"]);
+    let report = succeed(&["ec-worker", "once", &managers]);
     assert!(
         report.contains(&format!("convert: converted={KEYS} ")),
         "{report}"
     );
     check(&store, KEYS).await?;
-    let report = succeed(&["ec-worker", "once", &managers, "--min-bytes=1", "--verify"]);
+    let after = [[1, 2, 3], [11, 12, 13]].map(|targets| occupied(&root, targets));
+    let user: usize = (0..KEYS).map(|index| value(index).len()).sum();
+    println!("{user} bytes of data: empty {empty:?}, copies {copies}, then {after:?}");
+    let share = |bytes: u64| bytes as f64 / user as f64;
+    assert!((2.9..3.2).contains(&share(copies - empty[0])));
+    assert!((1.4..1.7).contains(&share(after[1] - empty[1])));
+    let report = succeed(&["ec-worker", "once", &managers, "--verify"]);
     assert_eq!(report, "maintain:\nconvert:\n");
-    let options = [
-        "--min-bytes=1",
-        "--cold-after=1",
-        "--convert-every=1",
-        "--maintain-every=1",
-    ];
+    let options = ["--cold-after=1", "--convert-every=1", "--maintain-every=1"];
     let run = [&["ec-worker", "run", managers.as_str()], &options[..]].concat();
     let _worker = Process::start(&run, "running");
     put(KEYS).await;
@@ -252,6 +268,10 @@ async fn the_daemon_converts_and_refills_a_replaced_server() -> Result<()> {
         whole(&store, KEYS).await
     })
     .await;
+
+    // It took the space that the converted copies gave up.
+    let reused = occupied(&root, [1, 2, 3]);
+    assert!(reused < after[0] + (1 << 19), "{after:?}, then {reused}");
 
     // Reads go on while one server and its fragments are gone.
     drop(servers[2].take());
