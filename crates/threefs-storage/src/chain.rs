@@ -4,14 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, NodeId, Result, StatusCode,
-    ThreeFsError, crc32c,
+    ThreeFsError,
 };
 use threefs_net::Transport;
-use threefs_proto::MessagePacket;
-use tokio::sync::{Mutex, RwLock};
+use threefs_proto::{MessagePacket, RawPayload};
+use tokio::sync::RwLock;
 
+use crate::gates::KeyGates;
 use crate::value::{self, Mutation, Outcome, RequestId};
-use crate::wire::{Image, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View};
+use crate::wire::{self, Image, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View};
 use crate::{ReadRange, batch};
 
 /// A single coordinator for an ordered set of durable replicas. Share this
@@ -26,7 +27,7 @@ pub struct Chain<T> {
     peers: Vec<NodeId>,
     transport: T,
     via_head: bool,
-    serial: [Mutex<()>; 256],
+    serial: KeyGates,
     maintenance: RwLock<()>,
     next: AtomicU64,
 }
@@ -65,7 +66,7 @@ impl<T: Transport> Chain<T> {
             peers,
             transport,
             via_head: false,
-            serial: std::array::from_fn(|_| Mutex::new(())),
+            serial: KeyGates::default(),
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
         })
@@ -80,10 +81,6 @@ impl<T: Transport> Chain<T> {
 
     fn tail(&self) -> NodeId {
         *self.peers.last().unwrap()
-    }
-
-    fn stripe(&self, id: &ChunkId) -> &Mutex<()> {
-        &self.serial[crc32c(id.as_bytes()) as usize % self.serial.len()]
     }
 
     async fn rpc(&self, peer: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {
@@ -123,14 +120,19 @@ impl<T: Transport> Chain<T> {
 
     // On any ambiguous failure, leave the intent durable at the head. A new
     // writer must finish this exact image before advancing the version.
-    async fn propagate(&self, id: &ChunkId, image: &Image, staged_head: bool) -> Result<()> {
+    async fn propagate(
+        &self,
+        id: &ChunkId,
+        version: ChunkVer,
+        body: RawPayload,
+        staged_head: bool,
+    ) -> Result<()> {
         if self.via_head {
             // Replaying the head stage is intentional during recovery. The
             // receiver verifies an existing intent before resuming the chain.
-            let request = Request::Forward(image.clone()).packet(self.chain, self.epoch, id, 0)?;
-            return self.ack(self.peers[0], request).await;
+            return self.ack(self.peers[0], wire::forward_packet(body)).await;
         }
-        let (stage, publish) = image.packets(self.chain, self.epoch, id)?;
+        let (stage, publish) = wire::stage_packets(body);
         let predecessors = &self.peers[..self.peers.len() - 1];
         for &peer in predecessors.iter().skip(usize::from(staged_head)) {
             self.ack(peer, stage.clone()).await?;
@@ -138,7 +140,7 @@ impl<T: Transport> Chain<T> {
         // The atomic put at the tail is the write's linearization point.
         self.ack(self.tail(), publish).await?;
         if !predecessors.is_empty() {
-            let commit = Request::Commit(image.version).packet(self.chain, self.epoch, id, 0)?;
+            let commit = Request::Commit(version).packet(self.chain, self.epoch, id, 0)?;
             for &peer in predecessors.iter().rev() {
                 self.ack(peer, commit.clone()).await?;
             }
@@ -156,7 +158,8 @@ impl<T: Transport> Chain<T> {
                 return Err(conflict("nonconsecutive pending image"));
             }
             value::read(&image)?;
-            self.propagate(id, &image, true).await?;
+            let body = image.body(self.chain, self.epoch, id)?;
+            self.propagate(id, image.version, body, true).await?;
             return Ok(Some(image));
         }
         Ok(head.committed)
@@ -166,7 +169,7 @@ impl<T: Transport> Chain<T> {
     /// safe even if the original tail or reverse acknowledgement was lost.
     pub async fn recover(&self, id: &ChunkId) -> Result<()> {
         let _serving = self.maintenance.read().await;
-        let _key = self.stripe(id).lock().await;
+        let _key = self.serial.lock(id).await;
         let head = self.view(self.peers[0], id, Request::Inspect).await?;
         self.finish_pending(id, head).await?;
         Ok(())
@@ -182,26 +185,29 @@ impl<T: Transport> Chain<T> {
         flags: FeatureFlags,
     ) -> Result<ChunkVer> {
         let _serving = self.maintenance.read().await;
-        let _key = self.stripe(id).lock().await;
+        let _key = self.serial.lock(id).await;
         let query = match &op {
             Mutation::Write { offset: 0, data } if (1..=value::MAX_VALUE).contains(&data.len()) => {
                 Request::InspectWrite(data.len() as u32)
             }
             _ => Request::Inspect,
         };
+        // Build the next image inside the request that will carry it.
+        let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
         let outcome = match self.rpc(self.peers[0], id, query).await? {
-            Reply::Covered(prefix) => value::apply_covered(&prefix, request, &op, flags)?,
+            Reply::Covered(old) => value::draft_covered(&old, prefix, request, &op, flags)?,
             Reply::View(head) => {
                 let previous = self.finish_pending(id, head).await?;
-                value::apply(previous.as_ref(), request, &op, flags)?
+                value::draft(previous.as_ref(), prefix, request, &op, flags)?
             }
             _ => return Err(invalid("expected head state")),
         };
         match outcome {
             Outcome::Duplicate(version) => Ok(version),
-            Outcome::Update(image) => {
-                self.propagate(id, &image, false).await?;
-                Ok(image.version)
+            Outcome::Update(next) => {
+                self.propagate(id, next.version, next.body.into(), false)
+                    .await?;
+                Ok(next.version)
             }
         }
     }

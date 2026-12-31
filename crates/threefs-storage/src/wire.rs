@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
-use threefs_proto::{MessagePacket, ServiceId};
+use threefs_proto::{MessagePacket, RawPayload, ServiceId};
 
 pub const MAX_KEY: usize = 4096;
 pub const MAX_IMAGE: usize = 1 << 20;
@@ -173,6 +173,45 @@ fn get_id(input: &mut Bytes) -> Result<Option<ChunkId>> {
     Ok((!key.is_empty()).then(|| ChunkId::new(key.as_ref())))
 }
 
+/// Everything before the image in a request that carries one. The caller
+/// appends the version, length and bytes to build a body without a copy.
+pub fn image_prefix(chain: ChainId, epoch: ChainVersion, id: &ChunkId) -> Result<BytesMut> {
+    let mut out = BytesMut::with_capacity(11 + id.as_bytes().len());
+    out.put_u8(SCHEMA);
+    out.put_u32(chain.get());
+    out.put_u32(epoch.get());
+    put_id(&mut out, Some(id))?;
+    Ok(out)
+}
+
+/// The header alone selects the role of an immutable image body. Clones
+/// share both the allocation and the cached wire CRC.
+pub fn forward_packet(body: RawPayload) -> MessagePacket {
+    MessagePacket::request(ServiceId::Storage, FORWARD, 0, body)
+}
+
+/// The same body as a stage for predecessors and a publication for the tail.
+pub fn stage_packets(body: RawPayload) -> (MessagePacket, MessagePacket) {
+    let stage = MessagePacket::request(ServiceId::Storage, STAGE, 0, body);
+    let mut publish = stage.clone();
+    publish.header.method_id = PUBLISH;
+    (stage, publish)
+}
+
+/// A clean read's reply body and the image inside that same allocation.
+pub fn read_reply(image: &Image) -> Result<(RawPayload, Image)> {
+    let mut out = BytesMut::with_capacity(10 + image.bytes.len());
+    out.put_u8(SCHEMA);
+    out.put_u8(1);
+    image.write(&mut out)?;
+    let body = out.freeze();
+    let shared = Image {
+        version: image.version,
+        bytes: body.slice(10..),
+    };
+    Ok((body.into(), shared))
+}
+
 impl Image {
     /// Hash the entire persisted representation, including all retry receipts.
     /// ID and version are compared independently as fields of each row.
@@ -180,18 +219,22 @@ impl Image {
         Sha256::digest(&self.bytes).into()
     }
 
-    /// The header selects the destination role. Immutable bodies, including
-    /// the cached wire CRC, are identical across the entire forward pass.
+    /// A request body for replaying an image received from another replica.
+    pub fn body(&self, chain: ChainId, epoch: ChainVersion, id: &ChunkId) -> Result<RawPayload> {
+        let mut out = image_prefix(chain, epoch, id)?;
+        out.reserve(8 + self.bytes.len());
+        self.write(&mut out)?;
+        Ok(out.freeze().into())
+    }
+
+    #[cfg(test)]
     pub fn packets(
         &self,
         chain: ChainId,
         epoch: ChainVersion,
         id: &ChunkId,
     ) -> Result<(MessagePacket, MessagePacket)> {
-        let stage = Request::Stage(self.clone()).packet(chain, epoch, id, 0)?;
-        let mut publish = stage.clone();
-        publish.header.method_id = PUBLISH;
-        Ok((stage, publish))
+        Ok(stage_packets(self.body(chain, epoch, id)?))
     }
 
     fn write(&self, out: &mut BytesMut) -> Result<()> {
@@ -220,6 +263,14 @@ impl Image {
 impl Request {
     pub fn is_forward(packet: &MessagePacket) -> bool {
         packet.header.method_id == FORWARD
+    }
+
+    /// Requests that a hot replica can answer from memory.
+    pub fn may_skip_disk(packet: &MessagePacket) -> bool {
+        matches!(
+            packet.header.method_id,
+            READ | READ_BATCH | INSPECT | INSPECT_WRITE
+        )
     }
 
     /// Reuse the validated body and its wire CRC through the entire hop.

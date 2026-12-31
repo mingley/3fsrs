@@ -92,9 +92,17 @@ impl Mutation {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub(crate) enum Outcome<T = Image> {
     Duplicate(ChunkVer),
-    Update(Image),
+    Update(T),
+}
+
+/// A request body built in place around the next image. `prefix` holds the
+/// fields that precede it on the wire.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Draft {
+    pub version: ChunkVer,
+    pub body: Bytes,
 }
 
 fn receipt(row: &Row) -> (RequestId, ChunkVer, &[u8]) {
@@ -190,39 +198,47 @@ pub(crate) fn covered_prefix(image: &Image, coverage: u32) -> Result<Option<Imag
     }))
 }
 
-pub(crate) fn apply_covered(
-    prefix: &Image,
+/// Whether an omitted value is live, non-empty and at most `coverage` bytes.
+pub(crate) fn is_covered(prefix: &Image, coverage: u32) -> bool {
+    Value::decode(prefix, Some(coverage as usize)).is_ok()
+}
+
+pub(crate) fn draft_covered(
+    old: &Image,
+    prefix: BytesMut,
     request: RequestId,
     op: &Mutation,
     flags: FeatureFlags,
-) -> Result<Outcome> {
+) -> Result<Outcome<Draft>> {
     let Mutation::Write { offset: 0, data } = op else {
         return Err(corrupt());
     };
     // Since old.len() <= data.len(), applying to an empty live data slice
     // produces exactly the same bytes and retry decision as a full read.
-    let previous = Value::decode(prefix, Some(data.len()))?;
-    apply_to(prefix.version.get(), previous, request, op, flags)
+    let previous = Value::decode(old, Some(data.len()))?;
+    apply_to(old.version.get(), previous, prefix, request, op, flags)
 }
 
-pub(crate) fn apply(
+pub(crate) fn draft(
     previous: Option<&Image>,
+    prefix: BytesMut,
     request: RequestId,
     op: &Mutation,
     flags: FeatureFlags,
-) -> Result<Outcome> {
+) -> Result<Outcome<Draft>> {
     let current = previous.map_or(0, |image| image.version.get());
     let value = previous.map(Value::parse).transpose()?.unwrap_or_default();
-    apply_to(current, value, request, op, flags)
+    apply_to(current, value, prefix, request, op, flags)
 }
 
 fn apply_to(
     current: u32,
     Value { rows, data }: Value<'_>,
+    prefix: BytesMut,
     request: RequestId,
     op: &Mutation,
     flags: FeatureFlags,
-) -> Result<Outcome> {
+) -> Result<Outcome<Draft>> {
     let end = op.checked_end()?;
     // Decide retries before checking liveness. In particular a retried remove
     // succeeds with its original version, even after the key was recreated.
@@ -269,7 +285,11 @@ fn apply_to(
         ThreeFsError::new(StatusCode::VersionMismatch, "chunk version exhausted")
     })?);
     let size = HEADER_LEN + count * ROW_LEN + len;
-    let mut out = BytesMut::with_capacity(size);
+    let total = prefix.len() + 8 + size;
+    let mut out = prefix;
+    out.reserve(total - out.len());
+    out.put_u32(version.get());
+    out.put_u32(size as u32);
     out.put_slice(MAGIC);
     out.put_u8(u8::from(!matches!(op, Mutation::Remove)));
     out.put_u8(0);
@@ -291,18 +311,52 @@ fn apply_to(
     if let Mutation::Write { offset, data } = op {
         let start = *offset as usize;
         out.put_slice(&old[..start.min(old.len())]);
-        out.resize(size - len + start, 0);
+        out.resize(total - len + start, 0);
         out.put_slice(data);
         out.put_slice(&old[end.min(old.len())..]);
     } else {
         out.put_slice(&old[..len.min(old.len())]);
-        out.resize(size, 0);
+        out.resize(total, 0);
     }
-    debug_assert_eq!(out.len(), size);
-    Ok(Outcome::Update(Image {
+    debug_assert_eq!(out.len(), total);
+    Ok(Outcome::Update(Draft {
         version,
-        bytes: out.freeze(),
+        body: out.freeze(),
     }))
+}
+
+// Models and replica fixtures compare bare images.
+#[cfg(test)]
+impl Outcome<Draft> {
+    fn image(self) -> Outcome {
+        match self {
+            Self::Duplicate(version) => Outcome::Duplicate(version),
+            Self::Update(Draft { version, body }) => Outcome::Update(Image {
+                version,
+                bytes: body.slice(8..),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn apply(
+    previous: Option<&Image>,
+    request: RequestId,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome> {
+    Ok(draft(previous, BytesMut::new(), request, op, flags)?.image())
+}
+
+#[cfg(test)]
+pub(crate) fn apply_covered(
+    old: &Image,
+    request: RequestId,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome> {
+    Ok(draft_covered(old, BytesMut::new(), request, op, flags)?.image())
 }
 
 #[cfg(test)]
@@ -375,6 +429,7 @@ mod tests {
             assert_eq!(prefix.bytes.len(), HEADER_LEN + ROW_LEN * n);
             assert!(read(&prefix).is_err());
             assert!(covered_prefix(&next, 3)?.is_none());
+            assert!(is_covered(&prefix, 4) && !is_covered(&prefix, 3));
             for (request, op) in [
                 (id(1, 1, 7), write(0, "data")),
                 (id(1, 1, 7), write(0, "diff")),

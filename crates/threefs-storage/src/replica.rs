@@ -2,17 +2,16 @@
 //! operations for an engine must share this instance. The coordinator holds
 //! the chain guard across RPCs, while local locks never span a network wait.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, SyncPage};
-use threefs_core::{
-    ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
-};
-use threefs_proto::MessagePacket;
+use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_proto::{MessagePacket, RawPayload};
 
 use crate::ReadRange;
+use crate::cache::{HotChunkCache, INLINE_BYTES};
 use crate::wire::{
     BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary,
     View,
@@ -25,13 +24,7 @@ impl KeyLocks {
     // The map owns one reference while a key is active. Acquisition and
     // release never wait on the per-key lock while holding the map lock.
     fn run<T>(&self, id: &ChunkId, shared: bool, op: impl FnOnce() -> Result<T>) -> Result<T> {
-        let gate = self
-            .0
-            .lock()
-            .unwrap()
-            .entry(id.clone())
-            .or_default()
-            .clone();
+        let gate = self.gate(id);
         let result = if shared {
             let _read = gate.read().unwrap();
             op()
@@ -39,72 +32,40 @@ impl KeyLocks {
             let _write = gate.write().unwrap();
             op()
         };
+        self.release(id, gate);
+        result
+    }
+
+    /// Give up instead of waiting for a writer. An async worker may call this.
+    fn try_shared<T>(&self, id: &ChunkId, op: impl FnOnce() -> T) -> Option<T> {
+        let gate = self.gate(id);
+        let result = gate.try_read().ok().map(|_read| op());
+        self.release(id, gate);
+        result
+    }
+
+    fn gate(&self, id: &ChunkId) -> Arc<RwLock<()>> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default()
+            .clone()
+    }
+
+    fn release(&self, id: &ChunkId, gate: Arc<RwLock<()>>) {
         let mut keys = self.0.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
             keys.remove(id);
         }
         // Drop under the map lock so racing releases cannot both miss cleanup.
         drop(gate);
-        result
     }
 }
 
-struct Entry {
-    identity: Weak<Chunk>,
-    bytes: Bytes,
-}
-
-// At most 16 MiB of verified payload and 512 weak references per replica.
-// An immutable cached read can outlive the physical allocation independently.
-const SHARD_BYTES: usize = 1 << 20;
-const SHARD_ENTRIES: usize = 32;
-
-#[derive(Default)]
-struct HotChunkCache([Mutex<VecDeque<Entry>>; 16]);
-
-impl HotChunkCache {
-    fn read(&self, chunk: &Arc<Chunk>, verify: bool) -> Result<Bytes> {
-        let shard = &self.0[crc32c(chunk.meta().id.as_bytes()) as usize % self.0.len()];
-        let identity = Arc::downgrade(chunk);
-        {
-            let mut entries = shard.lock().unwrap();
-            if let Some(index) = entries.iter().position(|e| e.identity.ptr_eq(&identity)) {
-                let hit = entries.remove(index).unwrap();
-                // Scrubbing evicts even a valid cached copy before reading disk.
-                if !verify {
-                    let data = hit.bytes.clone();
-                    entries.push_front(hit);
-                    return Ok(data);
-                }
-            }
-        }
-        let bytes = Bytes::from(chunk.read()?);
-        if !verify && bytes.len() <= SHARD_BYTES {
-            let mut entries = shard.lock().unwrap();
-            let mut remaining = SHARD_BYTES - bytes.len();
-            entries.retain(|entry| {
-                if entry.identity.strong_count() == 0
-                    || entry.identity.ptr_eq(&identity)
-                    || entry.bytes.len() > remaining
-                {
-                    return false;
-                }
-                remaining -= entry.bytes.len();
-                true
-            });
-            entries.truncate(SHARD_ENTRIES - 1);
-            entries.push_front(Entry {
-                identity,
-                bytes: bytes.clone(),
-            });
-        }
-        Ok(bytes)
-    }
-}
-
-enum ReadState {
+enum ReadState<T = Image> {
     Dirty(Option<ChunkVer>),
-    Visible(Option<Image>),
+    Visible(Option<T>),
 }
 
 /// An internal storage endpoint. The tail publishes a write in one durable
@@ -132,6 +93,14 @@ fn identical(chunk: &Chunk, image: &Image) -> Result<()> {
     Ok(())
 }
 
+fn read_response(packet: &MessagePacket, state: ReadState<RawPayload>) -> Result<MessagePacket> {
+    match state {
+        ReadState::Visible(Some(body)) => Ok(packet.response(body)),
+        ReadState::Visible(None) => Reply::Visible(None).packet(packet),
+        ReadState::Dirty(floor) => Reply::Dirty(floor).packet(packet),
+    }
+}
+
 impl Replica {
     pub fn new(engine: Arc<ChunkEngine>, chain: ChainId, epoch: ChainVersion, tail: bool) -> Self {
         Self {
@@ -145,9 +114,7 @@ impl Replica {
     }
 
     pub fn clear_cache(&self) {
-        for shard in &self.cache.0 {
-            shard.lock().unwrap().clear();
-        }
+        self.cache.clear();
     }
 
     pub fn handle(&self, packet: MessagePacket) -> Result<MessagePacket> {
@@ -181,12 +148,21 @@ impl Replica {
                     next: page.next,
                 }
             }
-            Request::Read => match self.read_key(&id)? {
-                ReadState::Dirty(floor) => Reply::Dirty(floor),
-                ReadState::Visible(image) => Reply::Visible(image),
-            },
+            Request::Read => {
+                let state = self.locks.run(&id, true, || {
+                    self.read_state(&id, |chunk| {
+                        self.cache.reply(chunk, self.cache.hit(chunk)).map(Some)
+                    })
+                })?;
+                return read_response(&packet, state.expect("read from disk"));
+            }
             Request::ReadBatch(ranges) => {
-                return Ok(packet.response(self.read_batch(&ranges)?));
+                let body = self.read_batch(&ranges, |id| {
+                    self.locks.run(id, true, || {
+                        self.read_state(id, |chunk| self.cache.read(chunk).map(Some))
+                    })
+                })?;
+                return Ok(packet.response(body.expect("read from disk")));
             }
             Request::Inspect => self
                 .locks
@@ -217,6 +193,91 @@ impl Replica {
             Request::Commit(version) => self.locks.run(&id, false, || self.commit(&id, version))?,
         };
         reply.packet(&packet)
+    }
+
+    /// Answer entirely from memory, or decline with `None`. Never waits for a
+    /// writer, touches a file or copies more than [`INLINE_BYTES`], so an
+    /// async worker can call this directly. Uses the same key lock, dirty
+    /// check and verified images as [`Self::handle`].
+    pub(crate) fn handle_resident(&self, packet: &MessagePacket) -> Option<Result<MessagePacket>> {
+        if !Request::may_skip_disk(packet) {
+            return None;
+        }
+        self.resident(packet).transpose()
+    }
+
+    fn resident(&self, packet: &MessagePacket) -> Result<Option<MessagePacket>> {
+        let (chain, epoch, id, request) = Request::decode(packet)?;
+        if (chain, epoch) != (self.chain, self.epoch) {
+            return Err(mismatch("wrong chain or routing epoch"));
+        }
+        // A contended key declines exactly like an uncached one.
+        let coverage = match request {
+            Request::Read => {
+                let state = self.locks.try_shared(&id, || {
+                    self.read_state(&id, |chunk| {
+                        self.cache
+                            .hit(chunk)
+                            .filter(|hit| hit.is_cheap())
+                            .map(|hit| self.cache.reply(chunk, Some(hit)))
+                            .transpose()
+                    })
+                });
+                return state
+                    .transpose()?
+                    .flatten()
+                    .map(|state| read_response(packet, state))
+                    .transpose();
+            }
+            Request::ReadBatch(ranges) => {
+                if ranges.iter().map(|r| r.len as usize).sum::<usize>() > INLINE_BYTES {
+                    return Ok(None);
+                }
+                let body = self.read_batch(&ranges, |id| {
+                    self.locks
+                        .try_shared(id, || {
+                            self.read_state(id, |chunk| {
+                                Ok(self.cache.hit(chunk).map(|hit| hit.image))
+                            })
+                        })
+                        .transpose()
+                        .map(Option::flatten)
+                })?;
+                return Ok(body.map(|body| packet.response(body)));
+            }
+            Request::InspectWrite(len) => Some(len),
+            Request::Inspect => None,
+            _ => return Ok(None),
+        };
+        let reply = self
+            .locks
+            .try_shared(&id, || -> Result<_> {
+                let state = self.read_state(&id, |chunk| {
+                    if let Some(len) = coverage
+                        && let Some(prefix) = self.cache.covered(chunk, len)
+                    {
+                        return Ok(Some(Reply::Covered(prefix)));
+                    }
+                    let image = self.cache.hit(chunk).map(|hit| hit.image);
+                    Ok(image.filter(|i| i.bytes.len() <= INLINE_BYTES).map(|i| {
+                        Reply::View(View {
+                            committed: Some(i),
+                            pending: None,
+                        })
+                    }))
+                })?;
+                Ok(match state {
+                    Some(ReadState::Visible(reply)) => Some(reply.unwrap_or(Reply::View(View {
+                        committed: None,
+                        pending: None,
+                    }))),
+                    // A pending image has to be read back from its extent.
+                    _ => None,
+                })
+            })
+            .transpose()?
+            .flatten();
+        reply.map(|reply| reply.packet(packet)).transpose()
     }
 
     fn clean_page(&self, start: Option<&ChunkId>, limit: u16) -> Result<SyncPage> {
@@ -256,10 +317,7 @@ impl Replica {
                     "record changed during scrub",
                 ));
             }
-            let image = Image {
-                version: meta.version,
-                bytes: self.cache.read(&chunk, true)?,
-            };
+            let image = self.cache.verify(&chunk)?;
             crate::value::read(&image)?;
             Ok(image.digest())
         })?;
@@ -278,26 +336,30 @@ impl Replica {
         }
     }
 
-    fn read_key(&self, id: &ChunkId) -> Result<ReadState> {
-        self.locks.run(id, true, || {
-            // Return a dirty replica's floor without reading either extent.
-            let committed = self.committed(id)?;
-            if self.engine.pending(id).is_some() {
-                return Ok(ReadState::Dirty(committed.map(|c| c.meta().version)));
-            }
-            let image = if let Some(chunk) = committed {
-                Some(Image {
-                    version: chunk.meta().version,
-                    bytes: self.cache.read(&chunk, false)?,
-                })
-            } else {
-                None
-            };
-            Ok(ReadState::Visible(image))
-        })
+    /// Decide visibility under the key lock. `load` runs only for a clean
+    /// live version and may decline to produce it.
+    fn read_state<T>(
+        &self,
+        id: &ChunkId,
+        load: impl FnOnce(&Arc<Chunk>) -> Result<Option<T>>,
+    ) -> Result<Option<ReadState<T>>> {
+        // Return a dirty replica's floor without reading either extent.
+        let committed = self.committed(id)?;
+        if self.engine.pending(id).is_some() {
+            return Ok(Some(ReadState::Dirty(committed.map(|c| c.meta().version))));
+        }
+        let Some(chunk) = committed else {
+            return Ok(Some(ReadState::Visible(None)));
+        };
+        Ok(load(&chunk)?.map(|value| ReadState::Visible(Some(value))))
     }
 
-    fn read_batch(&self, ranges: &[ReadRange]) -> Result<Bytes> {
+    /// `None` as soon as `fetch` declines a key.
+    fn read_batch(
+        &self,
+        ranges: &[ReadRange],
+        fetch: impl Fn(&ChunkId) -> Result<Option<ReadState>>,
+    ) -> Result<Option<Bytes>> {
         let mut encoder = BatchEncoder::new(ranges)?;
         // The coordinator already groups keys. If a peer supplies interleaved
         // IDs, restore its order with compact copies. Never pin a full image
@@ -316,7 +378,9 @@ impl Replica {
             ])
         };
         for group in order.chunk_by(|&i, &j| ranges[i].id == ranges[j].id) {
-            let state = self.read_key(&ranges[group[0]].id)?;
+            let Some(state) = fetch(&ranges[group[0]].id)? else {
+                return Ok(None);
+            };
             let (version, value) = match &state {
                 ReadState::Visible(Some(image)) => {
                     (Some(image.version), crate::value::read(image)?)
@@ -351,34 +415,42 @@ impl Replica {
                 encoder.push(part)?;
             }
         }
-        encoder.finish()
+        encoder.finish().map(Some)
     }
 
     fn inspect(&self, id: &ChunkId, verify: bool, coverage: Option<u32>) -> Result<Reply> {
-        let committed = if let Some(chunk) = self.committed(id)? {
-            Some(Image {
-                version: chunk.meta().version,
-                bytes: self.cache.read(&chunk, verify)?,
-            })
-        } else {
-            None
-        };
-        let pending = if let Some(chunk) = self.engine.pending(id) {
-            Some(Image {
-                version: chunk.meta().version,
-                bytes: chunk.read()?.into(),
-            })
-        } else {
-            None
-        };
+        let current = self.committed(id)?;
+        let pending = self.engine.pending(id);
         // A pending write always needs its full image for replay. Check
         // this under the same key lock that supplied the committed value.
-        if pending.is_none()
-            && let (Some(len), Some(image)) = (coverage, &committed)
+        let coverage = coverage.filter(|_| pending.is_none());
+        if let (Some(len), Some(chunk)) = (coverage, &current)
+            && let Some(prefix) = self.cache.covered(chunk, len)
+        {
+            return Ok(Reply::Covered(prefix));
+        }
+        let committed = current
+            .map(|chunk| {
+                if verify {
+                    self.cache.verify(&chunk)
+                } else {
+                    self.cache.read(&chunk)
+                }
+            })
+            .transpose()?;
+        if let (Some(len), Some(image)) = (coverage, &committed)
             && let Some(prefix) = crate::value::covered_prefix(image, len)?
         {
             return Ok(Reply::Covered(prefix));
         }
+        let pending = pending
+            .map(|chunk| -> Result<_> {
+                Ok(Image {
+                    version: chunk.meta().version,
+                    bytes: chunk.read()?.into(),
+                })
+            })
+            .transpose()?;
         Ok(Reply::View(View { committed, pending }))
     }
 
@@ -415,11 +487,13 @@ impl Replica {
         if incoming <= previous || (!install && incoming - previous != 1) {
             return Err(mismatch("invalid chunk version progression"));
         }
-        if self.tail || install {
-            self.engine.put(id.clone(), image.version, &image.bytes)?;
+        let chunk = if self.tail || install {
+            self.engine.put(id.clone(), image.version, &image.bytes)?
         } else {
-            self.engine.stage(id.clone(), image.version, &image.bytes)?;
-        }
+            self.engine.stage(id.clone(), image.version, &image.bytes)?
+        };
+        // Already durable. A staged image stays unreachable until its commit.
+        self.cache.written(&chunk, &image);
         Ok(Reply::Ack)
     }
 
@@ -753,7 +827,9 @@ mod tests {
         let expected = ranges
             .iter()
             .map(|range| {
-                let bytes = r.read_batch(std::slice::from_ref(range))?;
+                let query =
+                    Request::ReadBatch(vec![range.clone()]).packet(CHAIN, EPOCH, &range.id, 7)?;
+                let bytes = r.handle(query)?.payload.bytes().clone();
                 let request =
                     Request::ReadBatch(vec![range.clone()]).packet(CHAIN, EPOCH, &range.id, 7)?;
                 let Reply::Batch(mut parts) = Reply::decode(&request.response(bytes))? else {
@@ -784,7 +860,7 @@ mod tests {
         let mut bytes = image(1, b"bad").bytes.to_vec();
         bytes[5] = 1; // reserved
         let chunk = r.engine.put(ChunkId::new([2]), ChunkVer(1), &bytes)?;
-        r.cache.read(&chunk, false)?;
+        r.cache.read(&chunk)?;
         let batch = Request::ReadBatch(vec![range(1, 0, 2), range(2, 9, 1)]);
         assert_eq!(
             run(&r, batch).unwrap_err().code(),
@@ -948,23 +1024,87 @@ mod tests {
     }
 
     #[test]
-    fn a_hot_shard_bounds_both_payload_bytes_and_entry_count() -> Result<()> {
+    fn resident_answers_match_disk_answers_and_never_wait_for_a_writer() -> Result<()> {
         let disk = Disk::new();
-        let r = disk.open(true);
-        let mut keys = (0_u32..)
-            .map(|i| ChunkId::new(i.to_be_bytes()))
-            .filter(|id| (crc32c(id.as_bytes()) as usize).is_multiple_of(r.cache.0.len()));
-        for (size, capacity) in [(1, SHARD_ENTRIES), (65536, SHARD_BYTES / 65536)] {
-            let bytes = vec![7; size];
-            for id in keys.by_ref().take(capacity + 1) {
-                let chunk = r.engine.put(id, ChunkVer(1), &bytes)?;
-                let first = r.cache.read(&chunk, false)?;
-                let hit = r.cache.read(&chunk, false)?;
-                assert_eq!(first.as_ptr(), hit.as_ptr());
+        let r = disk.open(false);
+        let key = |k: u8| ChunkId::new([k]);
+        let ask = |request: Request, k: u8| request.packet(CHAIN, EPOCH, &key(k), 9);
+        let store = |k: u8, image: &Image| -> Result<()> {
+            r.handle(ask(Request::Stage(image.clone()), k)?)?;
+            r.handle(ask(Request::Commit(image.version), k)?)?;
+            Ok(())
+        };
+        let first = image(1, b"value");
+        let removed = update(Some(&first), crate::Mutation::Remove);
+        // One: live. Two: tombstone. Three: dirty. Four: absent.
+        for k in 1..=3 {
+            store(k, &first)?;
+        }
+        store(2, &removed)?;
+        r.handle(ask(Request::Stage(image(2, b"next")), 3)?)?;
+
+        let requests = |k: u8| {
+            [
+                Request::Read,
+                Request::Inspect,
+                Request::InspectWrite(4),
+                Request::InspectWrite(5),
+                Request::ReadBatch(vec![range(k, 1, 2), range(1, 0, 9)]),
+            ]
+        };
+        let mut answers = Vec::new();
+        for k in 1..=4 {
+            for request in requests(k) {
+                let packet = ask(request.clone(), k)?;
+                let resident = r.handle_resident(&packet).transpose()?;
+                // Recovery must read a pending extent. Everything else that
+                // was just written is answered from memory.
+                let recovery =
+                    k == 3 && matches!(request, Request::Inspect | Request::InspectWrite(_));
+                assert_eq!(resident.is_none(), recovery, "{request:?} on key {k}");
+                answers.push((packet, resident));
             }
-            assert_eq!(r.cache.0[0].lock().unwrap().len(), capacity);
+        }
+        r.clear_cache();
+        for (packet, resident) in answers {
+            let request = Request::decode(&packet)?.3;
+            let live = !matches!(packet.payload.bytes()[11], 3 | 4);
+            let cold = r.handle_resident(&packet).transpose()?;
+            if live {
+                assert!(cold.is_none(), "{request:?} must decline without the bytes");
+            }
+            let reference = r.handle(packet)?;
+            for fast in [resident, cold].into_iter().flatten() {
+                assert_eq!(fast.encode()?, reference.encode()?, "{request:?}");
+            }
             r.clear_cache();
         }
+
+        // Warm key one again. A writer inside its key lock makes the fast
+        // path decline at once, while unrelated keys keep making progress.
+        r.handle(ask(Request::Read, 1)?)?;
+        r.locks.run(&key(1), false, || {
+            for request in requests(1) {
+                assert!(r.handle_resident(&ask(request, 1)?).is_none());
+            }
+            store(5, &first)?;
+            assert!(r.handle_resident(&ask(Request::Read, 5)?).is_some());
+            Ok(())
+        })?;
+        assert!(r.handle_resident(&ask(Request::Read, 1)?).is_some());
+        for (request, epoch) in [(Request::Read, 11), (Request::Inspect, 13)] {
+            let stale = request.packet(CHAIN, ChainVersion(epoch), &key(1), 9)?;
+            let error = r.handle_resident(&stale).unwrap().unwrap_err();
+            assert_eq!(error.code(), StatusCode::VersionMismatch);
+        }
+        for request in [
+            Request::Verify,
+            Request::Commit(ChunkVer(1)),
+            Request::Scrub { start: None },
+        ] {
+            assert!(r.handle_resident(&ask(request, 1)?).is_none());
+        }
+        assert!(r.locks.0.lock().unwrap().is_empty());
         Ok(())
     }
 

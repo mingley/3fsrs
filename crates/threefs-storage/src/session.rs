@@ -8,7 +8,8 @@ use std::sync::{Arc, Weak};
 use threefs_chunk::ChunkEngine;
 use threefs_core::{ChainId, NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::{TcpMesh, TcpServer, TcpTransport};
-use tokio::sync::RwLock;
+use threefs_proto::MessagePacket;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::forward::{self, Successor};
 use crate::{Chain, LocalRoute, Replica};
@@ -24,15 +25,40 @@ fn retired() -> ThreeFsError {
     )
 }
 
+async fn admit(gate: Weak<Gate>) -> Result<OwnedRwLockReadGuard<Option<Members>>> {
+    let admitted = gate.upgrade().ok_or_else(retired)?.read_owned().await;
+    if admitted.is_none() {
+        return Err(retired());
+    }
+    Ok(admitted)
+}
+
+/// Serve one packet. Requests answered from memory stay on this worker.
+/// Two thread handoffs would cost more than the whole lookup.
+async fn serve(gate: Weak<Gate>, node: NodeId, packet: MessagePacket) -> Result<MessagePacket> {
+    let admitted = admit(gate).await?;
+    if let Some(replica) = admitted.as_ref().and_then(|m| m.get(&node))
+        && let Some(reply) = replica.handle_resident(&packet)
+    {
+        return reply;
+    }
+    blocking(admitted, node, move |r| r.handle(packet)).await
+}
+
+#[cfg(test)]
 async fn dispatch<T: Send + 'static>(
     gate: Weak<Gate>,
     node: NodeId,
     task: impl FnOnce(&Replica) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let admitted = gate.upgrade().ok_or_else(retired)?.read_owned().await;
-    if admitted.is_none() {
-        return Err(retired());
-    }
+    blocking(admit(gate).await?, node, task).await
+}
+
+async fn blocking<T: Send + 'static>(
+    admitted: OwnedRwLockReadGuard<Option<Members>>,
+    node: NodeId,
+    task: impl FnOnce(&Replica) -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(move || {
         let replica = admitted
             .as_ref()
@@ -78,7 +104,7 @@ impl Session {
                 let next = next.clone();
                 async move {
                     forward::handle(next.as_ref(), packet, move |msg| {
-                        dispatch(target.clone(), node, move |r| r.handle(msg))
+                        serve(target.clone(), node, msg)
                     })
                     .await
                 }
