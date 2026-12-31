@@ -2,10 +2,14 @@
 
 use std::io::Write;
 
-use threefs_core::Result;
+use threefs_core::{Result, ThreeFsError};
 
+/// The client itself works on any [`threefs_client::FileStore`]. A command
+/// has nothing to connect to until storage serves one over the network.
 pub fn run(_args: &[String], _out: &mut impl Write) -> Result<()> {
-    threefs_client::FsClient::connect("local").map(|_| ())
+    Err(ThreeFsError::unimplemented(
+        "fs: storage chains are not reachable from a separate process yet",
+    ))
 }
 
 #[cfg(test)]

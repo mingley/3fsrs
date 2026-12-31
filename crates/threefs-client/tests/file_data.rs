@@ -41,7 +41,7 @@ fn inode(id: u64, chunk_size: u32, stripe: u32, seed: u64) -> Inode {
 }
 
 fn tables(count: u32) -> ChainTables {
-    let mut tables = ChainTables::default();
+    let tables = ChainTables::default();
     let chains = chains(1..=count);
     tables.insert(ChainTableId(1), ChainTableVersion(1), chains);
     tables
@@ -138,6 +138,6 @@ fn rejects_ranges_and_layouts_that_storage_cannot_hold() {
         let error = FileData::new(&inode(1, 1 << 20, 7, 0), &tables(9)).unwrap_err();
         assert_eq!(error.code(), StatusCode::InvalidArgument);
         let error = FileData::new(&inode(1, CHUNK, 7, 0), &ChainTables::default()).unwrap_err();
-        assert_eq!(error.code(), StatusCode::NotFound);
+        assert_eq!(error.code(), StatusCode::VersionMismatch);
     });
 }

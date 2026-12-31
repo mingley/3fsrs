@@ -31,6 +31,7 @@ Run `threefs status` for per-crate progress and see the
 | [Write experiment](docs/WRITE_EXPERIMENT.md) | Compare coordinator writes, peer forwarding and compact overwrite replies over loopback TCP |
 | [Engine comparison](docs/ENGINE_COMPARISON.md) | The chunk engine against the pinned DeepSeek engine on one machine, with limits |
 | [Cold reads](docs/COLD_READ_EXPERIMENT.md) | The blocking pool against io_uring with registered buffers, cold and from the page cache |
+| [File client](docs/FILE_CLIENT.md) | Guarantees, costs and limits of the native client |
 | [KVCache and BlobKV](docs/CACHE_CLIENTS.md) | Client formats, differences from upstream, reclamation safety and limits |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |

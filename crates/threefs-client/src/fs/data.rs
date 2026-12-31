@@ -7,6 +7,7 @@
 //! spans chunks is not, as in the reference implementation.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 use bytes::{Bytes, BytesMut};
 use threefs_core::{
@@ -22,22 +23,27 @@ use crate::store::{Fetch, FileStore, Task, fetch, join_all};
 
 const PAGE: usize = 256;
 
-/// Chain tables from the cluster's routing information.
+type Tables = BTreeMap<(ChainTableId, ChainTableVersion), Vec<ChainId>>;
+
+/// Chain tables from the cluster's routing information. Clones share them, so
+/// a new version reaches every client that was built from this value.
 #[derive(Debug, Clone, Default)]
-pub struct ChainTables(BTreeMap<(ChainTableId, ChainTableVersion), Vec<ChainId>>);
+pub struct ChainTables(Arc<RwLock<Tables>>);
 
 impl ChainTables {
-    pub fn insert(&mut self, id: ChainTableId, version: ChainTableVersion, chains: Vec<ChainId>) {
-        self.0.insert((id, version), chains);
+    pub fn insert(&self, id: ChainTableId, version: ChainTableVersion, chains: Vec<ChainId>) {
+        let mut tables = self.0.write().expect("chain table lock");
+        tables.insert((id, version), chains);
     }
 
     pub fn resolve(&self, at: ChainRef) -> Result<ChainId> {
-        self.0
+        let tables = self.0.read().expect("chain table lock");
+        tables
             .get(&(at.table, at.table_version))
             .and_then(|chains| Some(chains[at.position(chains.len())?]))
             .ok_or_else(|| {
                 ThreeFsError::new(
-                    StatusCode::NotFound,
+                    StatusCode::VersionMismatch,
                     "chain table version is not known here",
                 )
             })

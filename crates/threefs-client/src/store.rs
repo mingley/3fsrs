@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_proto::services::FilesystemStats;
 use threefs_storage::{MAX_BATCH_READS, MAX_VALUE, ReadRange, validate_read_batch};
 
 /// Bytes read at one committed version.
@@ -106,6 +107,85 @@ pub trait FileStore: ChunkStore {
         chain: ChainId,
         prefix: Vec<u8>,
     ) -> impl Future<Output = Result<Option<(ChunkId, u32)>>> + Send;
+
+    /// Capacity and free space of the whole store.
+    fn stats(&self) -> impl Future<Output = Result<FilesystemStats>> + Send;
+}
+
+impl<S: ChunkStore> ChunkStore for Arc<S> {
+    fn read(
+        &self,
+        chain: ChainId,
+        ranges: Vec<ReadRange>,
+    ) -> impl Future<Output = Result<Vec<Option<Versioned>>>> + Send {
+        (**self).read(chain, ranges)
+    }
+
+    fn put(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        data: Bytes,
+        expect: Expect,
+    ) -> impl Future<Output = Result<Decision>> + Send {
+        (**self).put(chain, id, data, expect)
+    }
+
+    fn remove(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        version: ChunkVer,
+    ) -> impl Future<Output = Result<Decision>> + Send {
+        (**self).remove(chain, id, version)
+    }
+
+    fn list(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ChunkId>>> + Send {
+        (**self).list(chain, prefix, after, limit)
+    }
+}
+
+impl<S: FileStore> FileStore for Arc<S> {
+    fn write(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        offset: u32,
+        data: Bytes,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).write(chain, id, offset, data)
+    }
+
+    fn resize(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        len: u32,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).resize(chain, id, len)
+    }
+
+    fn discard(&self, chain: ChainId, id: ChunkId) -> impl Future<Output = Result<()>> + Send {
+        (**self).discard(chain, id)
+    }
+
+    fn last(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<(ChunkId, u32)>>> + Send {
+        (**self).last(chain, prefix)
+    }
+
+    fn stats(&self) -> impl Future<Output = Result<FilesystemStats>> + Send {
+        (**self).stats()
+    }
 }
 
 /// One read addressed to a chain.
@@ -349,5 +429,20 @@ impl FileStore for MemoryStore {
             .take_while(|((at, id), _)| *at == chain && id.as_bytes().starts_with(&prefix))
             .filter_map(|((_, id), slot)| Some((id.clone(), slot.data.as_ref()?.len() as u32)))
             .last())
+    }
+
+    /// The capacity is nominal. Memory is the actual limit.
+    async fn stats(&self) -> Result<FilesystemStats> {
+        const CAPACITY: u64 = 1 << 40;
+        let map = self.0.lock().unwrap();
+        let used: usize = map
+            .values()
+            .flat_map(|slot| &slot.data)
+            .map(Bytes::len)
+            .sum();
+        Ok(FilesystemStats {
+            capacity_bytes: CAPACITY,
+            free_bytes: CAPACITY.saturating_sub(used as u64),
+        })
     }
 }

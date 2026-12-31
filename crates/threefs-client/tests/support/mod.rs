@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use threefs_client::{ChunkStore, Decision, Expect, MemoryStore, Versioned, WallClock};
+use threefs_client::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Versioned, WallClock};
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_proto::services::FilesystemStats;
 use threefs_storage::ReadRange;
+use tokio::sync::Notify;
 
 pub struct Rng(pub u64);
 
@@ -37,6 +39,8 @@ pub struct Inner {
     pub fail: AtomicU64,
     pub rng: Mutex<Option<Rng>>,
     hook: Mutex<Option<Hook>>,
+    /// Delay the reply to the next file update until this is notified.
+    pub hold: Mutex<Option<Arc<Notify>>>,
 }
 
 struct Hook {
@@ -213,6 +217,53 @@ impl ChunkStore for Flaky {
     ) -> Result<Vec<ChunkId>> {
         self.pause().await;
         self.0.memory.list(chain, prefix, after, limit).await
+    }
+}
+
+impl Flaky {
+    async fn update(&self, apply: impl Future<Output = Result<()>>) -> Result<()> {
+        self.trigger(false);
+        self.pause().await;
+        match self.fault() {
+            Fault::None => {
+                let hold = self.0.hold.lock().unwrap().take();
+                apply.await?;
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
+            }
+            Fault::Before => return Err(lost()),
+            Fault::After => {
+                apply.await?;
+                return Err(lost());
+            }
+        }
+        self.pause().await;
+        Ok(())
+    }
+}
+
+impl FileStore for Flaky {
+    async fn write(&self, chain: ChainId, id: ChunkId, offset: u32, data: Bytes) -> Result<()> {
+        self.update(self.0.memory.write(chain, id, offset, data))
+            .await
+    }
+
+    async fn resize(&self, chain: ChainId, id: ChunkId, len: u32) -> Result<()> {
+        self.update(self.0.memory.resize(chain, id, len)).await
+    }
+
+    async fn discard(&self, chain: ChainId, id: ChunkId) -> Result<()> {
+        self.update(self.0.memory.discard(chain, id)).await
+    }
+
+    async fn last(&self, chain: ChainId, prefix: Vec<u8>) -> Result<Option<(ChunkId, u32)>> {
+        self.pause().await;
+        self.0.memory.last(chain, prefix).await
+    }
+
+    async fn stats(&self) -> Result<FilesystemStats> {
+        self.0.memory.stats().await
     }
 }
 

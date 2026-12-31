@@ -1,0 +1,743 @@
+//! The file client against the real metadata service and a memory store.
+
+mod support;
+
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use support::{Flaky, Rng, chains, pattern, run};
+use threefs_client::fs::{ChainTables, RemoteMeta, StoredFiles};
+use threefs_client::{File, FsClient, FsConfig, OpenOptions};
+use threefs_core::{
+    ChainTableId, ChainTableVersion, Gid, NodeId, Result, StatusCode, ThreeFsError, Uid, UserInfo,
+};
+use threefs_meta::{
+    FixedChains, MetaServer, MetaStore, PartitionedKv, StoreOptions, SystemClock, WallClock,
+};
+use threefs_proto::services::*;
+use tokio::sync::Notify;
+
+const CHUNK: u32 = 1000;
+const HOUR: i64 = 3_600_000_000;
+
+/// Real time plus an offset that a test can move.
+#[derive(Clone, Default)]
+struct Shifted(Arc<AtomicI64>);
+
+impl WallClock for Shifted {
+    fn now_micros(&self) -> i64 {
+        SystemClock.now_micros() + self.0.load(Ordering::Relaxed)
+    }
+}
+
+type Store = MetaStore<PartitionedKv, StoredFiles<Flaky>>;
+
+/// Loses requests and replies on a seeded schedule.
+#[derive(Clone)]
+struct Meta {
+    store: Store,
+    /// Per mille of calls to fail, half of them after they took effect.
+    fail: Arc<AtomicU64>,
+    /// Fail one call after this many, once it took effect.
+    lose: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    rng: Arc<Mutex<Rng>>,
+}
+
+impl Meta {
+    async fn call<T>(&self, call: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let lost = || Err(ThreeFsError::new(StatusCode::TimedOut, "injected fault"));
+        let dice = self.rng.lock().unwrap().below(1000);
+        let limit = self.fail.load(Ordering::Relaxed);
+        if dice * 2 < limit {
+            return lost();
+        }
+        // Others can run before the request and before its reply arrives.
+        for _ in 0..dice % 3 {
+            tokio::task::yield_now().await;
+        }
+        let result = call.await;
+        for _ in 0..dice % 4 {
+            tokio::task::yield_now().await;
+        }
+        let lose = self.lose.load(Ordering::Relaxed);
+        self.lose.store(lose.saturating_sub(1), Ordering::Relaxed);
+        if dice < limit || lose == 1 {
+            return lost();
+        }
+        result
+    }
+}
+
+macro_rules! forward {
+    ($($method:ident: $request:ident -> $response:ident),+ $(,)?) => {
+        impl MetaService for Meta {
+            $(async fn $method(&self, request: $request) -> Result<$response> {
+                self.call(self.store.$method(request)).await
+            })+
+        }
+    };
+}
+
+forward! {
+    stat_path: StatPath -> Inode,
+    stat_inodes: StatInodes -> InodeBatch,
+    open_file: OpenFile -> OpenedFile,
+    create_file: CreateFile -> OpenedFile,
+    sync_file: SyncFile -> Inode,
+    close_file: CloseFile -> Inode,
+    make_directory: MakeDirectory -> Inode,
+    make_symlink: MakeSymlink -> Inode,
+    make_special: MakeSpecial -> Inode,
+    make_link: MakeLink -> Inode,
+    remove_entry: RemoveEntry -> MetaDone,
+    rename_entry: RenameEntry -> Inode,
+    list_directory: ListDirectory -> DirectoryPage,
+    set_attributes: SetAttributes -> Inode,
+    real_path: RealPath -> AbsolutePath,
+    lock_directory: LockDirectory -> MetaDone,
+    keep_alive: KeepAlive -> Lease,
+    prune_sessions: PruneSessions -> MetaDone,
+    stat_filesystem: StatFilesystem -> FilesystemStats,
+}
+
+type Fs = FsClient<Meta, Flaky>;
+
+struct Cluster {
+    meta: Meta,
+    data: Flaky,
+    tables: ChainTables,
+    clock: Shifted,
+}
+
+impl Cluster {
+    async fn new(seed: u64) -> Self {
+        let data = Flaky::seeded(seed, 0);
+        let tables = ChainTables::default();
+        tables.insert(ChainTableId(1), ChainTableVersion(1), chains(1..=5));
+        let fixed = FixedChains {
+            table: ChainTableId(1),
+            version: ChainTableVersion(1),
+            chains: 5,
+        };
+        let clock = Shifted::default();
+        let store = MetaStore::open(
+            PartitionedKv::in_memory(4).unwrap(),
+            StoredFiles::new(data.clone(), tables.clone(), 4),
+            fixed,
+            clock.clone(),
+            Layout::template(ChainTableId(1), CHUNK, 3),
+            StoreOptions::default(),
+        )
+        .await
+        .unwrap();
+        let meta = Meta {
+            store,
+            fail: Arc::default(),
+            lose: Arc::default(),
+            calls: Arc::default(),
+            rng: Arc::new(Mutex::new(Rng(seed ^ 77))),
+        };
+        Self {
+            meta,
+            data,
+            tables,
+            clock,
+        }
+    }
+
+    fn client(&self) -> Fs {
+        let tables = self.tables.clone();
+        FsClient::new(
+            self.meta.clone(),
+            self.data.clone(),
+            tables,
+            FsConfig::default(),
+        )
+    }
+
+    fn later(&self, micros: i64) {
+        self.clock.0.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
+fn root() -> UserInfo {
+    UserInfo {
+        uid: Uid(0),
+        gid: Gid(0),
+        groups: vec![],
+    }
+}
+
+fn at(path: &str) -> PathAt {
+    PathAt::root(path.to_owned())
+}
+
+fn code<T>(result: Result<T>) -> StatusCode {
+    result.err().expect("an error").code()
+}
+
+const RW: OpenOptions = OpenOptions::new(Access::ReadWrite);
+
+async fn length(fs: &Fs, path: &str) -> u64 {
+    let inode = fs.stat(&root(), at(path), true).await.unwrap();
+    inode.file().unwrap().length
+}
+
+async fn contents(fs: &Fs, path: &str) -> Bytes {
+    let options = OpenOptions::new(Access::Read);
+    let file = fs.open(&root(), at(path), options).await.unwrap();
+    file.read_at(0, 1 << 20).await.unwrap()
+}
+
+/// Repeat what storage faults interrupted, as an application would.
+macro_rules! insist {
+    ($call:expr) => {
+        loop {
+            match $call.await {
+                Err(error) if error.code() == StatusCode::TimedOut => {}
+                result => break result.unwrap(),
+            }
+        }
+    };
+}
+
+/// Two clients with faults everywhere. A client sees all that others synced.
+#[test]
+fn random_operations_match_byte_vectors() {
+    const FILES: usize = 2;
+    let mut checked = 0;
+    for seed in 0..60 {
+        run(async {
+            let mut rng = Rng(seed);
+            let cluster = Cluster::new(seed).await;
+            let clients = [cluster.client(), cluster.client()];
+            let mut model = vec![Vec::<u8>::new(); FILES];
+            for file in 0..FILES {
+                let options = RW.create(0o600).exclusive();
+                let path = at(&format!("f{file}"));
+                let file = clients[0].open(&root(), path, options).await.unwrap();
+                file.close().await.unwrap();
+            }
+            cluster.meta.fail.store(150, Ordering::Relaxed);
+            cluster.data.0.fail.store(100, Ordering::Relaxed);
+            let mut open: Vec<Option<File<Meta, Flaky>>> = (0..FILES * 3).map(|_| None).collect();
+            for _ in 0..80 {
+                let slot = rng.below(open.len() as u64) as usize;
+                let name = slot % FILES;
+                let path = format!("f{name}");
+                let client = &clients[slot / FILES % 2];
+                if open[slot].is_none() {
+                    let mut options = RW.create(0o600);
+                    if rng.below(5) == 0 {
+                        for other in open.iter().skip(name).step_by(FILES).flatten() {
+                            insist!(other.sync());
+                        }
+                        options = options.truncate();
+                        model[name].clear();
+                    }
+                    open[slot] = Some(insist!(client.open(&root(), at(&path), options.clone())));
+                    continue;
+                }
+                let action = rng.below(10);
+                if action >= 4 {
+                    // These depend on what the other handles did.
+                    for other in open.iter().skip(name).step_by(FILES).flatten() {
+                        if rng.below(2) == 0 {
+                            insist!(other.sync_lazy());
+                        } else {
+                            insist!(other.sync());
+                        }
+                    }
+                }
+                let file = open[slot].as_ref().unwrap();
+                let bytes = &mut model[name];
+                match action {
+                    0..=2 => {
+                        let data = pattern(rng.below(2500) as usize, rng.next());
+                        let offset = rng.below(6000) as usize;
+                        insist!(file.write_at(offset as u64, data.clone()));
+                        if !data.is_empty() {
+                            bytes.resize(bytes.len().max(offset + data.len()), 0);
+                            bytes[offset..offset + data.len()].copy_from_slice(&data);
+                        }
+                        // One's own writes are visible without a sync.
+                        let read = file.read_at(offset as u64, data.len()).await.unwrap();
+                        assert_eq!(read, data, "seed {seed}");
+                    }
+                    3 => {
+                        insist!(file.close());
+                        assert_eq!(
+                            code(file.write_at(0, Bytes::new()).await),
+                            StatusCode::InvalidArgument
+                        );
+                        open[slot] = None;
+                    }
+                    4 => {
+                        let size = rng.below(7000);
+                        insist!(file.truncate(size));
+                        bytes.resize(size as usize, 0);
+                    }
+                    5 => {
+                        let data = pattern(1 + rng.below(1500) as usize, rng.next());
+                        // An append with an unknown outcome is not repeated.
+                        cluster.data.heal();
+                        let offset = file.append(data.clone()).await.unwrap();
+                        cluster.data.0.fail.store(100, Ordering::Relaxed);
+                        assert_eq!(offset, bytes.len() as u64, "seed {seed}");
+                        bytes.extend_from_slice(&data);
+                    }
+                    6 => {
+                        assert_eq!(
+                            length(client, &path).await,
+                            bytes.len() as u64,
+                            "seed {seed}"
+                        );
+                    }
+                    _ => {
+                        let offset = rng.below(8000);
+                        let len = rng.below(5000) as usize;
+                        let read = file.read_at(offset, len).await.unwrap();
+                        let start = bytes.len().min(offset as usize);
+                        let end = bytes.len().min(offset as usize + len);
+                        assert_eq!(read, bytes[start..end], "seed {seed}");
+                        checked += 1;
+                    }
+                }
+            }
+            for file in open.iter().flatten() {
+                insist!(file.close());
+            }
+            for (name, bytes) in model.iter().enumerate() {
+                let path = format!("f{name}");
+                assert_eq!(length(&clients[1], &path).await, bytes.len() as u64);
+                assert_eq!(contents(&clients[0], &path).await, bytes[..]);
+            }
+            // With all sessions closed, removal frees every chunk.
+            for name in 0..FILES {
+                let path = at(&format!("f{name}"));
+                clients[0]
+                    .remove(&root(), path, RemoveKind::File)
+                    .await
+                    .unwrap();
+            }
+            cluster.data.heal();
+            cluster.later(HOUR);
+            for _ in 0..3 {
+                cluster.meta.store.collect().await.unwrap();
+                cluster.later(HOUR);
+            }
+            assert_eq!(cluster.data.live(), 0, "seed {seed}");
+        });
+    }
+    assert!(checked > 500, "{checked}");
+}
+
+#[test]
+fn expired_sessions_are_opened_again() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let expire = || async {
+            cluster.later(HOUR);
+            let done = cluster.meta.store.collect().await.unwrap();
+            assert_eq!(done.sessions, 1);
+        };
+        let options = RW.create(0o600);
+        let file = fs.open(&root(), at("f"), options).await.unwrap();
+
+        file.write_at(0, pattern(1500, 1)).await.unwrap();
+        expire().await;
+        // The service took the length from storage.
+        assert_eq!(length(&fs, "f").await, 1500);
+        file.write_at(1500, pattern(1500, 2)).await.unwrap();
+        file.sync().await.unwrap();
+        assert_eq!(length(&fs, "f").await, 3000);
+
+        expire().await;
+        file.truncate(700).await.unwrap();
+        assert_eq!(length(&fs, "f").await, 700);
+
+        file.write_at(700, pattern(2000, 3)).await.unwrap();
+        expire().await;
+        file.close().await.unwrap();
+        assert_eq!(length(&fs, "f").await, 2700);
+
+        // With a lease, the same time passes without harm.
+        let file = fs.open(&root(), at("f"), RW).await.unwrap();
+        for _ in 0..4 {
+            assert_eq!(fs.maintain().await.unwrap(), Duration::from_secs(300));
+            cluster.later(600_000_000);
+            assert_eq!(cluster.meta.store.collect().await.unwrap().sessions, 0);
+        }
+        file.close().await.unwrap();
+    });
+}
+
+#[test]
+fn dropped_files_are_settled_in_the_background() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let options = RW.create(0o600);
+        let file = fs.open(&root(), at("f"), options).await.unwrap();
+        file.write_at(0, pattern(3500, 1)).await.unwrap();
+        drop(file);
+        assert_eq!(length(&fs, "f").await, 0);
+        fs.maintain().await.unwrap();
+        assert_eq!(length(&fs, "f").await, 3500);
+        fs.remove(&root(), at("f"), RemoveKind::File).await.unwrap();
+        cluster.later(HOUR);
+        cluster.meta.store.collect().await.unwrap();
+        cluster.meta.store.collect().await.unwrap();
+        assert_eq!(cluster.data.live(), 0);
+    });
+}
+
+#[test]
+fn an_interrupted_write_leaves_no_hidden_data() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let file = fs.open(&root(), at("f"), RW.create(0o600)).await;
+        let file = file.unwrap();
+        // Only the first of four chunks is written.
+        cluster.data.0.cut.store(2, Ordering::Relaxed);
+        let failed = file.write_at(0, pattern(4000, 1)).await;
+        assert_eq!(code(failed), StatusCode::TimedOut);
+        cluster.data.0.cut.store(0, Ordering::Relaxed);
+        file.sync().await.unwrap();
+        assert_eq!(length(&fs, "f").await, 1000);
+
+        // Cancelled once it reached storage.
+        let write = file.write_at(5000, pattern(1000, 2));
+        let updates = &cluster.data.0.updates;
+        let before = updates.load(Ordering::Relaxed);
+        let applied = async {
+            while updates.load(Ordering::Relaxed) == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = applied => {}
+            done = write => panic!("not cancelled: {done:?}"),
+        }
+        file.close().await.unwrap();
+        let shown = length(&fs, "f").await;
+        assert_eq!(shown, 6000);
+        assert_eq!(contents(&fs, "f").await[5000..], pattern(1000, 2));
+    });
+}
+
+/// Every request can lose its reply without taking effect twice.
+#[test]
+fn lost_replies_are_harmless() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let user = root();
+        let lose = |after| cluster.meta.lose.store(after, Ordering::Relaxed);
+        lose(1);
+        let made = fs.make_directory(&user, at("d"), 0o700, false, None);
+        made.await.unwrap();
+        lose(1);
+        let options = RW.create(0o600).exclusive();
+        let file = fs.open(&user, at("d/f"), options).await.unwrap();
+        file.write_at(0, pattern(2500, 1)).await.unwrap();
+        lose(1);
+        file.sync().await.unwrap();
+        lose(1);
+        file.truncate(100).await.unwrap();
+        assert_eq!(file.inode().file().unwrap().truncate_version, 1);
+        lose(1);
+        file.close().await.unwrap();
+        lose(1);
+        let renamed = fs.rename(&user, at("d/f"), at("g"), RenameKind::NoReplace);
+        renamed.await.unwrap();
+        lose(1);
+        fs.remove(&user, at("d"), RemoveKind::Directory)
+            .await
+            .unwrap();
+        assert_eq!(contents(&fs, "g").await, pattern(2500, 1)[..100]);
+        assert_eq!(cluster.meta.lose.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn concurrent_writes_and_syncs_lose_nothing() {
+    for seed in 0..10 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let fs = cluster.client();
+            let file = fs.open(&root(), at("f"), RW.create(0o600)).await;
+            let file = Arc::new(file.unwrap());
+            let mut tasks = Vec::new();
+            for part in 0..40 {
+                let file = file.clone();
+                let fs = fs.clone();
+                tasks.push(tokio::spawn(async move {
+                    let data = pattern(700, part);
+                    let offset = part * 700;
+                    file.write_at(offset, data).await.unwrap();
+                    if part % 3 == 0 {
+                        file.sync().await.unwrap();
+                        assert!(length(&fs, "f").await >= offset + 700);
+                    }
+                    let tail = pattern(300, part + 100);
+                    let end = file.append(tail.clone()).await.unwrap();
+                    (end, tail)
+                }));
+            }
+            let mut tails = Vec::new();
+            for task in tasks {
+                tails.push(task.await.unwrap());
+            }
+            tails.sort_unstable_by_key(|(end, _)| *end);
+            for pair in tails.windows(2) {
+                assert!(pair[0].0 + 300 <= pair[1].0, "seed {seed}");
+            }
+            file.close().await.unwrap();
+            assert_eq!(
+                length(&fs, "f").await,
+                contents(&fs, "f").await.len() as u64
+            );
+        });
+    }
+}
+
+/// The service must not take the end of a write for current if another client
+/// cut the file in the meantime.
+#[test]
+fn a_write_races_with_a_truncation() {
+    let mut outcomes = [0, 0];
+    for seed in 0..200 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let (a, b) = (cluster.client(), cluster.client());
+            let file = a.open(&root(), at("f"), RW.create(0o600)).await.unwrap();
+            file.write_at(0, pattern(3000, 1)).await.unwrap();
+            file.sync().await.unwrap();
+            let user = root();
+            let refresh = async {
+                for _ in 0..8 {
+                    file.length().await.unwrap();
+                }
+            };
+            let (written, cut, ()) = tokio::join!(
+                file.write_at(3000, pattern(1000, 2)),
+                b.truncate(&user, at("f"), 10),
+                refresh,
+            );
+            written.unwrap();
+            cut.unwrap();
+            file.close().await.unwrap();
+            let space = a.stat_filesystem(&user).await.unwrap();
+            let survived = space.capacity_bytes - space.free_bytes > 10;
+            let expected = if survived { 4000 } else { 10 };
+            assert_eq!(length(&b, "f").await, expected, "seed {seed}");
+            outcomes[usize::from(survived)] += 1;
+        });
+    }
+    assert!(outcomes.iter().all(|&count| count > 10), "{outcomes:?}");
+}
+
+#[test]
+fn a_late_reply_does_not_restore_a_cut_length() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let (a, b) = (cluster.client(), cluster.client());
+        let file = a.open(&root(), at("f"), RW.create(0o600)).await.unwrap();
+        file.write_at(0, pattern(500, 1)).await.unwrap();
+        file.sync().await.unwrap();
+        let reply = Arc::new(Notify::new());
+        *cluster.data.0.hold.lock().unwrap() = Some(reply.clone());
+        let cut = async {
+            tokio::task::yield_now().await;
+            while cluster.data.0.hold.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+            b.truncate(&root(), at("f"), 10).await.unwrap();
+            assert_eq!(file.length().await.unwrap(), 10);
+            reply.notify_one();
+        };
+        let (written, ()) = tokio::join!(file.write_at(500, pattern(400, 2)), cut);
+        written.unwrap();
+        assert_eq!(file.length().await.unwrap(), 10);
+        file.close().await.unwrap();
+        assert_eq!(length(&b, "f").await, 10);
+    });
+}
+
+#[test]
+fn a_failed_report_is_repeated() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let config = FsConfig {
+            retry_for: Duration::ZERO,
+            ..FsConfig::default()
+        };
+        let tables = cluster.tables.clone();
+        let fs = FsClient::new(cluster.meta.clone(), cluster.data.clone(), tables, config);
+        let file = fs.open(&root(), at("f"), RW.create(0o600)).await.unwrap();
+        file.write_at(0, pattern(1500, 1)).await.unwrap();
+        cluster.meta.fail.store(2000, Ordering::Relaxed);
+        assert_eq!(code(file.sync().await), StatusCode::TimedOut);
+        assert_eq!(code(file.close().await), StatusCode::TimedOut);
+        cluster.meta.fail.store(0, Ordering::Relaxed);
+        file.sync().await.unwrap();
+        assert_eq!(length(&fs, "f").await, 1500);
+        file.close().await.unwrap();
+    });
+}
+
+#[test]
+fn reads_and_attributes_follow_other_clients() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let (a, b) = (cluster.client(), cluster.client());
+        let writer = a.open(&root(), at("f"), RW.create(0o600)).await.unwrap();
+        let options = OpenOptions::new(Access::Read);
+        let reader = b.open(&root(), at("f"), options).await.unwrap();
+        assert!(reader.read_at(0, 10).await.unwrap().is_empty());
+        let denied = reader.write_at(0, pattern(1, 1)).await;
+        assert_eq!(code(denied), StatusCode::PermissionDenied);
+
+        // The service records small growth lazily. Nobody notices.
+        for end in 1..=5_u64 {
+            writer.write_at(end * 100 - 1, pattern(1, 1)).await.unwrap();
+            writer.sync_lazy().await.unwrap();
+            assert_eq!(length(&b, "f").await, end * 100);
+            let page = b.list(&root(), at(""), "", 0, true).await.unwrap();
+            let inode = page.entries[0].attributes.as_ref().unwrap();
+            assert_eq!(inode.file().unwrap().length, end * 100);
+            assert_eq!(
+                reader.read_at(0, 1000).await.unwrap().len() as u64,
+                end * 100
+            );
+        }
+        let recorded = cluster.meta.store.stat_inodes(StatInodes {
+            inodes: vec![writer.inode().id],
+        });
+        let recorded = recorded.await.unwrap().inodes.remove(0).unwrap();
+        assert!(recorded.file().unwrap().lazy_length);
+
+        // The reader still remembers a longer file.
+        writer.truncate(50).await.unwrap();
+        assert_eq!(reader.read_at(0, 1000).await.unwrap().len(), 50);
+
+        // A full read needs no metadata.
+        let calls = cluster.meta.calls.load(Ordering::Relaxed);
+        assert_eq!(reader.read_at(0, 50).await.unwrap().len(), 50);
+        assert_eq!(cluster.meta.calls.load(Ordering::Relaxed), calls);
+
+        // Unsynced data that another client cut off does not come back.
+        writer.write_at(50, pattern(3000, 1)).await.unwrap();
+        writer.sync().await.unwrap();
+        writer.write_at(3050, pattern(1000, 1)).await.unwrap();
+        b.truncate(&root(), at("f"), 10).await.unwrap();
+        assert_eq!(writer.read_at(0, 9000).await.unwrap().len(), 10);
+        writer.close().await.unwrap();
+        assert_eq!(length(&b, "f").await, 10);
+    });
+}
+
+#[test]
+fn names_and_attributes() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let user = root();
+        fs.make_directory(&user, at("a/b"), 0o755, true, None)
+            .await
+            .unwrap();
+        let file = fs.open(&user, at("a/b/f"), RW.create(0o644)).await.unwrap();
+        file.write_at(0, pattern(1234, 1)).await.unwrap();
+        file.close().await.unwrap();
+        fs.make_symlink(&user, at("s"), "a/b").await.unwrap();
+        let path = fs.real_path(&user, at("s/f")).await.unwrap();
+        assert_eq!(path, "/a/b/f");
+        let linked = fs.make_link(&user, at("s/f"), true, at("a/g")).await;
+        assert_eq!(linked.unwrap().links, 2);
+        fs.make_special(&user, at("p"), 0o600, SpecialKind::Fifo)
+            .await
+            .unwrap();
+        let page = fs.list(&user, at(""), "a", 0, false).await.unwrap();
+        let names: Vec<_> = page.entries.iter().map(|entry| &entry.name[..]).collect();
+        assert_eq!(names, [b"p", b"s"]);
+        let changed = fs.set_attributes(&user, at("a/g"), true, |change| {
+            change.mode = Some(0o400);
+        });
+        assert_eq!(changed.await.unwrap().acl.mode, 0o400);
+
+        let other = UserInfo {
+            uid: Uid(5),
+            gid: Gid(5),
+            groups: vec![],
+        };
+        let denied = fs.open(&other, at("a/g"), OpenOptions::new(Access::Read));
+        assert_eq!(code(denied.await), StatusCode::PermissionDenied);
+        let directory = fs
+            .open(&user, at("a"), OpenOptions::new(Access::Read))
+            .await;
+        assert_eq!(code(directory), StatusCode::IsDirectory);
+        let twice = fs
+            .open(&user, at("a/g"), RW.create(0o600).exclusive())
+            .await;
+        assert_eq!(code(twice), StatusCode::AlreadyExists);
+        let missing = fs.open(&user, at("x"), RW).await;
+        assert_eq!(code(missing), StatusCode::NotFound);
+
+        let directory = fs.stat(&user, at("a"), true).await.unwrap().id;
+        fs.lock_directory(&user, directory, LockAction::Take)
+            .await
+            .unwrap();
+        let held = cluster.client();
+        let held = held
+            .lock_directory(&user, directory, LockAction::Take)
+            .await;
+        assert_eq!(code(held), StatusCode::LockHeld);
+        let space = fs.stat_filesystem(&user).await.unwrap();
+        assert_eq!(space.capacity_bytes - space.free_bytes, 1234);
+        let inodes = fs.stat_inodes(vec![directory, threefs_core::InodeId(9999)]);
+        assert!(matches!(&inodes.await.unwrap()[..], [Some(_), None]));
+    });
+}
+
+#[test]
+fn a_remote_service_can_restart() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let store = cluster.meta.store.clone();
+        let interval = Duration::from_secs(60);
+        let any = ([127, 0, 0, 1], 0).into();
+        let server = MetaServer::start(any, store.clone(), interval)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        // Nobody listens at the first address.
+        let servers = vec![(NodeId(1), ([127, 0, 0, 1], 1).into()), (NodeId(2), addr)];
+        let meta = RemoteMeta::new(NodeId(9), servers).unwrap();
+        let tables = cluster.tables.clone();
+        let fs = FsClient::start(meta, cluster.data.clone(), tables, FsConfig::default())
+            .await
+            .unwrap();
+        let user = root();
+        let file = fs.open(&user, at("f"), RW.create(0o600)).await.unwrap();
+        file.write_at(0, pattern(5000, 1)).await.unwrap();
+        drop(server);
+        let restart = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            MetaServer::start(addr, store, interval).await.unwrap()
+        };
+        let (synced, _server) = tokio::join!(file.sync(), restart);
+        synced.unwrap();
+        file.close().await.unwrap();
+        let options = OpenOptions::new(Access::Read);
+        let file = fs.open(&user, at("f"), options).await.unwrap();
+        assert_eq!(file.read_at(0, 9999).await.unwrap(), pattern(5000, 1));
+    });
+}
