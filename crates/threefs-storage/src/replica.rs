@@ -3,8 +3,9 @@
 //! the chain guard across RPCs, while local locks never span a network wait.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::Poll;
@@ -16,7 +17,7 @@ use threefs_core::{
 };
 use threefs_proto::{MessagePacket, RawPayload};
 
-use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, intact, load};
+use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, intact, load};
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
@@ -96,6 +97,12 @@ pub struct Replica {
 enum Source {
     Memory(Image),
     Disk(Arc<Chunk>),
+}
+
+/// What answers all ranges of one key in a batch.
+enum Body {
+    Whole(Image),
+    Part(Part),
 }
 
 /// The most image bytes one batch may hold at once when it loads its keys
@@ -231,10 +238,15 @@ impl Replica {
                 return read_response(&packet, state.expect("read from disk"));
             }
             Request::ReadBatch(ranges) => {
-                let body = self.read_batch(&ranges, |id| {
+                let body = self.read_batch(&ranges, |id, range| {
                     self.locks.run(id, true, || {
                         self.read_state(id, self.settles(), |chunk| {
-                            self.cache.read(chunk).map(Some)
+                            let hit = self.cache.hit(chunk).map(|hit| Body::Whole(hit.image));
+                            let part = || self.cache.read_part(chunk, range).map(Body::Part);
+                            Ok(Some(match hit.or_else(part) {
+                                Some(body) => body,
+                                None => Body::Whole(self.cache.read(chunk)?),
+                            }))
                         })
                     })
                 })?;
@@ -314,12 +326,13 @@ impl Replica {
                 }
                 // Descriptors do not count towards the requested lengths.
                 let sealed_fit = requested + ranges.len() * MAX_DESCRIPTOR <= INLINE_BYTES;
-                let body = self.read_batch(&ranges, |id| {
+                let body = self.read_batch(&ranges, |id, _| {
                     self.locks
                         .try_shared(id, || {
                             self.read_state(id, self.settles(), |chunk| {
                                 let image = self.cache.hit(chunk).map(|hit| hit.image);
-                                Ok(image.filter(|i| sealed_fit || !value::is_sealed(i)))
+                                let image = image.filter(|i| sealed_fit || !value::is_sealed(i));
+                                Ok(image.map(Body::Whole))
                             })
                         })
                         .transpose()
@@ -393,20 +406,28 @@ impl Replica {
                 Some(packet.response(cached.into_reply()?))
             }
             Request::ReadBatch(ranges) => {
-                let ids: BTreeSet<_> = ranges.iter().map(|range| &range.id).collect();
+                let mut spans = BTreeMap::new();
+                for range in &ranges {
+                    let (start, end) = (range.offset, range.offset + range.len);
+                    let span = spans.entry(&range.id).or_insert(start..end);
+                    *span = span.start.min(start)..span.end.max(end);
+                }
                 let mut states = BTreeMap::new();
                 let mut missing = Vec::new();
                 let mut bytes = 0;
-                for id in ids {
+                for (id, span) in spans {
+                    let span = span.start as usize..span.end as usize;
                     let state = match self.locate(id)? {
                         ReadState::Visible(Some(Source::Disk(chunk))) => {
+                            let table = self.cache.table(&chunk);
+                            // At most, since a table may decline the span.
                             bytes += chunk.meta().len as usize;
-                            missing.push((id, chunk));
+                            missing.push((id, chunk, table, span));
                             continue;
                         }
                         ReadState::Visible(Some(Source::Memory(image))) => {
                             bytes += image.bytes.len();
-                            ReadState::Visible(Some(image))
+                            ReadState::Visible(Some(Body::Whole(image)))
                         }
                         ReadState::Visible(None) => ReadState::Visible(None),
                         ReadState::Dirty(floor) => ReadState::Dirty(floor),
@@ -416,15 +437,25 @@ impl Replica {
                 if missing.is_empty() || bytes > BATCH_LOAD_BYTES {
                     return None;
                 }
-                let images = all(missing.iter().map(|(_, chunk)| self.load(chunk))).await?;
-                for ((id, chunk), image) in missing.into_iter().zip(images) {
-                    self.retain(&chunk, Cached::plain(image.clone()));
-                    states.insert(id, ReadState::Visible(Some(image)));
+                let bodies = missing.iter().map(async |(_, chunk, table, span)| {
+                    if let Some(table) = table
+                        && let Some(part) = table.read_direct(chunk, span).await
+                    {
+                        return Some(Body::Part(part));
+                    }
+                    self.load(chunk).await.map(Body::Whole)
+                });
+                let bodies = all(bodies).await?;
+                for ((id, chunk, ..), body) in missing.into_iter().zip(bodies) {
+                    if let Body::Whole(image) = &body {
+                        self.retain(&chunk, Cached::plain(image.clone()));
+                    }
+                    states.insert(id, ReadState::Visible(Some(body)));
                 }
                 // Each key is fetched once, for its whole group of ranges.
                 let states = RefCell::new(states);
                 let body = self
-                    .read_batch(&ranges, |id| Ok(states.borrow_mut().remove(id)))
+                    .read_batch(&ranges, |id, _| Ok(states.borrow_mut().remove(id)))
                     .ok()??;
                 Some(packet.response(body))
             }
@@ -549,7 +580,7 @@ impl Replica {
     fn read_batch(
         &self,
         ranges: &[ReadRange],
-        fetch: impl Fn(&ChunkId) -> Result<Option<ReadState>>,
+        fetch: impl Fn(&ChunkId, &Range<usize>) -> Result<Option<ReadState<Body>>>,
     ) -> Result<Option<Bytes>> {
         let mut encoder = BatchEncoder::new(ranges)?;
         // The coordinator already groups keys. If a peer supplies interleaved
@@ -569,15 +600,30 @@ impl Replica {
             ])
         };
         for group in order.chunk_by(|&i, &j| ranges[i].id == ranges[j].id) {
-            let Some(state) = fetch(&ranges[group[0]].id)? else {
+            let spans = group.iter().map(|&i| {
+                let start = ranges[i].offset as usize;
+                start..start + ranges[i].len as usize
+            });
+            let span = spans.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+            let span = span.expect("a group has a range");
+            let Some(state) = fetch(&ranges[group[0]].id, &span)? else {
                 return Ok(None);
             };
-            let (version, content) = match &state {
-                ReadState::Visible(Some(image)) => {
+            // The bytes at hand may start within the value.
+            let (version, content, first, total) = match &state {
+                ReadState::Visible(Some(Body::Whole(image))) => {
                     let Versioned { version, content } = value::open(image)?;
-                    (Some(version), content)
+                    let total = match &content {
+                        Content::Data(bytes) => bytes.len(),
+                        _ => 0,
+                    };
+                    (Some(version), content, 0, total)
                 }
-                _ => (None, Content::Absent),
+                ReadState::Visible(Some(Body::Part(part))) => {
+                    let content = Content::Data(part.bytes.clone());
+                    (Some(part.version), content, part.start, part.len)
+                }
+                _ => (None, Content::Absent, 0, 0),
             };
             for &i in group {
                 let part = if let ReadState::Dirty(floor) = state {
@@ -598,8 +644,13 @@ impl Replica {
                         _ => None,
                     };
                     let data = value.map(|bytes| {
-                        let start = bytes.len().min(range.offset as usize);
-                        let end = bytes.len().min(start + range.len as usize);
+                        let start = total.min(range.offset as usize);
+                        let end = total.min(start + range.len as usize);
+                        let (start, end) = if start == end {
+                            (0, 0)
+                        } else {
+                            (start - first, end - first)
+                        };
                         if deferred.is_some() {
                             Bytes::copy_from_slice(&bytes[start..end])
                         } else {
@@ -893,6 +944,107 @@ mod tests {
     fn run(replica: &Replica, request: Request) -> Result<Reply> {
         let msg = request.packet(CHAIN, EPOCH, &ChunkId::new([1]), 100)?;
         Reply::decode(&replica.handle(msg)?)
+    }
+
+    /// Every answer to a small read, from whole images or from blocks, on both
+    /// paths, against a plain copy of the values.
+    #[tokio::test]
+    async fn partial_reads_match_whole_ones_across_versions() -> Result<()> {
+        let disk = Disk::new();
+        let config = threefs_chunk::EngineConfig {
+            slot_size: 1 << 20,
+            groups: 1,
+        };
+        let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
+        let r = Replica::new(engine, CHAIN, EPOCH, false);
+        let mut seed = 7_u64;
+        let mut below = |limit: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (seed >> 33) as usize % limit
+        };
+        let mut images: Vec<Option<Image>> = vec![None; 3];
+        let mut values = vec![Bytes::new(); 3];
+        for round in 0..40 {
+            for k in 0..3 {
+                if round > 0 && below(3) > 0 {
+                    continue;
+                }
+                let value = vec![below(256) as u8; 90_000 + below(300_000)];
+                let mut value: Vec<u8> = value;
+                for at in (0..value.len()).step_by(97) {
+                    value[at] = below(256) as u8;
+                }
+                values[k] = value.into();
+                let next = update(images[k].as_ref(), crate::Mutation::Put(values[k].clone()));
+                let id = ChunkId::new([k as u8]);
+                for request in [Request::Stage(next.clone()), Request::Commit(next.version)] {
+                    r.handle(request.packet(CHAIN, EPOCH, &id, 1)?)?;
+                }
+                images[k] = Some(next);
+            }
+            if round % 5 == 4 {
+                r.clear_cache();
+            }
+            for _ in 0..30 {
+                let ranges: Vec<_> = (0..1 + below(4))
+                    .map(|_| {
+                        let most = if below(4) == 0 { 60_000 } else { 9000 };
+                        let len = 1 + below(most);
+                        range(below(3) as u8, below(400_000) as u32, len as u32)
+                    })
+                    .collect();
+                let packet =
+                    Request::ReadBatch(ranges.clone()).packet(CHAIN, EPOCH, &ranges[0].id, 9)?;
+                let blocking = r.handle(packet.clone())?;
+                let mut replies = vec![blocking];
+                replies.extend(r.handle_direct(&packet).await);
+                replies.extend(r.handle_resident(&packet).transpose()?);
+                for reply in replies {
+                    let Reply::Batch(parts) = Reply::decode(&reply)? else {
+                        panic!("not a batch");
+                    };
+                    for (range, part) in ranges.iter().zip(parts) {
+                        let k = usize::from(range.id.as_bytes()[0]);
+                        let value = &values[k];
+                        let start = value.len().min(range.offset as usize);
+                        let end = value.len().min(start + range.len as usize);
+                        let expected = ReadPart::Clean {
+                            version: images[k].as_ref().map(|image| image.version),
+                            data: Some(value.slice(start..end)),
+                        };
+                        assert!(part == expected, "round {round}: {range:?}");
+                    }
+                }
+            }
+        }
+
+        // Small reads do not touch the rest of the chunk, so damage there does
+        // not matter to them. Damage in their own block always does.
+        r.clear_cache();
+        let id = ChunkId::new([0]);
+        let small = |offset| {
+            let request = Request::ReadBatch(vec![range(0, offset, 100)]);
+            r.handle(request.packet(CHAIN, EPOCH, &id, 9)?)
+        };
+        small(0)?;
+        r.cache.forget_images();
+        let chunk = r.engine.get(&id)?;
+        let slot = u64::from(chunk.meta().position.slot) << 20;
+        let extents = fs::File::options()
+            .write(true)
+            .open(disk.0.join("extents.bin"))?;
+        let byte = values[0][50_000] ^ 1;
+        extents.write_all_at(&[byte], slot + 50_000 + 200)?;
+        extents.write_all_at(&[byte], slot + 50_000)?;
+        small(0)?;
+        small(80_000)?;
+        for _ in 0..3 {
+            assert_eq!(
+                small(49_900).unwrap_err().code(),
+                StatusCode::ChecksumMismatch
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

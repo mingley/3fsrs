@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::thread;
 
 use rustix::buffer::spare_capacity;
 use rustix::io::Errno;
-use threefs_core::{Result, ThreeFsError, crc32c};
+use threefs_core::{Result, ThreeFsError, crc32c, crc32c_combine};
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use threefs_io::{ExtentReader, open_direct};
 
@@ -97,6 +98,40 @@ impl Drop for ExtentFile {
     }
 }
 
+/// Bytes that one entry of [`BlockSums`] covers.
+pub const BLOCK: usize = 8 << 10;
+
+/// A CRC32C for each block of one chunk. It is proven to agree with the
+/// checksum of the whole chunk, so a part that matches it is as good as one
+/// that was cut from a verified whole.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BlockSums {
+    sums: Box<[u32]>,
+    len: u32,
+    checksum: u32,
+}
+
+impl BlockSums {
+    /// Memory that it takes.
+    pub fn size(&self) -> usize {
+        size_of::<Self>() + size_of_val(&*self.sums)
+    }
+
+    /// The smallest run of blocks that contains `range`, as byte positions.
+    fn blocks(&self, range: &Range<usize>) -> Range<usize> {
+        let len = self.len as usize;
+        let start = range.start.min(len) / BLOCK * BLOCK;
+        start..range.end.next_multiple_of(BLOCK).clamp(start, len)
+    }
+
+    fn check(&self, start: usize, data: &[u8]) -> bool {
+        let sums = self.sums.iter().skip(start / BLOCK);
+        data.chunks(BLOCK)
+            .zip(sums)
+            .all(|(block, &sum)| crc32c(block) == sum)
+    }
+}
+
 /// Immutable handle. The allocation and process lock outlive the index entry
 /// if a reader keeps this handle after the chunk is replaced.
 #[derive(Debug)]
@@ -160,6 +195,72 @@ impl Chunk {
         data.truncate(len);
         self.verify(&data)?;
         Ok(data)
+    }
+
+    /// Checksums for [`Self::read_blocks`], from the bytes of the whole chunk.
+    /// `None` if these are not its bytes.
+    pub fn block_sums(&self, data: &[u8]) -> Option<BlockSums> {
+        let mut whole = 0;
+        let sums = data.chunks(BLOCK).map(|block| {
+            let sum = crc32c(block);
+            whole = crc32c_combine(whole, sum, block.len() as u64);
+            sum
+        });
+        let sums = sums.collect();
+        let proven = data.len() == self.meta.len as usize && whole == self.meta.checksum;
+        proven.then_some(BlockSums {
+            sums,
+            len: self.meta.len,
+            checksum: self.meta.checksum,
+        })
+    }
+
+    fn check_sums(&self, sums: &BlockSums) -> Result<()> {
+        if (sums.len, sums.checksum) == (self.meta.len, self.meta.checksum) {
+            Ok(())
+        } else {
+            Err(invalid("block checksums of another chunk"))
+        }
+    }
+
+    /// Verified bytes that include `range`, as far as the chunk goes, and the
+    /// position in the chunk where they start. Nothing else is read or checked.
+    pub fn read_blocks(&self, sums: &BlockSums, range: Range<usize>) -> Result<(usize, Vec<u8>)> {
+        self.check_sums(sums)?;
+        let blocks = sums.blocks(&range);
+        let mut data = vec![0; blocks.len()];
+        self.file
+            .reader()
+            .read_exact_at(&mut data, self.offset + blocks.start as u64)
+            .map_err(read_error)?;
+        if !sums.check(blocks.start, &data) {
+            return Err(corrupt("chunk block CRC32C mismatch"));
+        }
+        Ok((blocks.start, data))
+    }
+
+    /// [`Self::read_blocks`] in the way of [`Self::read_direct`], with the same
+    /// meaning of `None`.
+    pub async fn read_blocks_direct(
+        self: &Arc<Self>,
+        sums: &BlockSums,
+        range: Range<usize>,
+    ) -> Option<(usize, Vec<u8>)> {
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        {
+            self.check_sums(sums).ok()?;
+            let blocks = sums.blocks(&range);
+            let reader = self.file.direct()?;
+            let offset = self.offset + blocks.start as u64;
+            let data = reader.read(offset, blocks.len(), self.clone()).await.ok()?;
+            let intact = sums.check(blocks.start, &data);
+            intact.then(|| (blocks.start, data.to_vec()))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        {
+            let _ = (sums, range);
+            None
+        }
     }
 
     /// Whether `read_direct` can work at all for this engine. The first call sets
@@ -233,6 +334,54 @@ mod tests {
             check(chunk, data, &extents);
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn blocks_are_checked_alone_and_only_against_their_own_chunk() {
+        let last = std::cell::RefCell::new(None);
+        with_chunks("blocks", |chunk, data, extents| {
+            let sums = chunk.block_sums(data).unwrap();
+            assert!(chunk.block_sums(&[data, b"x"].concat()).is_none());
+            if !data.is_empty() {
+                let mut other = data.to_vec();
+                other[data.len() / 2] ^= 1;
+                assert!(chunk.block_sums(&other).is_none());
+                assert!(chunk.block_sums(&data[1..]).is_none());
+            }
+            if let Some(wrong) = last.replace(chunk.block_sums(data)) {
+                let refused = chunk.read_blocks(&wrong, 0..1).unwrap_err();
+                assert_eq!(refused.code(), StatusCode::InvalidArgument);
+            }
+            let edges = [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 65536, 65537, 200_000];
+            for start in edges {
+                for end in edges.into_iter().filter(|&end| end >= start) {
+                    let (at, found) = chunk.read_blocks(&sums, start..end).unwrap();
+                    assert_eq!(found, data[at..at + found.len()]);
+                    let (from, to) = (start.min(data.len()), end.min(data.len()));
+                    assert!(at <= from && at + found.len() >= to, "{start}..{end}");
+                    assert!(found.len() < to - from + 2 * BLOCK);
+                }
+            }
+            if data.len() > 3 * BLOCK {
+                // Damage in the second block.
+                let at = chunk.offset + BLOCK as u64 + 5;
+                extents.write_all_at(&[0], at).unwrap();
+                for (range, intact) in [
+                    (0..BLOCK, true),
+                    (BLOCK - 1..BLOCK + 1, false),
+                    (BLOCK..BLOCK + 1, false),
+                    (2 * BLOCK..data.len(), true),
+                ] {
+                    let read = chunk.read_blocks(&sums, range);
+                    match read {
+                        Ok(_) => assert!(intact),
+                        Err(error) => {
+                            assert!(!intact && error.code() == StatusCode::ChecksumMismatch);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn direct(chunk: &Arc<Chunk>) -> Option<Vec<u8>> {

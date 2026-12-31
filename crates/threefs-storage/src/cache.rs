@@ -3,11 +3,13 @@
 //! reader can name it until the engine publishes that handle.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
-use threefs_chunk::Chunk;
-use threefs_core::{ChunkId, Result, StatusCode, crc32c};
+use threefs_chunk::{BlockSums, Chunk};
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, crc32c};
 use threefs_proto::RawPayload;
 
 use crate::list::EntryState;
@@ -63,24 +65,138 @@ enum Resident {
     Prefix(Image),
 }
 
-struct Entry {
+/// Up to 128 MiB of block checksums per replica. For chunks of 512 KiB, that
+/// covers about 120 GB.
+const TABLE_SHARD_BYTES: usize = 32 << 20;
+/// What the maps need for one table.
+const TABLE_ENTRY_BYTES: usize = 256;
+/// Partial reads of a chunk before the whole of it is worth loading, because
+/// it seems to be a popular one.
+const POPULAR: u32 = 16;
+
+/// How to read parts of a large live value without the rest.
+pub(crate) struct Table {
+    sums: BlockSums,
+    /// Where the value starts in the image, and its length.
+    data: usize,
+    len: usize,
+    reads: AtomicU32,
+}
+
+/// Verified bytes of a live value that cover all that was asked for.
+pub(crate) struct Part {
+    pub version: ChunkVer,
+    /// Length of the whole value.
+    pub len: usize,
+    /// Position of `bytes` in the value.
+    pub start: usize,
+    pub bytes: Bytes,
+}
+
+impl Table {
+    /// `None` if a whole read is the better choice for this range of the
+    /// value.
+    fn span(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let (start, end) = (range.start.min(self.len), range.end.min(self.len));
+        (2 * (end - start) <= self.len).then(|| self.data + start..self.data + end)
+    }
+
+    fn part(&self, chunk: &Chunk, (at, bytes): (usize, Vec<u8>)) -> Part {
+        // The first block starts with the header and the receipts.
+        let skip = self.data.saturating_sub(at);
+        let bytes = Bytes::from(bytes);
+        Part {
+            version: chunk.meta().version,
+            len: self.len,
+            start: at.saturating_sub(self.data),
+            bytes: bytes.slice(skip.min(bytes.len())..),
+        }
+    }
+
+    pub(crate) async fn read_direct(
+        &self,
+        chunk: &Arc<Chunk>,
+        range: &Range<usize>,
+    ) -> Option<Part> {
+        let span = self.span(range)?;
+        let read = chunk.read_blocks_direct(&self.sums, span).await?;
+        Some(self.part(chunk, read))
+    }
+}
+
+struct Entry<V> {
     identity: Weak<Chunk>,
-    value: Resident,
+    value: V,
     charge: usize,
     used: u64,
 }
 
-#[derive(Default)]
-struct Shard {
-    entries: BTreeMap<ChunkId, Entry>,
+struct Shard<V> {
+    entries: BTreeMap<ChunkId, Entry<V>>,
     /// Least recently used first.
     order: BTreeMap<u64, ChunkId>,
     charged: usize,
     clock: u64,
 }
 
-impl Shard {
-    fn remove(&mut self, id: &ChunkId) -> Option<Entry> {
+impl<V> Default for Shard<V> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            charged: 0,
+            clock: 0,
+        }
+    }
+}
+
+impl<V> Shard<V> {
+    /// Look up this exact handle and mark it as recently used.
+    fn touch(&mut self, chunk: &Arc<Chunk>) -> Option<&V> {
+        let entry = self.entries.get_mut(&chunk.meta().id)?;
+        if !std::ptr::eq(entry.identity.as_ptr(), Arc::as_ptr(chunk)) {
+            return None;
+        }
+        self.clock += 1;
+        let id = self.order.remove(&entry.used)?;
+        entry.used = self.clock;
+        self.order.insert(entry.used, id);
+        Some(&entry.value)
+    }
+
+    fn peek(&self, chunk: &Arc<Chunk>) -> Option<&V> {
+        let entry = self.entries.get(&chunk.meta().id)?;
+        std::ptr::eq(entry.identity.as_ptr(), Arc::as_ptr(chunk)).then_some(&entry.value)
+    }
+
+    /// Returns what had to go. Drop it after releasing the shard.
+    fn insert(
+        &mut self,
+        chunk: &Arc<Chunk>,
+        value: V,
+        charge: usize,
+        limit: usize,
+    ) -> Vec<Entry<V>> {
+        let id = &chunk.meta().id;
+        let mut evicted = Vec::from_iter(self.remove(id));
+        while self.charged + charge > limit {
+            let (_, oldest) = self.order.pop_first().expect("charged entries");
+            evicted.extend(self.remove(&oldest));
+        }
+        self.clock += 1;
+        self.charged += charge;
+        self.order.insert(self.clock, id.clone());
+        let entry = Entry {
+            identity: Arc::downgrade(chunk),
+            value,
+            charge,
+            used: self.clock,
+        };
+        self.entries.insert(id.clone(), entry);
+        evicted
+    }
+
+    fn remove(&mut self, id: &ChunkId) -> Option<Entry<V>> {
         let entry = self.entries.remove(id)?;
         self.order.remove(&entry.used);
         self.charged -= entry.charge;
@@ -110,32 +226,81 @@ pub(crate) fn intact<T>(loaded: Result<T>) -> Result<Option<T>> {
 }
 
 #[derive(Default)]
-pub(crate) struct HotChunkCache([Mutex<Shard>; SHARDS]);
+pub(crate) struct HotChunkCache {
+    images: [Mutex<Shard<Resident>>; SHARDS],
+    tables: [Mutex<Shard<Arc<Table>>>; SHARDS],
+}
+
+fn shard_of(id: &ChunkId) -> usize {
+    crc32c(id.as_bytes()) as usize % SHARDS
+}
 
 impl HotChunkCache {
-    fn shard(&self, id: &ChunkId) -> &Mutex<Shard> {
-        &self.0[crc32c(id.as_bytes()) as usize % SHARDS]
+    fn shard(&self, id: &ChunkId) -> &Mutex<Shard<Resident>> {
+        &self.images[shard_of(id)]
     }
 
-    pub(crate) fn clear(&self) {
-        for shard in &self.0 {
+    #[cfg(test)]
+    pub(crate) fn forget_images(&self) {
+        for shard in &self.images {
             *shard.lock().unwrap() = Shard::default();
         }
     }
 
-    /// Look up this exact handle and mark it as recently used.
+    pub(crate) fn clear(&self) {
+        for shard in &self.images {
+            *shard.lock().unwrap() = Shard::default();
+        }
+        for shard in &self.tables {
+            *shard.lock().unwrap() = Shard::default();
+        }
+    }
+
+    /// Remember how to read parts of this image, if it is a large live value.
+    /// The table belongs to this handle, whether or not it is committed.
+    fn learn(&self, chunk: &Arc<Chunk>, image: &Image) {
+        if image.bytes.len() <= INLINE_BYTES {
+            return;
+        }
+        let Ok(Some(prefix)) = value::covered_prefix(image, u32::MAX) else {
+            return;
+        };
+        let Some(sums) = chunk.block_sums(&image.bytes) else {
+            return;
+        };
+        let id = &chunk.meta().id;
+        let charge = sums.size() + id.as_bytes().len() + TABLE_ENTRY_BYTES;
+        let table = Table {
+            sums,
+            data: prefix.bytes.len(),
+            len: image.bytes.len() - prefix.bytes.len(),
+            reads: AtomicU32::new(0),
+        };
+        let mut shard = self.tables[shard_of(id)].lock().unwrap();
+        let evicted = shard.insert(chunk, Arc::new(table), charge, TABLE_SHARD_BYTES);
+        drop(shard);
+        drop(evicted);
+    }
+
+    /// For one partial read. `None` if the chunk should be read whole.
+    pub(crate) fn table(&self, chunk: &Arc<Chunk>) -> Option<Arc<Table>> {
+        let mut shard = self.tables[shard_of(&chunk.meta().id)].lock().unwrap();
+        let table = shard.touch(chunk)?;
+        let popular = table.reads.fetch_add(1, Ordering::Relaxed) % POPULAR == POPULAR - 1;
+        (!popular).then(|| Arc::clone(table))
+    }
+
+    /// Read a part of a value from disk without the rest. Declines with `None`
+    /// also on damage. A whole read then decides what that means.
+    pub(crate) fn read_part(&self, chunk: &Arc<Chunk>, range: &Range<usize>) -> Option<Part> {
+        let table = self.table(chunk)?;
+        let read = chunk.read_blocks(&table.sums, table.span(range)?).ok()?;
+        Some(table.part(chunk, read))
+    }
+
     fn touch<T>(&self, chunk: &Arc<Chunk>, op: impl FnOnce(&Resident) -> Option<T>) -> Option<T> {
         let mut shard = self.shard(&chunk.meta().id).lock().unwrap();
-        let shard = &mut *shard;
-        let entry = shard.entries.get_mut(&chunk.meta().id)?;
-        if !std::ptr::eq(entry.identity.as_ptr(), Arc::as_ptr(chunk)) {
-            return None;
-        }
-        shard.clock += 1;
-        let id = shard.order.remove(&entry.used)?;
-        entry.used = shard.clock;
-        shard.order.insert(entry.used, id);
-        op(&entry.value)
+        op(shard.touch(chunk)?)
     }
 
     pub(crate) fn hit(&self, chunk: &Arc<Chunk>) -> Option<Cached> {
@@ -156,12 +321,18 @@ impl HotChunkCache {
     /// Describe a resident chunk without marking it as recently used, so that
     /// a listing does not displace the working set.
     pub(crate) fn peek(&self, chunk: &Arc<Chunk>) -> Option<Result<EntryState>> {
-        let shard = self.shard(&chunk.meta().id).lock().unwrap();
-        let entry = shard.entries.get(&chunk.meta().id)?;
-        std::ptr::eq(entry.identity.as_ptr(), Arc::as_ptr(chunk)).then(|| match &entry.value {
-            Resident::Full(cached) => value::describe(&cached.image, true),
-            Resident::Prefix(prefix) => value::describe(prefix, false),
-        })
+        let id = &chunk.meta().id;
+        let image = self.shard(id).lock().unwrap();
+        if let Some(value) = image.peek(chunk) {
+            return Some(match value {
+                Resident::Full(cached) => value::describe(&cached.image, true),
+                Resident::Prefix(prefix) => value::describe(prefix, false),
+            });
+        }
+        drop(image);
+        let tables = self.tables[shard_of(id)].lock().unwrap();
+        let table = tables.peek(chunk)?;
+        Some(Ok(EntryState::Live(table.len as u32)))
     }
 
     /// Callers hold the key lock and pass the bytes of exactly this chunk.
@@ -175,29 +346,11 @@ impl HotChunkCache {
         if charge > SHARD_BYTES {
             return;
         }
+        let mut shard = self.shard(id).lock().unwrap();
+        let evicted = shard.insert(chunk, value, charge, SHARD_BYTES);
         // Free large buffers after releasing the shard.
-        let mut evicted = Vec::new();
-        {
-            let mut shard = self.shard(id).lock().unwrap();
-            evicted.extend(shard.remove(id));
-            while shard.charged + charge > SHARD_BYTES {
-                let (_, oldest) = shard.order.pop_first().expect("charged entries");
-                evicted.extend(shard.remove(&oldest));
-            }
-            shard.clock += 1;
-            let used = shard.clock;
-            shard.charged += charge;
-            shard.order.insert(used, id.clone());
-            shard.entries.insert(
-                id.clone(),
-                Entry {
-                    identity: Arc::downgrade(chunk),
-                    value,
-                    charge,
-                    used,
-                },
-            );
-        }
+        drop(shard);
+        drop(evicted);
     }
 
     /// Remember the bytes just persisted as `chunk`. The RPC layer checked
@@ -206,6 +359,7 @@ impl HotChunkCache {
         // Copy out of the receive buffer. Even a small slice would retain
         // the whole block. The write already succeeded, so an image that
         // cannot be cached is no error.
+        self.learn(chunk, image);
         let value = if image.bytes.len() <= INLINE_BYTES {
             Cached::encoded(image).map(Resident::Full).ok()
         } else {
@@ -229,6 +383,7 @@ impl HotChunkCache {
             return Ok(hit.image);
         }
         let image = load(chunk)?;
+        self.learn(chunk, &image);
         let value = Cached {
             image: image.clone(),
             reply: None,
@@ -244,7 +399,11 @@ impl HotChunkCache {
                 reply: Some(reply), ..
             }) => return Ok(reply),
             Some(hit) => hit.image,
-            None => load(chunk)?,
+            None => {
+                let image = load(chunk)?;
+                self.learn(chunk, &image);
+                image
+            }
         };
         let value = Cached::encoded(&image)?;
         let reply = value.reply.clone().expect("encoded above");
@@ -255,6 +414,7 @@ impl HotChunkCache {
     /// Retain an image that was read without the key lock. The caller now holds
     /// it and has checked that `chunk` is still the committed one.
     pub(crate) fn loaded(&self, chunk: &Arc<Chunk>, cached: Cached) {
+        self.learn(chunk, &cached.image);
         self.insert(chunk, Resident::Full(cached));
     }
 
@@ -419,7 +579,7 @@ mod tests {
         assert_eq!(cache.covered(&chunk, len), expected);
         assert!(
             cache
-                .0
+                .images
                 .iter()
                 .map(|s| s.lock().unwrap().charged)
                 .sum::<usize>()
@@ -465,7 +625,7 @@ mod tests {
         assert_eq!(resident.iter().filter(|&&hit| hit).count(), capacity);
         assert!(resident[0] && resident[ids.len() - capacity + 1..].iter().all(|&hit| hit));
         {
-            let shard = cache.0[0].lock().unwrap();
+            let shard = cache.images[0].lock().unwrap();
             assert_eq!(shard.entries.len(), shard.order.len());
             assert!(shard.charged <= SHARD_BYTES);
             assert_eq!(

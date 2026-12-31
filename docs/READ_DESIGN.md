@@ -99,6 +99,28 @@ budget. Publish raw runs and paired uncertainty intervals. Reject any
 configuration that exceeds a predeclared small-read p99 or error budget.
 Keep simulation, loopback and matched-host comparisons [separate](EVIDENCE.md).
 
+## Parts of large values
+
+The engine stores one CRC32C for a whole extent, so a read of 4 KiB from a chunk
+of 512 KiB used to load and check all of it. A replica now keeps a table with
+one CRC32C for every 8 KiB of a large value. The table is made whenever the whole
+image passes through, on a write or on a full read. Its entries are combined into
+the CRC32C of the whole and compared with the stored one, so a table is proven
+right before its first use. The disk format did not change.
+
+- A read loads the blocks that it touches, on the io_uring path as on the plain
+  one, and returns nothing that failed its check. A mismatch leads to a whole
+  read, which alone decides what is damaged.
+- A table belongs to one chunk handle, as cached images do, and so to exactly
+  one version.
+- Damage elsewhere in a chunk goes unnoticed by a small read. Scrubbing and
+  whole reads find it.
+- Every sixteenth small read of a chunk loads the whole of it into the cache of
+  hot chunks, so popular chunks are still served from memory.
+- Tables take at most 128 MiB per replica. That covers about 120 GB of 512 KiB
+  chunks. Beyond that, and for the first read of a chunk after a restart, the
+  whole chunk is read. The free tail of a slot could hold the table on disk.
+
 [scalar]: https://github.com/mingley/3fsrs/blob/85833bbd1077d5606064e4773941b7daf2000fb2/crates/threefs-storage/src/chain.rs#L210-L230
 [dirty]: https://github.com/mingley/3fsrs/blob/85833bbd1077d5606064e4773941b7daf2000fb2/crates/threefs-storage/src/replica.rs#L175-L191
 [cache]: https://github.com/mingley/3fsrs/blob/85833bbd1077d5606064e4773941b7daf2000fb2/crates/threefs-storage/src/replica.rs#L62-L98

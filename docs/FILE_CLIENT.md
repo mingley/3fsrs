@@ -190,7 +190,16 @@ Storage used slots of 1 MiB. One run with 16 threads, 2 seconds per timed step,
 | Open and read 4 KiB | 12,894/s | 1 ms | 3 ms |
 | Remove | 1,697/s | 9 ms | 17 ms |
 
-Another run gave 12,966 random reads per second, and 40,834 with 4 MiB per
-thread, which fits the cache of the storage servers. A read that misses it loads
-and checks the whole chunk, 512 KiB here, for 4 KiB. A small write replaces the
+Random reads are faster since storage servers check only the blocks that a read
+touches, see [the read design](READ_DESIGN.md#parts-of-large-values). With and
+without that change, in alternating runs of the same load:
+
+| Read 4 KiB, anywhere | Whole chunks | Touched blocks |
+| --- | ---: | ---: |
+| `--direct`, first pair | 14,084/s | 43,792/s |
+| `--direct`, second pair | 15,108/s | 42,543/s |
+| Through the page cache of the mount | 15,101/s | 41,678/s |
+
+The other rows did not change beyond their noise. All data was in the page cache
+of the servers. Reads from the disk itself were not measured. A small write replaces the
 whole chunk on every replica.
