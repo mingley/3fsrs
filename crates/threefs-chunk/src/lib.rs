@@ -23,6 +23,7 @@ mod classes;
 mod crash_tests;
 mod group;
 mod movement;
+mod patch;
 #[cfg(test)]
 mod power_tests;
 mod recovery;
@@ -50,6 +51,8 @@ use chunk::ExtentFile;
 pub use chunk::{BLOCK, BlockSums, Chunk, Unverified};
 pub use classes::{EngineConfig, PAGE};
 use group::{Group, KeyGates};
+use patch::{Layer, Slot};
+pub use patch::{MAX_LAYERS, Patch};
 use recovery::Recovery;
 pub use scan::{SyncEntry, SyncPage};
 use wal::{Record, Wal};
@@ -68,9 +71,26 @@ fn missing() -> ThreeFsError {
 pub struct ChunkMeta {
     pub id: ChunkId,
     pub version: ChunkVer,
+    /// Of the base extent, if the chunk has been patched.
     pub position: Position,
     pub len: u32,
     pub checksum: u32,
+    /// Bytes in the base extent. At most `len`.
+    pub(crate) base_len: u32,
+    /// Changes since the base was written, oldest first.
+    pub(crate) layers: Vec<Layer>,
+}
+
+impl ChunkMeta {
+    /// Every slot that holds a part of the chunk, with the bytes in use there.
+    pub(crate) fn extents(&self) -> impl Iterator<Item = (Position, u32)> + '_ {
+        let layers = self.layers.iter().map(|l| (l.position, l.size()));
+        std::iter::once((self.position, self.base_len)).chain(layers)
+    }
+
+    pub(crate) fn extent_at(&self, at: Position) -> Option<u32> {
+        self.extents().find(|e| e.0 == at).map(|e| e.1)
+    }
 }
 
 #[derive(Default)]
@@ -101,6 +121,7 @@ impl Record {
     fn id(&self) -> &ChunkId {
         match self {
             Self::Put(m) | Self::Stage(m) | Self::Move(m) => &m.id,
+            Self::Patch(m) => &m.id,
             Self::Commit(id) | Self::Discard(id) | Self::Remove(id) => id,
         }
     }
@@ -141,8 +162,10 @@ impl Index {
     /// Return the entry that `chunk` replaces.
     fn insert(&mut self, chunk: Arc<Chunk>, pending: bool) -> Option<Arc<Chunk>> {
         let id = chunk.meta.id.clone();
-        self.locations.insert(chunk.meta.position, id.clone());
-        self.live_bytes += wal::entry_size(&id);
+        for (at, _) in chunk.meta.extents() {
+            self.locations.insert(at, id.clone());
+        }
+        self.live_bytes += wal::entry_size(&chunk.meta);
         let index = if pending {
             &mut self.pending
         } else {
@@ -156,8 +179,15 @@ impl Index {
     }
 
     fn forget(&mut self, meta: &ChunkMeta) {
-        self.locations.remove(&meta.position);
-        self.live_bytes -= wal::entry_size(&meta.id);
+        self.live_bytes -= wal::entry_size(meta);
+        // Versions of a key can share extents.
+        let others = [&self.committed, &self.pending].map(|index| index.get(&meta.id));
+        for (at, _) in meta.extents() {
+            let mut others = others.iter().flatten();
+            if !others.any(|chunk| chunk.meta.extent_at(at).is_some()) {
+                self.locations.remove(&at);
+            }
+        }
     }
 
     /// Return the committed version that a commit replaces.
@@ -165,6 +195,7 @@ impl Index {
         let staged = self.pending.remove(id).ok_or_else(missing)?;
         self.forget(&staged.meta);
         Ok(if commit {
+            // Puts back what it needs of that.
             self.insert(staged, false)
         } else {
             None
@@ -200,13 +231,27 @@ struct Storage {
 }
 
 impl Storage {
-    fn chunk(&self, meta: ChunkMeta, lease: Lease, written: bool) -> Arc<Chunk> {
+    fn chunk(
+        &self,
+        meta: ChunkMeta,
+        base: Arc<Slot>,
+        upper: Vec<Arc<Slot>>,
+        written: bool,
+    ) -> Arc<Chunk> {
+        debug_assert_eq!(meta.layers.len(), upper.len());
         Arc::new(Chunk {
             written,
-            offset: self.config.offset(meta.position),
             meta,
-            _lease: lease,
+            base,
+            upper,
             file: self.file.clone(),
+        })
+    }
+
+    fn slot(&self, lease: Lease) -> Arc<Slot> {
+        Arc::new(Slot {
+            offset: self.config.offset(lease.position()),
+            _lease: lease,
         })
     }
 
@@ -242,11 +287,19 @@ impl Storage {
             position,
             len: data.len() as u32,
             checksum: crc32c(data),
+            base_len: data.len() as u32,
+            layers: Vec::new(),
         };
-        self.file.write_all_at(data, self.config.offset(position))?;
+        let base = self.write_slot(data, lease)?;
+        Ok(self.chunk(meta, base, Vec::new(), true))
+    }
+
+    fn write_slot(&self, data: &[u8], lease: Lease) -> Result<Arc<Slot>> {
+        let slot = self.slot(lease);
+        self.file.write_all_at(data, slot.offset)?;
         #[cfg(test)]
         crash_tests::cut("data_written");
-        Ok(self.chunk(meta, lease, true))
+        Ok(slot)
     }
 }
 
@@ -264,16 +317,20 @@ const LOOKUP_SHARDS: usize = 256;
 
 /// Durable data without a record. See [`ChunkEngine::prepare`].
 #[derive(Debug)]
-pub struct Prepared(Arc<Chunk>);
+pub struct Prepared {
+    chunk: Arc<Chunk>,
+    /// The version that it changes, unless it is complete by itself.
+    base: Option<patch::Base>,
+}
 
 impl Prepared {
     pub fn meta(&self) -> &ChunkMeta {
-        &self.0.meta
+        &self.chunk.meta
     }
 
     /// See [`Chunk::block_sums`].
     pub fn block_sums(&self, data: &[u8]) -> Option<BlockSums> {
-        self.0.block_sums(data)
+        self.chunk.block_sums(data)
     }
 }
 
@@ -483,6 +540,7 @@ impl ChunkEngine {
         match &record {
             Record::Put(_) | Record::Move(_) => drop(index.insert(chunk.expect(OWNED), false)),
             Record::Stage(_) => drop(index.insert(chunk.expect(OWNED), true)),
+            Record::Patch(patch) => drop(index.insert(chunk.expect(OWNED), patch.pending)),
             Record::Commit(id) => drop(index.resolve(id, true).expect(OWNED)),
             Record::Discard(id) => drop(index.resolve(id, false).expect(OWNED)),
             Record::Remove(id) => index.remove(id).expect(OWNED),
@@ -652,7 +710,8 @@ impl ChunkEngine {
     pub fn prepare(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Prepared> {
         self.check_write(&id, data)?;
         let lease = self.claim(data.len() as u32, false)?;
-        self.persist(id, version, data, lease).map(Prepared)
+        let chunk = self.persist(id, version, data, lease)?;
+        Ok(Prepared { chunk, base: None })
     }
 
     /// Like [`Self::put`], with data that is durable already.
@@ -665,7 +724,8 @@ impl ChunkEngine {
         self.write_prepared(prepared, true)
     }
 
-    fn write_prepared(&self, Prepared(chunk): Prepared, pending: bool) -> Result<Arc<Chunk>> {
+    fn write_prepared(&self, prepared: Prepared, pending: bool) -> Result<Arc<Chunk>> {
+        let Prepared { chunk, base } = prepared;
         if !Arc::ptr_eq(&chunk.file, &self.storage.file) {
             return Err(invalid("prepared by another engine"));
         }
@@ -677,7 +737,14 @@ impl ChunkEngine {
             .read()
             .unwrap()
             .validate_write(&id, chunk.meta.version)?;
-        self.enter(chunk, pending)
+        match base {
+            // The base may have moved in the meantime.
+            Some(base) => {
+                let current = self.patchable(&id, base)?;
+                self.enter_patch(&current, chunk, pending)
+            }
+            None => self.enter(chunk, pending),
+        }
     }
 
     /// Durably make a staged version the committed one.

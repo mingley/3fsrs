@@ -214,6 +214,8 @@ mod tests {
             },
             len: 4096,
             checksum: 0xfeedface,
+            base_len: 4096,
+            layers: Vec::new(),
         }
     }
 

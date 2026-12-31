@@ -8,24 +8,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use threefs_core::{ChunkId, ChunkVer, Result};
+use threefs_core::{ChunkId, Result};
 
 use crate::chunk::Chunk;
 use crate::wal::{self, Record};
 use crate::{ChunkMeta, EngineConfig, Index, Position, Storage, corrupt};
 
-#[derive(Clone, Copy)]
-struct Extent {
-    version: ChunkVer,
-    position: Position,
-    len: u32,
-    checksum: u32,
-}
-
 #[derive(Default)]
 struct Entry {
-    committed: Option<Extent>,
-    pending: Option<Extent>,
+    committed: Option<ChunkMeta>,
+    pending: Option<ChunkMeta>,
+}
+
+/// Whether a slot can exist and hold so many bytes.
+fn fits(config: EngineConfig, at: Position, len: u32) -> bool {
+    at.class < config.classes() && len <= config.slot_size(at.class)
 }
 
 pub(crate) struct Recovery {
@@ -47,23 +44,15 @@ impl Recovery {
         let moved = matches!(record, Record::Move(_));
         match record {
             Record::Put(m) | Record::Stage(m) | Record::Move(m) => {
-                if m.len > self.config.max_chunk
-                    || m.position.class >= self.config.classes()
-                    || m.len > self.config.slot_size(m.position.class)
-                {
+                if !self.is_valid(&m) {
                     return Err(corrupt("invalid persisted chunk metadata"));
                 }
-                let new = Extent {
-                    version: m.version,
-                    position: m.position,
-                    len: m.len,
-                    checksum: m.checksum,
-                };
-                let entry = self.entries.entry(m.id).or_default();
+                let new = m;
+                let entry = self.entries.entry(new.id.clone()).or_default();
                 if entry.pending.is_some() {
                     return Err(corrupt("write over a pending update"));
                 }
-                let valid = match entry.committed {
+                let valid = match &entry.committed {
                     Some(old) if moved => {
                         (new.version, new.len, new.checksum) == (old.version, old.len, old.checksum)
                     }
@@ -77,6 +66,38 @@ impl Recovery {
                     entry.pending = Some(new);
                 } else {
                     entry.committed = Some(new);
+                }
+            }
+            Record::Patch(patch) => {
+                let entry = self.entries.get_mut(&patch.id);
+                let entry = entry.ok_or_else(|| corrupt("patch of a missing chunk"))?;
+                let old = entry.committed.as_ref();
+                let old = old.filter(|old| {
+                    entry.pending.is_none()
+                        && old.version == patch.base
+                        && old.version < patch.version
+                        && old.layers.len() < wal::MAX_LAYERS
+                        && patch.layer.extend(old.len) == Some(patch.len)
+                });
+                let old = old.ok_or_else(|| corrupt("patch does not follow its base"))?;
+                let new = ChunkMeta {
+                    id: patch.id,
+                    version: patch.version,
+                    position: old.position,
+                    len: patch.len,
+                    checksum: patch.checksum,
+                    base_len: old.base_len,
+                    layers: old.layers.iter().copied().chain([patch.layer]).collect(),
+                };
+                if patch.pending {
+                    entry.pending = Some(new);
+                } else {
+                    entry.committed = Some(new);
+                }
+                // Its layers were checked one by one, all but this.
+                let at = patch.layer.position;
+                if !fits(self.config, at, patch.layer.size()) || patch.len > self.config.max_chunk {
+                    return Err(corrupt("invalid persisted patch"));
                 }
             }
             Record::Commit(id) => {
@@ -106,6 +127,15 @@ impl Recovery {
         Ok(())
     }
 
+    fn is_valid(&self, meta: &ChunkMeta) -> bool {
+        let mut layers = meta.layers.iter();
+        let len = layers.try_fold(meta.base_len, |len, layer| layer.extend(len));
+        len == Some(meta.len)
+            && meta.len <= self.config.max_chunk
+            && meta.layers.len() <= wal::MAX_LAYERS
+            && meta.extents().all(|(at, len)| fits(self.config, at, len))
+    }
+
     /// Reserve every surviving slot. Extents that overlap are an error.
     pub(crate) fn finish(self, storage: &Storage) -> Result<Index> {
         let mut entries: Vec<_> = self.entries.into_iter().collect();
@@ -115,21 +145,32 @@ impl Recovery {
         let mut locations = Vec::with_capacity(entries.len());
         let mut live_bytes = 0;
         for (id, entry) in entries {
-            let mut restore = |extent: Extent| -> Result<Arc<Chunk>> {
-                let lease = storage.allocator.reserve(extent.position, extent.len)?;
-                locations.push((extent.position, id.clone()));
-                live_bytes += wal::entry_size(&id);
-                let meta = ChunkMeta {
-                    id: id.clone(),
-                    version: extent.version,
-                    position: extent.position,
-                    len: extent.len,
-                    checksum: extent.checksum,
-                };
-                Ok(storage.chunk(meta, lease, false))
+            let mut restore = |meta: ChunkMeta, below: Option<&Chunk>| -> Result<Arc<Chunk>> {
+                live_bytes += wal::entry_size(&meta);
+                let mut slots = Vec::with_capacity(1 + meta.layers.len());
+                // A pending patch lies on the extents of the committed version.
+                if let Some(below) = below.filter(|b| b.meta.position == meta.position) {
+                    let (old, new) = (&below.meta, &meta);
+                    if old.base_len != new.base_len
+                        || new.layers.len() != old.layers.len() + 1
+                        || !new.layers.starts_with(&old.layers)
+                    {
+                        return Err(corrupt("versions overlap"));
+                    }
+                    slots.push(below.base.clone());
+                    slots.extend(below.upper.iter().cloned());
+                }
+                for (at, len) in meta.extents().skip(slots.len()) {
+                    slots.push(storage.slot(storage.allocator.reserve(at, len)?));
+                    locations.push((at, id.clone()));
+                }
+                let upper = slots.split_off(1);
+                let base = slots.pop().expect("a base for every chunk");
+                Ok(storage.chunk(meta, base, upper, false))
             };
-            let old = entry.committed.map(&mut restore).transpose()?;
-            let new = entry.pending.map(&mut restore).transpose()?;
+            let old = entry.committed.map(|m| restore(m, None)).transpose()?;
+            let new = entry.pending.map(|m| restore(m, old.as_deref()));
+            let new = new.transpose()?;
             if let Some(chunk) = old {
                 committed.push((id.clone(), chunk));
             }

@@ -17,7 +17,7 @@ use threefs_core::{Result, ThreeFsError, crc32c, crc32c_combine};
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use threefs_io::{ExtentReader, open_direct};
 
-use crate::allocator::Lease;
+use crate::patch::Slot;
 use crate::{ChunkMeta, corrupt, invalid};
 
 // Every positioned read pins its open file description by updating a shared
@@ -134,9 +134,9 @@ pub struct Unverified(pub Vec<u8>);
 /// that was cut from a verified whole.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BlockSums {
-    sums: Box<[u32]>,
-    len: u32,
-    checksum: u32,
+    pub(crate) sums: Box<[u32]>,
+    pub(crate) len: u32,
+    pub(crate) checksum: u32,
 }
 
 impl BlockSums {
@@ -146,7 +146,7 @@ impl BlockSums {
     }
 
     /// The smallest run of blocks that contains `range`, as byte positions.
-    fn blocks(&self, range: &Range<usize>) -> Range<usize> {
+    pub(crate) fn blocks(&self, range: &Range<usize>) -> Range<usize> {
         let len = self.len as usize;
         let start = range.start.min(len) / BLOCK * BLOCK;
         start..range.end.next_multiple_of(BLOCK).clamp(start, len)
@@ -167,8 +167,9 @@ pub struct Chunk {
     /// Written by this engine rather than recovered from the log.
     pub(crate) written: bool,
     pub(crate) meta: ChunkMeta,
-    pub(crate) offset: u64,
-    pub(crate) _lease: Lease,
+    pub(crate) base: Arc<Slot>,
+    /// One for each of `meta.layers`.
+    pub(crate) upper: Vec<Arc<Slot>>,
     pub(crate) file: Arc<ExtentFile>,
 }
 
@@ -193,12 +194,7 @@ impl Chunk {
         if out.len() != self.meta.len as usize {
             return Err(invalid("buffer length differs from chunk length"));
         }
-        let result = self
-            .file
-            .reader()
-            .read_exact_at(out, self.offset)
-            .map_err(read_error)
-            .and_then(|()| self.verify(out));
+        let result = self.fill(0, out).and_then(|()| self.verify(out));
         if result.is_err() {
             out.fill(0);
         }
@@ -208,15 +204,17 @@ impl Chunk {
     /// Verify before returning any bytes to the caller.
     pub fn read(&self) -> Result<Vec<u8>> {
         #[cfg(test)]
-        if (self.file.disk.unreadable.lock().unwrap()).contains(&self.offset) {
-            return Err(read_error(Errno::IO.into()));
+        for slot in [&self.base].into_iter().chain(&self.upper) {
+            if (self.file.disk.unreadable.lock().unwrap()).contains(&slot.offset) {
+                return Err(read_error(Errno::IO.into()));
+            }
         }
-        let len = self.meta.len as usize;
-        let mut data = Vec::with_capacity(len);
+        let len = self.meta.base_len as usize;
+        let mut data = Vec::with_capacity(self.meta.len as usize);
         // The kernel overwrites every byte. Appending its output to the spare
         // capacity avoids writing zeros over the same memory first.
         while data.len() < len {
-            let offset = self.offset + data.len() as u64;
+            let offset = self.base.offset + data.len() as u64;
             match rustix::io::pread(self.file.reader(), spare_capacity(&mut data), offset) {
                 Ok(0) => return Err(read_error(ErrorKind::UnexpectedEof.into())),
                 Ok(_) | Err(Errno::INTR) => {}
@@ -225,8 +223,31 @@ impl Chunk {
         }
         // A Vec may reserve more than requested, and so read past the extent.
         data.truncate(len);
+        data.resize(self.meta.len as usize, 0);
+        // All of the base and then the changes takes fewer reads than its
+        // pieces in between.
+        for (at, part) in self.changes() {
+            let read = self.file.reader().read_exact_at(&mut data[part], at);
+            read.map_err(read_error)?;
+        }
         self.verify(&data)?;
         Ok(data)
+    }
+
+    /// Read the bytes from `start` on without checking them.
+    fn fill(&self, start: usize, out: &mut [u8]) -> Result<()> {
+        let range = start..start + out.len();
+        let read = |out: &mut [u8], at| {
+            let result = self.file.reader().read_exact_at(out, at);
+            result.map_err(read_error)
+        };
+        if let Some(at) = self.contiguous(&range) {
+            return read(out, at);
+        }
+        for (at, part) in self.pieces(range) {
+            read(&mut out[part.start - start..part.end - start], at)?;
+        }
+        Ok(())
     }
 
     /// Checksums for [`Self::read_blocks`], from the bytes of the whole chunk.
@@ -261,10 +282,7 @@ impl Chunk {
         self.check_sums(sums)?;
         let blocks = sums.blocks(&range);
         let mut data = vec![0; blocks.len()];
-        self.file
-            .reader()
-            .read_exact_at(&mut data, self.offset + blocks.start as u64)
-            .map_err(read_error)?;
+        self.fill(blocks.start, &mut data)?;
         if !sums.check(blocks.start, &data) {
             return Err(corrupt("chunk block CRC32C mismatch"));
         }
@@ -275,10 +293,7 @@ impl Chunk {
     /// checking the rest. For surveys of many chunks, never for user data.
     pub fn read_start(&self, len: usize) -> Result<Unverified> {
         let mut data = vec![0; len.min(self.meta.len as usize)];
-        self.file
-            .reader()
-            .read_exact_at(&mut data, self.offset)
-            .map_err(read_error)?;
+        self.fill(0, &mut data)?;
         Ok(Unverified(data))
     }
 
@@ -294,7 +309,7 @@ impl Chunk {
             self.check_sums(sums).ok()?;
             let blocks = sums.blocks(&range);
             let reader = self.file.direct()?;
-            let offset = self.offset + blocks.start as u64;
+            let offset = self.contiguous(&blocks)?;
             let data = reader.read(offset, blocks.len(), self.clone()).await.ok()?;
             let intact = sums.check(blocks.start, &data);
             intact.then(|| (blocks.start, data.to_vec()))
@@ -320,14 +335,16 @@ impl Chunk {
     /// verified.
     ///
     /// `None` means that the caller must use `read`, on a thread that may block.
-    /// That covers systems without io_uring, large values and every failure, so
+    /// That covers systems without io_uring, large values, bytes that lie in
+    /// several extents and every failure, so
     /// `read` stays the one place that decides what an error means.
     pub async fn read_direct(self: &Arc<Self>) -> Option<Vec<u8>> {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         {
             let len = self.meta.len as usize;
             let reader = self.file.direct()?;
-            let data = reader.read(self.offset, len, self.clone()).await.ok()?;
+            let offset = self.contiguous(&(0..len))?;
+            let data = reader.read(offset, len, self.clone()).await.ok()?;
             self.verify(&data).ok()?;
             Some(data.to_vec())
         }
@@ -387,7 +404,9 @@ mod tests {
                 assert_eq!(chunk.read_start(len).unwrap().0, start);
             }
             if data.len() > 4096 {
-                extents.write_all_at(&[0], chunk.offset + 4096).unwrap();
+                extents
+                    .write_all_at(&[0], chunk.base.offset + 4096)
+                    .unwrap();
                 assert!(chunk.read().is_err());
                 assert_eq!(chunk.read_start(4096).unwrap().0, data[..4096]);
                 assert_ne!(chunk.read_start(4097).unwrap().0, data[..4097]);
@@ -423,7 +442,7 @@ mod tests {
             }
             if data.len() > 3 * BLOCK {
                 // Damage in the second block.
-                let at = chunk.offset + BLOCK as u64 + 5;
+                let at = chunk.base.offset + BLOCK as u64 + 5;
                 extents.write_all_at(&[0], at).unwrap();
                 for (range, intact) in [
                     (0..BLOCK, true),
@@ -496,7 +515,7 @@ mod tests {
             let len = data.len();
             for at in [0, len / 3, len / 2, len.saturating_sub(1)] {
                 let Some(&byte) = data.get(at) else { continue };
-                let offset = chunk.offset + at as u64;
+                let offset = chunk.base.offset + at as u64;
                 extents.write_all_at(&[byte ^ 0x10], offset).unwrap();
                 assert_both_fail(chunk, "CRC32C mismatch");
                 extents.write_all_at(&[byte], offset).unwrap();
@@ -510,8 +529,8 @@ mod tests {
         with_chunks("read-truncated", |chunk, data, extents| {
             // An empty chunk needs no bytes from the file.
             if !data.is_empty() {
-                let end = chunk.offset + data.len() as u64;
-                for cut in [end - 1, chunk.offset] {
+                let end = chunk.base.offset + data.len() as u64;
+                for cut in [end - 1, chunk.base.offset] {
                     extents.set_len(cut).unwrap();
                     assert_both_fail(chunk, "truncated chunk extent");
                 }

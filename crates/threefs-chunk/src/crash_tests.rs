@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use threefs_core::{ChunkId, ChunkVer, StatusCode, crc32c};
 
 use crate::checkpoint::{LOG, NEXT_LOG};
-use crate::{ChunkEngine, EngineConfig, Position};
+use crate::{ChunkEngine, EngineConfig, Patch, Position};
 
 const CRASH: i32 = 73;
 static EXIT_AT: OnceLock<String> = OnceLock::new();
@@ -24,6 +24,7 @@ pub(super) fn cut(name: &str) {
 }
 
 const OLD: &[u8] = b"previous contents";
+const PATCHED: &[u8] = b"pRevious content!!";
 const NEW: &[u8] = &[0xbc; 64];
 const LARGE: &[u8] = &[0xbd; 8192];
 const HOLE: u8 = 94;
@@ -76,6 +77,9 @@ fn run_child(op: &str) -> ! {
             // Its record precedes the next change of the same key.
             db.remove(&key()).unwrap();
         }
+        "patch" => {
+            db.put_patch(key(), &patch()).unwrap();
+        }
         "discard" => db.discard(&key(), ChunkVer(2)).unwrap(),
         "remove" => db.remove(&key()).unwrap(),
         "compact" => {
@@ -121,17 +125,33 @@ fn prepare(root: &Path, op: &str) {
     }
 }
 
+/// Turns `OLD` into `PATCHED`.
+fn patch() -> Patch<'static> {
+    Patch {
+        base: ChunkVer(1),
+        base_checksum: crc32c(OLD),
+        version: ChunkVer(2),
+        len: PATCHED.len() as u32,
+        checksum: crc32c(PATCHED),
+        changes: &[(1, b"R"), (16, b"!!")],
+    }
+}
+
 fn filler(i: u8) -> Vec<u8> {
     vec![i; if i.is_multiple_of(2) { 1 } else { 12 << 10 }]
 }
 
 fn check_value(db: &ChunkEngine, removed: bool, replaced: bool) {
+    check_bytes(db, removed, replaced, NEW);
+}
+
+fn check_bytes(db: &ChunkEngine, removed: bool, replaced: bool, new: &[u8]) {
     if removed {
         let error = db.get(&key()).expect_err("removed chunk reappeared");
         assert_eq!(error.code(), StatusCode::NotFound);
     } else {
         let chunk = db.get(&key()).unwrap();
-        let (version, bytes) = if replaced { (2, NEW) } else { (1, OLD) };
+        let (version, bytes) = if replaced { (2, new) } else { (1, OLD) };
         assert_eq!(chunk.meta().version, ChunkVer(version));
         assert_eq!(chunk.read().unwrap(), bytes);
     }
@@ -147,7 +167,8 @@ fn check_replay(root: &Path, op: &str, point: &str) {
             "wal_written" | "wal_synced" | "published" | "punched"
         );
     let removed = matches!(op, "remove" | "deferred") && applied;
-    let replaced = matches!(op, "put" | "commit") && applied;
+    let replaced = matches!(op, "put" | "commit" | "patch") && applied;
+    let new = if op == "patch" { PATCHED } else { NEW };
     let staged = matches!(
         (op, applied),
         ("stage", true) | ("commit" | "deferred" | "discard", false)
@@ -162,7 +183,7 @@ fn check_replay(root: &Path, op: &str, point: &str) {
     }
     let db = open(root);
     assert!(!root.join(NEXT_LOG).exists());
-    check_value(&db, removed, replaced);
+    check_bytes(&db, removed, replaced, new);
     if op == "compact" {
         let regions = if truncated { 1 } else { 2 };
         assert_eq!(
@@ -198,7 +219,11 @@ fn check_replay(root: &Path, op: &str, point: &str) {
         assert_eq!(db.get(&large()).unwrap().read().unwrap(), LARGE);
         return;
     } else {
-        assert_eq!(db.used_slots(), usize::from(!removed) + usize::from(staged));
+        let layer = op == "patch" && applied;
+        assert_eq!(
+            db.used_slots(),
+            usize::from(!removed) + usize::from(staged || layer)
+        );
     }
     let pending = db.handle_uncommitted_chunks(&[]);
     assert_eq!(pending.len(), usize::from(staged));
@@ -215,7 +240,7 @@ fn check_replay(root: &Path, op: &str, point: &str) {
     db.put(probe.clone(), ChunkVer(1), b"after").unwrap();
     drop(db);
     let db = open(root);
-    check_value(&db, removed, replaced || staged);
+    check_bytes(&db, removed, replaced || staged, new);
     assert_eq!(db.get(&probe).unwrap().read().unwrap(), b"after");
     assert!(db.handle_uncommitted_chunks(&[]).is_empty());
 }
@@ -267,11 +292,12 @@ fn recovered_state_at_each_cut() {
         "rewrite_durable",
     ];
     for op in [
-        "put", "stage", "commit", "deferred", "discard", "remove", "compact", "squeeze", "rewrite",
+        "put", "patch", "stage", "commit", "deferred", "discard", "remove", "compact", "squeeze",
+        "rewrite",
     ] {
         let baseline = scratch.0.join(op);
         prepare(&baseline, op);
-        let writes_data = matches!(op, "put" | "stage" | "compact" | "squeeze");
+        let writes_data = matches!(op, "put" | "patch" | "stage" | "compact" | "squeeze");
         let points = data
             .iter()
             .filter(|_| writes_data)

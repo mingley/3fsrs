@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
 
+use crate::patch::Layer;
 use crate::{ChunkMeta, EngineConfig, Position};
 
 const MAGIC: &[u8; 8] = b"3FSWAL\0\x03";
@@ -47,7 +48,19 @@ const SECTOR: u64 = 512; // smallest unit that a power cut can lose
 const PAGE: u64 = 4096; // assumed to persist or vanish as a unit, up to a torn tail
 const META_LEN: usize = 19; // chunk version, region, class, slot, length, data CRC
 
-const MAX_RECORD: u64 = (RECORD_HEADER + u16::MAX as usize + META_LEN) as u64;
+/// Position, then offset and length of both ranges. An unused one is zero.
+const LAYER_LEN: usize = 7 + 16;
+/// The version that a patch changes, and its own layer.
+const PATCH_LEN: usize = META_LEN - 7 + 4 + LAYER_LEN;
+/// The operation takes the low bits of its byte. The number of layers of the
+/// chunk in this record takes the others, so that it is known with the length
+/// of the key and covered by the same CRC. If there are any, the length of
+/// the base and the layers follow the fixed fields.
+const OP_BITS: u32 = 3;
+pub(crate) const MAX_LAYERS: usize = u8::MAX as usize >> OP_BITS;
+
+const MAX_RECORD: u64 =
+    (RECORD_HEADER + u16::MAX as usize + META_LEN + 4 + MAX_LAYERS * LAYER_LEN) as u64;
 
 /// Zeros to write ahead: as much as the log already holds, within limits.
 const RESERVE: std::ops::RangeInclusive<u64> = (64 << 10)..=(1 << 20);
@@ -58,6 +71,7 @@ const COMMIT: u8 = 3;
 const DISCARD: u8 = 4;
 const REMOVE: u8 = 5;
 const MOVE: u8 = 6;
+const PATCH: u8 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Record {
@@ -67,6 +81,20 @@ pub(crate) enum Record {
     Discard(ChunkId),
     Remove(ChunkId),
     Move(ChunkMeta),
+    Patch(PatchRecord),
+}
+
+/// One more layer on the committed version. Everything below is in the records
+/// before this one, so it stays as short as any other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PatchRecord {
+    pub id: ChunkId,
+    pub pending: bool,
+    pub base: ChunkVer,
+    pub version: ChunkVer,
+    pub len: u32,
+    pub checksum: u32,
+    pub layer: Layer,
 }
 
 fn corrupt(offset: u64) -> ThreeFsError {
@@ -98,8 +126,59 @@ pub(crate) fn compacted_header(config: EngineConfig, durable: u64) -> [u8; COMPA
 }
 
 /// Bytes that a live entry needs in the log, as a `Put` or a `Stage`.
-pub(crate) fn entry_size(id: &ChunkId) -> u64 {
-    (RECORD_HEADER + id.as_bytes().len() + META_LEN) as u64
+pub(crate) fn entry_size(meta: &ChunkMeta) -> u64 {
+    (RECORD_HEADER + meta.id.as_bytes().len() + META_LEN + layers_len(meta.layers.len())) as u64
+}
+
+fn layers_len(count: usize) -> usize {
+    match count {
+        0 => 0,
+        n => 4 + n * LAYER_LEN,
+    }
+}
+
+fn put_position(at: Position, out: &mut Vec<u8>) {
+    out.extend_from_slice(&at.region.to_le_bytes());
+    out.push(at.class);
+    out.extend_from_slice(&at.slot.to_le_bytes());
+}
+
+fn put_layer(layer: &Layer, out: &mut Vec<u8>) {
+    put_position(layer.position, out);
+    for (start, len) in layer.ranges {
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+}
+
+/// Takes little-endian fields off a body whose length was checked.
+struct Fields<'a>(&'a [u8]);
+
+impl Fields<'_> {
+    fn take<const N: usize>(&mut self) -> [u8; N] {
+        let (head, rest) = self.0.split_first_chunk().expect("fixed record length");
+        self.0 = rest;
+        *head
+    }
+
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take())
+    }
+
+    fn position(&mut self) -> Position {
+        Position {
+            region: self.u32(),
+            class: self.take::<1>()[0],
+            slot: u16::from_le_bytes(self.take()),
+        }
+    }
+
+    fn layer(&mut self) -> Layer {
+        Layer {
+            position: self.position(),
+            ranges: std::array::from_fn(|_| (self.u32(), self.u32())),
+        }
+    }
 }
 
 /// Encode a live index entry without building an owned record.
@@ -110,16 +189,16 @@ pub(crate) fn encode_entry(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let op = if pending { STAGE } else { PUT };
-    encode(op, &meta.id, Some(meta), offset, out)
+    encode(op, &meta.id, Body::Chunk(meta), offset, out)
 }
 
-fn encode(
-    op: u8,
-    id: &ChunkId,
-    meta: Option<&ChunkMeta>,
-    offset: u64,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+enum Body<'a> {
+    None,
+    Chunk(&'a ChunkMeta),
+    Patch(&'a PatchRecord),
+}
+
+fn encode(op: u8, id: &ChunkId, body: Body<'_>, offset: u64, out: &mut Vec<u8>) -> Result<()> {
     let id = id.as_bytes();
     if !(1..=u16::MAX as usize).contains(&id.len()) {
         return Err(ThreeFsError::new(
@@ -127,21 +206,42 @@ fn encode(
             "invalid WAL chunk ID length",
         ));
     }
+    let count = match body {
+        Body::Chunk(meta) => meta.layers.len(),
+        // For a patch, whether it is pending.
+        Body::Patch(patch) => patch.pending.into(),
+        Body::None => 0,
+    };
+    assert!(count <= MAX_LAYERS, "limited when patching");
 
     let start = out.len();
-    out.reserve(RECORD_HEADER + id.len() + META_LEN);
+    out.reserve(RECORD_HEADER + id.len() + META_LEN + layers_len(count));
     out.extend_from_slice(&offset.to_le_bytes());
-    out.push(op);
+    out.push(op | (count as u8) << OP_BITS);
     out.extend_from_slice(&(id.len() as u16).to_le_bytes());
     out.resize(start + RECORD_HEADER, 0);
     out.extend_from_slice(id);
-    if let Some(meta) = meta {
-        out.extend_from_slice(&meta.version.get().to_le_bytes());
-        out.extend_from_slice(&meta.position.region.to_le_bytes());
-        out.push(meta.position.class);
-        out.extend_from_slice(&meta.position.slot.to_le_bytes());
-        out.extend_from_slice(&meta.len.to_le_bytes());
-        out.extend_from_slice(&meta.checksum.to_le_bytes());
+    match body {
+        Body::None => {}
+        Body::Chunk(meta) => {
+            out.extend_from_slice(&meta.version.get().to_le_bytes());
+            put_position(meta.position, out);
+            out.extend_from_slice(&meta.len.to_le_bytes());
+            out.extend_from_slice(&meta.checksum.to_le_bytes());
+            if count > 0 {
+                out.extend_from_slice(&meta.base_len.to_le_bytes());
+                for layer in &meta.layers {
+                    put_layer(layer, out);
+                }
+            }
+        }
+        Body::Patch(patch) => {
+            out.extend_from_slice(&patch.version.get().to_le_bytes());
+            out.extend_from_slice(&patch.len.to_le_bytes());
+            out.extend_from_slice(&patch.checksum.to_le_bytes());
+            out.extend_from_slice(&patch.base.get().to_le_bytes());
+            put_layer(&patch.layer, out);
+        }
     }
     let out = &mut out[start..];
     let body_crc = crc32c(&out[RECORD_HEADER..]);
@@ -153,15 +253,16 @@ fn encode(
 
 impl Record {
     pub(crate) fn encode(&self, offset: u64, out: &mut Vec<u8>) -> Result<()> {
-        let (op, id, meta) = match self {
-            Self::Put(m) => (PUT, &m.id, Some(m)),
-            Self::Stage(m) => (STAGE, &m.id, Some(m)),
-            Self::Move(m) => (MOVE, &m.id, Some(m)),
-            Self::Commit(id) => (COMMIT, id, None),
-            Self::Discard(id) => (DISCARD, id, None),
-            Self::Remove(id) => (REMOVE, id, None),
+        let (op, id, body) = match self {
+            Self::Put(m) => (PUT, &m.id, Body::Chunk(m)),
+            Self::Stage(m) => (STAGE, &m.id, Body::Chunk(m)),
+            Self::Move(m) => (MOVE, &m.id, Body::Chunk(m)),
+            Self::Patch(p) => (PATCH, &p.id, Body::Patch(p)),
+            Self::Commit(id) => (COMMIT, id, Body::None),
+            Self::Discard(id) => (DISCARD, id, Body::None),
+            Self::Remove(id) => (REMOVE, id, Body::None),
         };
-        encode(op, id, meta, offset, out)
+        encode(op, id, body, offset, out)
     }
 
     /// A short suffix is recoverable only when the available header fields
@@ -180,10 +281,12 @@ impl Record {
         if n <= 8 {
             return Ok(None);
         }
-        let op = header[8];
+        let (op, count) = (header[8] & ((1 << OP_BITS) - 1), header[8] >> OP_BITS);
+        let count = usize::from(count);
         let extra = match op {
-            PUT | STAGE | MOVE => META_LEN,
-            COMMIT | DISCARD | REMOVE => 0,
+            PUT | STAGE | MOVE => META_LEN + layers_len(count),
+            PATCH if count <= 1 => PATCH_LEN,
+            COMMIT | DISCARD | REMOVE if count == 0 => 0,
             _ => return Err(corrupt(offset)),
         };
         if n < 11 {
@@ -201,38 +304,47 @@ impl Record {
             return Ok(None);
         }
 
-        // At most 65,535 bytes plus the fixed metadata, even for hostile input.
-        // Reuse the allocation for the ID retained by the metadata index.
+        // At most 65,535 bytes plus the bounded metadata, even for hostile
+        // input. Reuse the allocation for the ID retained by the index.
         let mut body = vec![0; id_len + extra];
         input.read_exact(&mut body)?;
         if header[11..15] != crc32c(&body).to_le_bytes() {
             return Err(corrupt(offset));
         }
-        let mut fields = [0; META_LEN];
-        if extra != 0 {
-            fields.copy_from_slice(&body[id_len..]);
-            body.truncate(id_len);
-        }
+        let rest = body.split_off(id_len);
         let id = ChunkId::new(body);
-        let meta = |id| ChunkMeta {
-            id,
-            version: ChunkVer(u32::from_le_bytes(fields[..4].try_into().unwrap())),
-            position: Position {
-                region: u32::from_le_bytes(fields[4..8].try_into().unwrap()),
-                class: fields[8],
-                slot: u16::from_le_bytes(fields[9..11].try_into().unwrap()),
-            },
-            len: u32::from_le_bytes(fields[11..15].try_into().unwrap()),
-            checksum: u32::from_le_bytes(fields[15..19].try_into().unwrap()),
-        };
+        let mut fields = Fields(&rest);
         let record = match op {
-            PUT => Self::Put(meta(id)),
-            STAGE => Self::Stage(meta(id)),
             COMMIT => Self::Commit(id),
             DISCARD => Self::Discard(id),
             REMOVE => Self::Remove(id),
-            MOVE => Self::Move(meta(id)),
-            _ => return Err(corrupt(offset)),
+            PATCH => Self::Patch(PatchRecord {
+                id,
+                pending: count == 1,
+                version: ChunkVer(fields.u32()),
+                len: fields.u32(),
+                checksum: fields.u32(),
+                base: ChunkVer(fields.u32()),
+                layer: fields.layer(),
+            }),
+            _ => {
+                let mut meta = ChunkMeta {
+                    id,
+                    version: ChunkVer(fields.u32()),
+                    position: fields.position(),
+                    len: fields.u32(),
+                    checksum: fields.u32(),
+                    base_len: 0,
+                    layers: Vec::new(),
+                };
+                meta.base_len = if count > 0 { fields.u32() } else { meta.len };
+                meta.layers = (0..count).map(|_| fields.layer()).collect();
+                match op {
+                    PUT => Self::Put(meta),
+                    STAGE => Self::Stage(meta),
+                    _ => Self::Move(meta),
+                }
+            }
         };
         Ok(Some((record, record_len)))
     }
@@ -570,7 +682,37 @@ mod tests {
             },
             len: 2048,
             checksum: 0x1234abcd,
+            base_len: 2048,
+            layers: Vec::new(),
         }
+    }
+
+    fn layered() -> ChunkMeta {
+        let layer = |n: u32| Layer {
+            position: Position {
+                region: n,
+                class: 1,
+                slot: 9,
+            },
+            ranges: [(n, 7), (n * 100, n % 2)],
+        };
+        ChunkMeta {
+            base_len: 1234,
+            layers: (1..=5).map(layer).collect(),
+            ..sample()
+        }
+    }
+
+    fn patch(pending: bool) -> Record {
+        Record::Patch(PatchRecord {
+            id: sample().id,
+            pending,
+            base: ChunkVer(8),
+            version: ChunkVer(9),
+            len: 77,
+            checksum: 78,
+            layer: layered().layers[2],
+        })
     }
 
     #[test]
@@ -583,6 +725,11 @@ mod tests {
             Record::Commit(m.id.clone()),
             Record::Discard(m.id.clone()),
             Record::Move(m.clone()),
+            Record::Put(layered()),
+            patch(true),
+            Record::Stage(layered()),
+            patch(false),
+            Record::Move(layered()),
             Record::Remove(m.id.clone()),
         ];
         let (mut wal, _) = dir.open().unwrap();
@@ -616,8 +763,9 @@ mod tests {
     fn a_torn_batch_recovers_its_longest_complete_prefix() {
         let log = LogDir::new();
         let batch = [
-            Record::Stage(sample()),
+            Record::Stage(layered()),
             Record::Commit(sample().id),
+            patch(true),
             Record::Remove(sample().id),
         ];
         let (mut wal, _) = log.open().unwrap();

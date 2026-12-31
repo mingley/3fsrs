@@ -17,7 +17,7 @@ use threefs_core::{ChunkId, ChunkVer, Result, StatusCode};
 use crate::allocator::Allocator;
 use crate::checkpoint::{LOG, NEXT_LOG};
 use crate::chunk::ExtentFile;
-use crate::{ChunkEngine, EngineConfig};
+use crate::{ChunkEngine, EngineConfig, Patch};
 
 const CONFIG: EngineConfig = EngineConfig {
     max_chunk: 64 << 10,
@@ -209,7 +209,14 @@ type State = (Option<u32>, Option<u32>);
 /// Each step with its start, its acknowledgement if that promised durability,
 /// and the state it leads to. Then the deferred steps with their returns.
 #[derive(Default)]
-struct History(Vec<(usize, Option<usize>, State)>, Vec<(usize, usize)>);
+struct History(
+    Vec<(usize, Option<usize>, State)>,
+    Vec<(usize, usize)>,
+    Patched,
+);
+
+/// The content of versions that patches made. All others are `mixed`.
+type Patched = BTreeMap<u32, Vec<u8>>;
 
 /// Run one mutation, noting when it started and when it was acknowledged.
 fn step<T>(
@@ -235,7 +242,7 @@ fn settle_deferred(histories: &mut BTreeMap<usize, History>) {
                 .filter_map(|&(begin, end, _)| Some((begin, end?)))
         })
         .collect();
-    for History(steps, deferred) in histories.values_mut() {
+    for History(steps, deferred, _) in histories.values_mut() {
         for (step, returned) in deferred.drain(..) {
             let later = durable.iter().filter(|(begin, _)| *begin > returned);
             steps[step].1 = later.map(|(_, end)| *end).min();
@@ -251,10 +258,72 @@ fn mutate(
     rng: &mut Rng,
 ) -> Result<()> {
     let mut live = None;
-    for v in 1..=12 {
+    for v in 1..=16 {
         let version = ChunkVer(v);
         let old = db.get(&id(key)).ok();
-        match rng.below(4) {
+        match rng.below(7) {
+            4.. if live.is_some() => {
+                let current = old.as_ref().unwrap();
+                let mut data = current.read().unwrap();
+                let sums = current.block_sums(&data).unwrap();
+                let at = rng.below(data.len());
+                let size = 1 + rng.below(2000);
+                let word = [key as u8 + 1, v as u8].repeat(1000);
+                let mut changes = vec![(at as u32, &word[..size])];
+                if at > 20 && rng.below(2) == 0 {
+                    changes.insert(0, (3, &word[..9]));
+                }
+                let end = data.len().max(at + size);
+                if end > CONFIG.max_chunk as usize {
+                    continue;
+                }
+                data.resize(end, 0);
+                for (at, change) in &changes {
+                    let at = *at as usize;
+                    data[at..at + change.len()].copy_from_slice(change);
+                }
+                let sums = current.patched_sums(&sums, &changes)?;
+                let patch = Patch {
+                    base: current.meta().version,
+                    base_checksum: current.meta().checksum,
+                    version,
+                    len: end as u32,
+                    checksum: sums.checksum(),
+                    changes: &changes,
+                };
+                history.2.insert(v, data);
+                let ahead = match rng.below(2) {
+                    0 => match db.prepare_patch(&id(key), &patch) {
+                        Err(e) if e.code() == StatusCode::NoSpace => None,
+                        result => Some(result?),
+                    },
+                    _ => None,
+                };
+                if rng.below(2) == 0 {
+                    step(trace, history, (Some(v), None), || match ahead {
+                        Some(ahead) => db.put_prepared(ahead),
+                        None => db.put_patch(id(key), &patch),
+                    })?;
+                    live = Some(v);
+                } else {
+                    step(trace, history, (live, Some(v)), || match ahead {
+                        Some(ahead) => db.stage_prepared(ahead),
+                        None => db.stage_patch(id(key), &patch),
+                    })?;
+                    if rng.below(4) == 0 {
+                        let discard = || db.discard(&id(key), version);
+                        step(trace, history, (live, None), discard)?;
+                    } else {
+                        live = Some(v);
+                        step(trace, history, (live, None), || {
+                            db.commit_deferred(&id(key), version)
+                        })?;
+                        let last = history.0.len() - 1;
+                        let returned = history.0[last].1.take().unwrap();
+                        history.1.push((last, returned));
+                    }
+                }
+            }
             0 if live.is_some() => {
                 step(trace, history, (None, None), || db.remove(&id(key)))?;
                 live = None;
@@ -306,10 +375,16 @@ fn mutate(
             }
         }
         if let Some(old) = old {
-            assert_eq!(old.read().unwrap(), mixed(key, old.meta().version.get()));
+            let version = old.meta().version.get();
+            assert_eq!(old.read().unwrap(), content(&history.2, key, version));
         }
     }
     Ok(())
+}
+
+fn content(patched: &Patched, key: usize, version: u32) -> Vec<u8> {
+    let patched = patched.get(&version).cloned();
+    patched.unwrap_or_else(|| mixed(key, version))
 }
 
 /// Write the files that could remain if power failed at time `at`.
@@ -426,7 +501,7 @@ fn lose_power(
 fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: &str) {
     let db = ChunkEngine::open_with_config(root, CONFIG)
         .unwrap_or_else(|e| panic!("{context}: recovery failed: {e}"));
-    for (&key, History(history, _)) in histories {
+    for (&key, History(history, _, patched)) in histories {
         // An acknowledged state, or that of a later operation in progress.
         let acked = history
             .iter()
@@ -448,7 +523,8 @@ fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: 
             let bytes = chunk
                 .read()
                 .unwrap_or_else(|e| panic!("{context}: key {key} version {version}: {e}"));
-            assert_eq!(bytes, mixed(key, version), "{context}: key {key}");
+            let expected = content(patched, key, version);
+            assert_eq!(bytes, expected, "{context}: key {key}");
         }
     }
 }
@@ -491,11 +567,14 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         for n in 0..FILLERS {
             histories.insert(
                 FILLER + n,
-                History(vec![(0, Some(0), (Some(1), None))], vec![]),
+                History(vec![(0, Some(0), (Some(1), None))], vec![], Patched::new()),
             );
         }
         for key in 0..WRITERS {
-            histories.insert(key, History(vec![(0, Some(0), (None, None))], vec![]));
+            histories.insert(
+                key,
+                History(vec![(0, Some(0), (None, None))], vec![], Patched::new()),
+            );
         }
         let base = fs::read(root.join("extents.bin")).unwrap();
         let log_base = fs::metadata(root.join("metadata.wal")).unwrap().len() as usize;
@@ -776,7 +855,7 @@ fn a_damaged_version_is_committed_from_a_copy_of_its_bytes() {
     db = ChunkEngine::open_with_config(&live, CONFIG).unwrap();
     let staged = db.pending(&id(0)).unwrap();
     let file = &db.storage.file;
-    file.write_all_at(b"rot", staged.offset).unwrap();
+    file.write_all_at(b"rot", staged.base.offset).unwrap();
     let refused = [
         db.commit(&id(0), ChunkVer(2)).map(drop),
         db.commit_from(&id(0), ChunkVer(2), &value(0, 3)).map(drop),
@@ -888,7 +967,7 @@ fn an_unreadable_version_is_restored_and_stops_no_other_write() {
     assert_eq!(db.active_regions(), 2);
     let bad = [1, 257].map(|n| db.get(&id(n)).unwrap());
     let unreadable = || db.storage.file.disk.unreadable.lock().unwrap();
-    unreadable().extend(bad.iter().map(|chunk| chunk.offset));
+    unreadable().extend(bad.iter().map(|chunk| chunk.base.offset));
     let large = vec![5; 64 << 10];
     let error = db.put(id(600), ChunkVer(1), &large).unwrap_err();
     assert_eq!(error.code(), StatusCode::NoSpace);

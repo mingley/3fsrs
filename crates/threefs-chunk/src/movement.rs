@@ -12,11 +12,15 @@
 //! never needs the space that it is meant to find. The one exception uses the
 //! reserve for a moment, see `exchange`.
 //!
+//! What moves is an extent. A patched chunk has several, perhaps some of them in
+//! one region. Those move together, the others stay.
+//!
 //! A region gives its blocks back only while it is free. It becomes free when
 //! its last slot does, which the engine allows only once the log no longer
 //! refers to that slot, not even after a crash. If a log write fails, that is
 //! uncertain, so its slots stay in use, and a failed engine releases nothing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -28,6 +32,7 @@ use crate::allocator::{Allocator, Lease, Victim};
 use crate::checkpoint::Metadata;
 #[cfg(test)]
 use crate::crash_tests;
+use crate::patch::Slot;
 use crate::wal::Record;
 use crate::{Chunk, ChunkEngine, Position, Publication, Storage};
 
@@ -61,6 +66,22 @@ fn begin(region: u32) -> Position {
         class: 0,
         slot: 0,
     }
+}
+
+/// Collect the extents of each chunk, in the order of the first ones.
+fn group<'a>(
+    extents: impl Iterator<Item = (&'a Position, &'a ChunkId)>,
+) -> Vec<(ChunkId, Vec<Position>)> {
+    let mut groups: Vec<(ChunkId, Vec<Position>)> = Vec::new();
+    let mut known = HashMap::new();
+    for (at, id) in extents {
+        let n = *known.entry(id).or_insert(groups.len());
+        if n == groups.len() {
+            groups.push((id.clone(), Vec::new()));
+        }
+        groups[n].1.push(*at);
+    }
+    groups
 }
 
 impl Storage {
@@ -188,7 +209,7 @@ impl ChunkEngine {
             let index = self.metadata.index.read().unwrap();
             let slots = index.locations.range(begin(region)..begin(region + 1));
             let movable = |(at, id): (&Position, &ChunkId)| {
-                (index.committed.get(id)).is_some_and(|c| c.meta.position == *at)
+                (index.committed.get(id)).is_some_and(|c| c.meta.extent_at(*at).is_some())
                     && !index.pending.contains_key(id)
             };
             let movable = slots.filter(|entry| movable(*entry)).count();
@@ -201,10 +222,7 @@ impl ChunkEngine {
             let batch: Vec<_> = {
                 let index = self.metadata.index.read().unwrap();
                 let slots = index.locations.range(begin(region)..begin(region + 1));
-                slots
-                    .take(BATCH_CHUNKS)
-                    .map(|(at, id)| (*at, id.clone()))
-                    .collect()
+                group(slots.take(BATCH_CHUNKS))
             };
             if batch.is_empty() {
                 return Ok(moved);
@@ -217,41 +235,42 @@ impl ChunkEngine {
         }
     }
 
-    /// Copy chunks to where `claim` says and log all moves together. Stop at the
-    /// first one that is busy, damaged or finds no place.
+    /// Copy extents to where `claim` says and log all moves together. Stop at the
+    /// first chunk that is busy, damaged or finds no place. Returns how many
+    /// chunks moved.
     fn relocate(
         &self,
-        batch: &[(Position, ChunkId)],
+        batch: &[(ChunkId, Vec<Position>)],
         claim: impl Fn(&Allocator, u32) -> Result<Lease>,
     ) -> Result<usize> {
         self.ensure_healthy()?;
         let mut keys = Vec::new();
         let mut moves: Vec<Publication> = Vec::new();
         let mut bytes = 0;
-        for (at, id) in batch {
+        for (id, extents) in batch {
             let Some(key) = self.keys.try_lock(id) else {
                 break;
             };
             keys.push(key);
-            let Some(old) = self.movable(*at, id) else {
+            let Some(old) = self.movable(extents, id) else {
                 break;
             };
             if bytes > 0 && bytes + u64::from(old.meta.len) > BATCH_BYTES {
                 break;
             }
-            let lease = self.storage.claim(|slots| claim(slots, old.meta.len));
-            if is_full(&lease) {
+            let sizes = extents.iter().filter_map(|at| old.meta.extent_at(*at));
+            let leases = sizes.map(|len| self.storage.claim(|slots| claim(slots, len)));
+            let leases: Result<Vec<_>> = leases.collect();
+            if is_full(&leases) {
                 break;
             }
-            let lease = lease?;
+            let leases = leases?;
             // An unreadable chunk is no reason to fail a write of another one.
             let Ok(data) = old.read() else {
                 break;
             };
             bytes += u64::from(old.meta.len);
-            let new = self
-                .storage
-                .write(id.clone(), old.meta.version, &data, lease)?;
+            let new = self.copy_extents(&old, extents, leases, &data)?;
             moves.push(Publication {
                 record: Record::Move(new.meta.clone()),
                 chunk: Some(new),
@@ -265,11 +284,42 @@ impl ChunkEngine {
         Ok(count)
     }
 
+    /// Write some extents of a chunk to other slots, without syncing them.
+    /// `data` is its verified content. An extent gets what is visible now in its
+    /// ranges, not what newer layers hide. Only the former was verified, and
+    /// both make the same chunk.
+    fn copy_extents(
+        &self,
+        old: &Chunk,
+        extents: &[Position],
+        leases: Vec<Lease>,
+        data: &[u8],
+    ) -> Result<Arc<Chunk>> {
+        let (mut meta, mut base) = (old.meta.clone(), old.base.clone());
+        let mut upper: Vec<Arc<Slot>> = old.upper.clone();
+        for (from, lease) in extents.iter().zip(leases) {
+            let to = lease.position();
+            if old.meta.position == *from {
+                base = (self.storage).write_slot(&data[..meta.base_len as usize], lease)?;
+                meta.position = to;
+                continue;
+            }
+            let n = old.meta.layers.iter().position(|l| l.position == *from);
+            let n = n.expect("extent of this chunk");
+            let parts = meta.layers[n].ranges;
+            let parts = parts.map(|(start, len)| &data[start as usize..(start + len) as usize]);
+            upper[n] = self.storage.write_slot(&parts.concat(), lease)?;
+            meta.layers[n].position = to;
+        }
+        Ok(self.storage.chunk(meta, base, upper, true))
+    }
+
     /// The caller owns the key.
-    fn movable(&self, at: Position, id: &ChunkId) -> Option<Arc<Chunk>> {
+    fn movable(&self, extents: &[Position], id: &ChunkId) -> Option<Arc<Chunk>> {
         let index = self.metadata.index.read().unwrap();
         let chunk = index.committed.get(id)?;
-        let movable = chunk.meta.position == at && !index.pending.contains_key(id);
+        let present = |at: &Position| chunk.meta.extent_at(*at).is_some();
+        let movable = extents.iter().all(present) && !index.pending.contains_key(id);
         movable.then(|| chunk.clone())
     }
 
@@ -338,11 +388,11 @@ impl ChunkEngine {
                 let index = self.metadata.index.read().unwrap();
                 let slots = index.locations.range(begin(region)..begin(region + 1));
                 let unfit = |(at, id): &(&Position, &ChunkId)| {
-                    let chunk = index.committed.get(id).filter(|c| c.meta.position == **at);
-                    chunk.is_some_and(|c| config.class_of(c.meta.len) != at.class)
+                    let chunk = index.committed.get(id);
+                    let len = chunk.and_then(|c| c.meta.extent_at(**at));
+                    len.is_some_and(|len| config.class_of(len) != at.class)
                 };
-                let guests = slots.filter(unfit);
-                guests.map(|(at, id)| (*at, id.clone())).collect()
+                group(slots.filter(unfit))
             };
             let mut rest = &guests[..];
             while !rest.is_empty() {
@@ -368,7 +418,7 @@ impl ChunkEngine {
         let (count, own) = {
             let index = self.metadata.index.read().unwrap();
             let slots = (index.locations).range(begin(victim.region)..begin(victim.region + 1));
-            let sizes = slots.filter_map(|(_, id)| Some(index.committed.get(id)?.meta.len));
+            let sizes = slots.filter_map(|(at, id)| index.committed.get(id)?.meta.extent_at(*at));
             sizes.fold((0, 0), |(count, own), len| {
                 (count + 1, own.max(config.class_of(len)))
             })
