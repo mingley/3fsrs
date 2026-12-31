@@ -75,13 +75,15 @@ impl Core {
 
     async fn local(&self, packet: MessagePacket) -> Result<MessagePacket> {
         self.check()?;
+        let request = packet.clone();
         let reply = serve_watched(
             Arc::downgrade(&self.gate),
             self.node,
             packet,
             &self.target.health,
         )
-        .await?;
+        .await
+        .inspect_err(|error| self.target.ledger.note(&request, error))?;
         self.check()?;
         Ok(reply)
     }
@@ -417,6 +419,26 @@ impl Epoch {
             },
             _ => return Err(unexpected()),
         })
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub async fn clear_cache(&self) {
+        if let Some(members) = self.core.gate.read().await.as_ref() {
+            members[&self.core.node].clear_cache();
+        }
+    }
+
+    /// Find out what is wrong with a chunk that could not be read here.
+    pub async fn examine(&self, id: &ChunkId) -> Result<()> {
+        let target = &self.core.target;
+        match self.ask(self.core.node, id, Request::Assess).await? {
+            Reply::Damaged { .. } | Reply::DamagedIntent { .. } => {
+                target.ledger.damaged(id, target.health.watched());
+            }
+            // Another version has replaced it.
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn ask(&self, at: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {

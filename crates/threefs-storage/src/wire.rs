@@ -372,6 +372,24 @@ impl Request {
         matches!(packet.header.method_id, READ | READ_BATCH)
     }
 
+    /// The chunks that this request reads or writes. A scan of many has none.
+    pub fn keys(packet: &MessagePacket) -> Vec<ChunkId> {
+        match Self::decode(packet) {
+            Ok((.., Self::ReadBatch(ranges))) => ranges.into_iter().map(|r| r.id).collect(),
+            Ok((.., Self::Scan { .. } | Self::Scrub { .. } | Self::List { .. })) => Vec::new(),
+            Ok((_, _, id, _)) => vec![id],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Whether the replica has to write the bytes of an image.
+    pub fn adds_data(packet: &MessagePacket) -> bool {
+        matches!(
+            packet.header.method_id,
+            STAGE | PUBLISH | INSTALL | PREPARE | CONFIRM
+        )
+    }
+
     /// Requests that a hot replica can answer from memory.
     pub fn may_skip_disk(packet: &MessagePacket) -> bool {
         matches!(

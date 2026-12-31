@@ -254,7 +254,13 @@ impl<S: RouteSource> StorageClient<S> {
         loop {
             let mut progress = Progress::default();
             let error = match self
-                .attempt(&mut request, turn, failed_at, deadline, &mut progress)
+                .attempt(
+                    &mut request,
+                    turn + damaged,
+                    failed_at,
+                    deadline,
+                    &mut progress,
+                )
                 .await
             {
                 Ok(reply) => return Ok(reply),

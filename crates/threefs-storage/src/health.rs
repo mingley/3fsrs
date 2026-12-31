@@ -63,6 +63,11 @@ impl Health {
         (limit / 8).clamp(Duration::from_millis(1), Duration::from_millis(500))
     }
 
+    /// The time in microseconds that someone has been looking.
+    pub fn watched(&self) -> u64 {
+        self.watched.load(Ordering::SeqCst)
+    }
+
     pub fn failure(&self) -> Option<ThreeFsError> {
         self.failure.borrow().clone()
     }

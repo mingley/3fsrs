@@ -22,6 +22,7 @@ use threefs_proto::services::{ChainSpace, Room};
 
 use crate::access::AccessLog;
 use crate::health::Health;
+use crate::ledger::Ledger;
 use crate::membership::Claim;
 use crate::room;
 use crate::route::{nonce, publish, regular};
@@ -196,6 +197,7 @@ pub(crate) struct Target {
     pub id: TargetId,
     pub engine: Arc<ChunkEngine>,
     pub health: Arc<Health>,
+    pub ledger: Arc<Ledger>,
     /// Kept across chain versions, because a target never changes its chain.
     pub accesses: AccessLog,
     dir: PathBuf,
@@ -233,6 +235,7 @@ impl Target {
             id,
             engine: Arc::new(engine),
             health: Arc::new(Health::new(disk_timeout)),
+            ledger: Arc::default(),
             accesses: AccessLog::new(),
             dir: dir.to_owned(),
             path,

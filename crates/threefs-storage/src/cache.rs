@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
 use threefs_chunk::{BlockSums, Chunk};
-use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, crc32c};
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
 use threefs_proto::RawPayload;
 
+use crate::faults;
 use crate::list::EntryState;
 use crate::value::{self, Content};
 use crate::wire::{self, Image};
@@ -135,6 +136,7 @@ impl Table {
         range: &Range<usize>,
     ) -> Option<Part> {
         let span = self.span(range)?;
+        faults::read(chunk).ok()?;
         let read = chunk.read_blocks_direct(&self.sums, span).await?;
         Some(self.part(chunk, read))
     }
@@ -251,19 +253,33 @@ impl<V> Shard<V> {
     }
 }
 
+/// Read the bytes of a chunk. An error of the disk means the same as a wrong
+/// checksum, namely that this replica lost these bytes. So both are a
+/// `ChecksumMismatch`, and whoever sees one looks for another copy.
+pub(crate) fn fetch(chunk: &Chunk) -> Result<Vec<u8>> {
+    let read = faults::read(chunk).and_then(|()| chunk.read());
+    read.map_err(|error| match error.code() {
+        StatusCode::ChecksumMismatch => error,
+        _ => ThreeFsError::new(
+            StatusCode::ChecksumMismatch,
+            format!("unreadable chunk: {}", error.message()),
+        ),
+    })
+}
+
 /// Read an image from disk. Damage is always a `ChecksumMismatch`, whether the
-/// bytes fail their checksum or are no valid image. Nothing else is. Only the
-/// result of this function may enter the cache.
+/// bytes cannot be read, fail their checksum or are no valid image. Nothing
+/// else is. Only the result of this function may enter the cache.
 pub(crate) fn load(chunk: &Chunk) -> Result<Image> {
     let image = Image {
         version: chunk.meta().version,
-        bytes: Bytes::from(chunk.read()?),
+        bytes: Bytes::from(fetch(chunk)?),
     };
     value::check(&image)?;
     Ok(image)
 }
 
-/// `None` for a damaged image. A failure to read it says nothing about it and
+/// `None` for a damaged image. Any other failure says nothing about it and
 /// remains an error.
 pub(crate) fn intact<T>(loaded: Result<T>) -> Result<Option<T>> {
     match loaded {
@@ -343,6 +359,7 @@ impl HotChunkCache {
     /// also on damage. A whole read then decides what that means.
     pub(crate) fn read_part(&self, chunk: &Arc<Chunk>, range: &Range<usize>) -> Option<Part> {
         let table = self.table(chunk)?;
+        faults::read(chunk).ok()?;
         let read = chunk.read_blocks(&table.sums, table.span(range)?).ok()?;
         Some(table.part(chunk, read))
     }
@@ -445,7 +462,11 @@ impl HotChunkCache {
         // Most images have no receipts. Otherwise the value starts later.
         let mut most = value::HEADER_LEN + len;
         for _ in 0..2 {
-            let start = Bytes::from(chunk.read_start(most)?.0);
+            // The caller then reads all of it and decides what an error means.
+            let read = faults::read(chunk).and_then(|()| chunk.read_start(most));
+            let Ok(start) = read.map(|start| Bytes::from(start.0)) else {
+                return Ok(None);
+            };
             *loaded += start.len();
             let Some((at, value)) = value::locate(&start, total) else {
                 return Ok(None);
@@ -549,7 +570,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::FileExt;
     use threefs_chunk::ChunkEngine;
-    use threefs_core::{ChunkVer, ThreeFsError};
+    use threefs_core::ChunkVer;
 
     struct Scratch(std::path::PathBuf);
 

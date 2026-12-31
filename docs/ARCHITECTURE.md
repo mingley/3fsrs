@@ -600,7 +600,16 @@ that takes longer than 10 s, ends the service of that target only. Its callers
 get an error at once and the managers hear that it is offline. A hung thread
 may still finish later, but nothing it does is acknowledged. A restart reads
 the disk back. Until the limit passes, a stuck disk blocks writes to its chain.
-Read errors and failed data writes only fail the request so far.
+
+**Failing disks.** Not every error costs the whole disk
+([rules](../crates/threefs-storage/src/ledger.rs)). A chunk whose bytes cannot be
+read is treated like one with a wrong checksum, namely as damaged at this
+replica, and clients read it from another one. A disk with 16 different damaged
+chunks within an hour leaves its chain. So does one that rejects a write, for
+instance with `EIO` or because its file system became read-only. `ENOSPC` and
+`EDQUOT` for chunk data only refuse the write. In the metadata log they fail the
+disk, because then it is unknown what the log holds. The last serving replica
+stays except after a failed sync or log write.
 
 **Full disks.** A write that a later replica has no space for would stay staged
 at the head, with an unknown outcome for its client. So

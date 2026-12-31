@@ -356,7 +356,9 @@ impl<T: Transport> Chain<T> {
                     .await
                     .map_err(|error| match error.code() {
                         // Some members may have staged it.
-                        StatusCode::NoSpace => {
+                        StatusCode::NoSpace
+                        | StatusCode::Internal
+                        | StatusCode::ChecksumMismatch => {
                             ThreeFsError::new(StatusCode::Unavailable, error.to_string())
                         }
                         _ => error,

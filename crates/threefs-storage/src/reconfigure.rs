@@ -39,9 +39,9 @@ use threefs_core::{
 };
 use threefs_proto::services::{ChainEpoch, EpochAdopted, FinishSync, QueryEpoch};
 
+use crate::cache::load;
 use crate::epoch::{Epoch, unavailable};
 use crate::replica::{commit_image, same_bytes};
-use crate::value;
 use crate::wire::{Image, MAX_PAGE, Reply, Request, Stamp, Summary};
 
 fn diverged(id: &ChunkId, reason: &str) -> ThreeFsError {
@@ -328,11 +328,7 @@ impl Epoch {
         let (committed, pending) = on_disk(self, move |engine| {
             let committed = match engine.get(&key) {
                 Ok(chunk) => {
-                    let image = Image {
-                        version: chunk.meta().version,
-                        bytes: chunk.read()?.into(),
-                    };
-                    value::check(&image)?;
+                    let image = load(&chunk)?;
                     Some((image.digest(), image))
                 }
                 Err(error) if error.code() == StatusCode::NotFound => None,

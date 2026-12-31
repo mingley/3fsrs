@@ -51,6 +51,9 @@ fn max_relays(limits: ServerLimits) -> usize {
 }
 
 const RETRY: Duration = Duration::from_millis(5);
+/// Between two looks at damaged chunks, and at those that need another one.
+const CHUNK_PAUSE: Duration = Duration::from_millis(50);
+const CHUNK_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(1);
 
 /// The formatted directory of one target.
@@ -89,6 +92,13 @@ pub struct StorageConfig {
     pub security: Security,
 }
 
+/// What happened to the chunks of a target since its server started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChunkCounters {
+    /// Found with bytes that are wrong or cannot be read.
+    pub damaged: u64,
+}
+
 /// What a hosted target is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetStatus {
@@ -99,6 +109,7 @@ pub struct TargetStatus {
     pub writes: bool,
     /// It leads a chain that refuses writes because a member is full.
     pub full: bool,
+    pub chunks: ChunkCounters,
     /// Why it is not in service, or not completely.
     pub trouble: Option<ThreeFsError>,
 }
@@ -427,34 +438,11 @@ impl<M: Membership> Node<M> {
     /// Test whether a target answers its peers, and give it up after a while
     /// if it does not. See `reach.rs`.
     async fn check_replication(&self, host: &Host) -> Result<()> {
-        let target = host.target.lock().unwrap().clone();
-        let healthy = target.filter(|target| target.health.failure().is_none());
-        let routing = self.routing.lock().unwrap().clone();
-        let place = routing.as_ref().and_then(|s| s.find(host.id));
-        let (Some(target), Some((chain, route, member))) = (healthy, place) else {
+        let Some((target, chain, version)) = self.dispensable(host) else {
             host.reach.reset();
             return Ok(());
         };
-        let expected = matches!(
-            member.state,
-            PublicTargetState::Serving | PublicTargetState::Syncing
-        );
-        // The last serving member has nobody to hold up.
-        let others = route.serving().any(|other| other.target != host.id);
-        if !expected
-            || !others
-            || member.disabled
-            || route.validate().is_err()
-            || self.lease.check().is_err()
-            || self.closing.load(Ordering::SeqCst)
-        {
-            host.reach.reset();
-            return Ok(());
-        }
-        let at = ChainEpoch {
-            chain,
-            version: route.version,
-        };
+        let at = ChainEpoch { chain, version };
         let patience = Reach::interval(self.config.disk_timeout).min(self.config.peer_timeout);
         let Err(error) = timeout(patience, self.ask_itself(at))
             .await
@@ -463,26 +451,55 @@ impl<M: Membership> Node<M> {
             host.reach.reset();
             return Ok(());
         };
-        if !host.reach.failed(self.lease.now(), (chain, route.version)) {
+        if !host.reach.failed(self.lease.now(), (chain, version)) {
             return Ok(());
         }
+        let reason = format!("replication hangs: {error}");
+        self.leave(host, &target, (chain, version), &reason).await
+    }
+
+    /// A healthy target that takes part in its chain, and that the others in
+    /// there can do without. Never the last serving member.
+    fn dispensable(&self, host: &Host) -> Option<(Arc<Target>, ChainId, ChainVersion)> {
+        let target = host.target.lock().unwrap().clone();
+        let target = target.filter(|target| target.health.failure().is_none())?;
+        let routing = self.routing.lock().unwrap().clone()?;
+        let (chain, route, member) = routing.find(host.id)?;
+        let expected = matches!(
+            member.state,
+            PublicTargetState::Serving | PublicTargetState::Syncing
+        );
+        let fits = expected
+            && !member.disabled
+            && route.serving().any(|other| other.target != host.id)
+            && route.validate().is_ok()
+            && self.lease.check().is_ok()
+            && !self.closing.load(Ordering::SeqCst);
+        fits.then_some((target, chain, route.version))
+    }
+
+    /// Take a target out of this very chain version. If several members want
+    /// to go at once, the others then find out whether they are the last one.
+    async fn leave(
+        &self,
+        host: &Host,
+        target: &Target,
+        (chain, version): (ChainId, ChainVersion),
+        reason: &str,
+    ) -> Result<()> {
         {
             // Stop first. Nothing may start again under this version.
             let _routing = self.routing.lock().unwrap();
-            *host.left.lock().unwrap() = Some((chain, route.version));
+            *host.left.lock().unwrap() = Some((chain, version));
             if let Some(epoch) = host.current.lock().unwrap().as_ref() {
                 epoch.close();
             }
         }
-        // Only under this very version. If several members fail together, the
-        // others then find out whether they are the last one.
         let offline = LocalTargetState::Offline;
-        let report = self
-            .membership
-            .report(host.id, chain, route.version, offline);
+        let report = self.membership.report(host.id, chain, version, offline);
         match report.await {
             Ok(()) => {
-                target.health.fail(&format!("replication hangs: {error}"));
+                target.health.fail(reason);
                 self.isolate(host);
                 self.wake.notify_one();
                 Ok(())
@@ -495,6 +512,31 @@ impl<M: Membership> Node<M> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Look at chunks that could not be read, and give up the disk if it is
+    /// getting worse. See `ledger.rs`.
+    async fn check_chunks(&self, host: &Host) -> Result<()> {
+        let Some(target) = host.target.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let ledger = &target.ledger;
+        let epoch = host.current.lock().unwrap().clone();
+        let mut result = Ok(());
+        if let Some(epoch) = epoch.filter(|epoch| epoch.joined() && epoch.check().is_ok()) {
+            for id in ledger.take_suspects() {
+                if let Err(error) = epoch.examine(&id).await {
+                    ledger.postpone(id);
+                    result = Err(error);
+                }
+            }
+        }
+        if let Some(reason) = ledger.verdict()
+            && let Some((target, chain, version)) = self.dispensable(host)
+        {
+            return self.leave(host, &target, (chain, version), &reason).await;
+        }
+        result
     }
 
     /// What a neighbour needs from a target of this server, by the same way.
@@ -1033,6 +1075,9 @@ impl<M: Membership> StorageServer<M> {
                 let node = Arc::clone(&server.node);
                 let task = watch_space(node, Arc::clone(host));
                 server.loops.push(tokio::spawn(task));
+                let node = Arc::clone(&server.node);
+                let task = watch_chunks(node, Arc::clone(host));
+                server.loops.push(tokio::spawn(task));
             }
         }
         Ok(server)
@@ -1086,6 +1131,18 @@ impl<M: Membership> StorageServer<M> {
         result
     }
 
+    /// Look at every chunk that a request could not read. A target whose disk
+    /// damages many of them, or does not accept writes, is given up, unless it
+    /// is the last serving member of its chain. The background tasks do this by
+    /// themselves.
+    pub async fn check_chunks(&self) -> Result<()> {
+        let mut result = Ok(());
+        for host in &self.node.hosts {
+            result = result.and(self.node.check_chunks(host).await);
+        }
+        result
+    }
+
     /// Ask the members of each chain that starts here how much space they have
     /// left. If one is nearly full, the chain refuses writes that need more
     /// with `NoSpace`. The background tasks do this by themselves.
@@ -1121,6 +1178,20 @@ impl<M: Membership> StorageServer<M> {
         Ok(())
     }
 
+    /// The committed version of this chunk cannot be read any more. Later ones
+    /// can, and so can this one after a restart.
+    #[cfg(feature = "fault-injection")]
+    pub async fn fail_reads(&self, target: TargetId, chunk: &ChunkId) -> Result<()> {
+        crate::faults::plan::fail_reads(&self.hosted(target)?.engine.get(chunk)?);
+        for host in self.node.hosts.iter().filter(|host| host.id == target) {
+            let epoch = host.current.lock().unwrap().clone();
+            if let Some(epoch) = epoch {
+                epoch.clear_cache().await;
+            }
+        }
+        Ok(())
+    }
+
     /// The state of every hosted target.
     #[must_use]
     pub fn status(&self) -> Vec<TargetStatus> {
@@ -1131,6 +1202,8 @@ impl<M: Membership> StorageServer<M> {
                 let epoch = host.current.lock().unwrap().clone();
                 let blocked = epoch.as_ref().and_then(|epoch| epoch.check().err());
                 let live = epoch.as_ref().filter(|_| blocked.is_none());
+                let target = host.target.lock().unwrap().clone();
+                let chunks = target.map(|t| t.ledger.counters()).unwrap_or_default();
                 TargetStatus {
                     target: host.id,
                     epoch: epoch.as_ref().map(|e| (e.core.chain, e.version())),
@@ -1138,6 +1211,7 @@ impl<M: Membership> StorageServer<M> {
                         .is_some_and(|e| e.joined() && e.core.role == PublicTargetState::Serving),
                     writes: live.is_some_and(|e| e.is_head() && e.leading()),
                     full: live.is_some_and(|e| e.is_head() && e.coordinator.room.is_full()),
+                    chunks,
                     trouble: self
                         .node
                         .lost(host.id)
@@ -1263,6 +1337,19 @@ async fn watch_space<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
         // Without an answer the last one stays valid.
         let _ = node.check_space(&host).await;
         sleep(room::INTERVAL).await;
+    }
+}
+
+async fn watch_chunks<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
+    let target = host.target.lock().unwrap().clone();
+    let Some(ledger) = target.map(|target| Arc::clone(&target.ledger)) else {
+        return;
+    };
+    loop {
+        // An error repeats until the managers know.
+        let _ = node.check_chunks(&host).await;
+        sleep(CHUNK_PAUSE).await;
+        let _ = timeout(CHUNK_RETRY, ledger.wake.notified()).await;
     }
 }
 

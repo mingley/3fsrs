@@ -430,9 +430,13 @@ impl Cluster {
 
     /// One heartbeat and one attempt to follow routing on every server.
     pub async fn round(&self) -> std::result::Result<(), String> {
+        self.round_except(0).await
+    }
+
+    async fn round_except(&self, lost: u32) -> std::result::Result<(), String> {
         let before = self.manager.current().version;
         let mut state = Ok(());
-        for (node, server) in &self.servers {
+        for (node, server) in self.servers.iter().filter(|(node, _)| **node != lost) {
             let beat = server.heartbeat().await.map(|()| true);
             let step = server.advance().await;
             for result in [beat, step] {
@@ -449,9 +453,14 @@ impl Cluster {
 
     /// Repeat until all servers are done with the current routing.
     pub async fn settle(&self) {
+        self.settle_except(0).await;
+    }
+
+    /// The same without a server that cannot get anywhere.
+    pub async fn settle_except(&self, lost: u32) {
         let mut last = Ok(());
         for _ in 0..300 {
-            last = self.round().await;
+            last = self.round_except(lost).await;
             if last.is_ok() {
                 return;
             }

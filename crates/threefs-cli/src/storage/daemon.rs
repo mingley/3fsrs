@@ -56,7 +56,8 @@ first address only. With 0.0.0.0, advertise addresses that others can use.
 All addresses are numeric.
 
 A disk that fails a sync, or takes more than 10 s for any operation, leaves
-its chain at once. So does a target that gives other servers no answer for that
+its chain at once. So does one that rejects a write for any reason but a lack of
+space, or damages 16 chunks within an hour, and a target that gives other servers no answer for that
 long, unless it is the last one of its chain. The other targets keep serving.
 Restart the server to use that target again.";
 
@@ -238,6 +239,9 @@ fn describe(status: &TargetStatus) -> String {
     });
     if status.full {
         line.push_str(", refuses new data because a replica is full");
+    }
+    if status.chunks.damaged > 0 {
+        line.push_str(&format!(", {} chunks were damaged", status.chunks.damaged));
     }
     if let Some(trouble) = &status.trouble {
         line.push_str(&format!(" ({trouble})"));

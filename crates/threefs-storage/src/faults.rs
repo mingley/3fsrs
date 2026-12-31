@@ -2,7 +2,7 @@
 //! `fault-injection` nothing here does anything, and the server has no method
 //! to ask for them.
 
-use threefs_chunk::ChunkEngine;
+use threefs_chunk::{Chunk, ChunkEngine};
 use threefs_core::Result;
 
 #[cfg(not(feature = "fault-injection"))]
@@ -10,6 +10,10 @@ mod plan {
     use super::*;
 
     pub(super) fn check(_: *const ChunkEngine) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_read(_: *const Chunk) -> Result<()> {
         Ok(())
     }
 }
@@ -33,12 +37,20 @@ pub(crate) mod plan {
     }
 
     static WRITES: Mutex<Vec<(Weak<ChunkEngine>, WriteFault)>> = Mutex::new(Vec::new());
+    /// Extents that cannot be read. New versions go to other ones.
+    static READS: Mutex<Vec<Weak<Chunk>>> = Mutex::new(Vec::new());
 
     pub(crate) fn fail_writes(engine: &Arc<ChunkEngine>, fault: Option<WriteFault>) {
         let mut writes = WRITES.lock().unwrap();
         writes
             .retain(|(other, _)| other.strong_count() > 0 && other.as_ptr() != Arc::as_ptr(engine));
         writes.extend(fault.map(|fault| (Arc::downgrade(engine), fault)));
+    }
+
+    pub(crate) fn fail_reads(chunk: &Arc<Chunk>) {
+        let mut reads = READS.lock().unwrap();
+        reads.retain(|other| other.strong_count() > 0);
+        reads.push(Arc::downgrade(chunk));
     }
 
     pub(super) fn check(engine: *const ChunkEngine) -> Result<()> {
@@ -52,9 +64,22 @@ pub(crate) mod plan {
         };
         Err(io::Error::from(error).into())
     }
+
+    pub(super) fn check_read(chunk: *const Chunk) -> Result<()> {
+        let reads = READS.lock().unwrap();
+        if reads.iter().any(|other| other.as_ptr() == chunk) {
+            return Err(io::Error::other("injected read error").into());
+        }
+        Ok(())
+    }
 }
 
 /// Call before the engine writes data.
 pub(crate) fn write(engine: &ChunkEngine) -> Result<()> {
     plan::check(engine)
+}
+
+/// Call before reading the extent of this very handle.
+pub(crate) fn read(chunk: &Chunk) -> Result<()> {
+    plan::check_read(chunk)
 }

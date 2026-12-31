@@ -17,7 +17,7 @@ use threefs_core::{
 };
 use threefs_proto::{MessagePacket, RawPayload};
 
-use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, Retained, intact, load};
+use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, Retained, fetch, intact, load};
 use crate::faults;
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
@@ -196,16 +196,29 @@ fn mismatch(message: &'static str) -> ThreeFsError {
 /// instead of blocking the key, and the damage stays as visible as before.
 pub(crate) fn same_bytes(chunk: &Chunk, image: &Image) -> Result<bool> {
     let meta = chunk.meta();
-    Ok(match intact(chunk.read())? {
+    Ok(match intact(fetch(chunk))? {
         Some(bytes) => bytes == image.bytes,
         None => meta.len as usize == image.bytes.len() && meta.checksum == crc32c(&image.bytes),
     })
 }
 
+/// What an engine says about a commit of bytes that it could not read back.
+fn lost<T>(engine: &ChunkEngine, result: Result<T>) -> Result<T> {
+    match result {
+        Err(error) if error.code() == StatusCode::Internal && engine.ensure_healthy().is_ok() => {
+            Err(ThreeFsError::new(
+                StatusCode::ChecksumMismatch,
+                format!("unreadable chunk: {}", error.message()),
+            ))
+        }
+        result => result,
+    }
+}
+
 /// Durably commit what is staged here, given the same published image. Its own
 /// bytes may be damaged.
 pub(crate) fn commit_image(engine: &ChunkEngine, id: &ChunkId, image: &Image) -> Result<()> {
-    match engine.commit(id, image.version) {
+    match lost(engine, engine.commit(id, image.version)) {
         Err(error) if error.code() == StatusCode::ChecksumMismatch => {
             engine.commit_from(id, image.version, &image.bytes)?;
         }
@@ -562,6 +575,7 @@ impl Replica {
 
     /// Like [`load`], with the same checks, but declines a damaged image.
     async fn load(&self, chunk: &Arc<Chunk>) -> Option<Image> {
+        faults::read(chunk).ok()?;
         let image = Image {
             version: chunk.meta().version,
             bytes: chunk.read_direct().await?.into(),
@@ -867,7 +881,7 @@ impl Replica {
             .map(|chunk| -> Result<_> {
                 Ok(Image {
                     version: chunk.meta().version,
-                    bytes: chunk.read()?.into(),
+                    bytes: fetch(&chunk)?.into(),
                 })
             })
             .transpose()?;
@@ -1046,9 +1060,9 @@ impl Replica {
             // This commit is what makes the write visible. One from before
             // `settle` may be deferred. If a crash revives it, no read of the
             // key is answered here until the head has finished it again.
-            self.engine.commit(id, version)?;
+            lost(&self.engine, self.engine.commit(id, version))?;
         } else {
-            self.engine.commit_deferred(id, version)?;
+            lost(&self.engine, self.engine.commit_deferred(id, version))?;
         }
         Ok(Reply::Ack)
     }
