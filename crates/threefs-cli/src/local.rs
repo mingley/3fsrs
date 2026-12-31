@@ -79,7 +79,8 @@ impl Space<Remote> {
 }
 
 pub const CHAINS: u32 = 4;
-const TABLE: ChainTableId = ChainTableId(1);
+/// Holds cached blobs, BlobKV tables and new files.
+pub const TABLE: ChainTableId = ChainTableId(1);
 const VERSION: ChainTableVersion = ChainTableVersion(1);
 const RETRY: Duration = Duration::from_secs(10);
 

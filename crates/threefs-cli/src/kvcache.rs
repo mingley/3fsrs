@@ -27,7 +27,7 @@ pub fn client(store: Chains, table: &str) -> Result<KvCacheClient<Chains>> {
     open(Space::local(store), table)
 }
 
-fn open<S: ChunkStore>(space: Space<S>, table: &str) -> Result<KvCacheClient<S>> {
+pub fn open<S: ChunkStore>(space: Space<S>, table: &str) -> Result<KvCacheClient<S>> {
     let count = space.chains.len();
     let placement = Placement::new(space.chains, count, Spread::Key)?;
     KvCacheClient::new(

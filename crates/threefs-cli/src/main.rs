@@ -39,7 +39,7 @@ COMMANDS:
     storage      Run a storage server or three local replicas (see threefs storage --help)
     meta         [partial] Serve file system metadata (see threefs meta --help)
     ec-worker    Turn cold chunks into erasure-coded stripes (see threefs ec-worker --help)
-    gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV locally
+    gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV
     fuse         [partial] Mount a cluster (see threefs fuse --help)
     fs           [partial] Work with files of a cluster (see threefs fs --help)
     kvcache      [partial] Work with cached blobs (see threefs kvcache --help)

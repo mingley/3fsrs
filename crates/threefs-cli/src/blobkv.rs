@@ -27,7 +27,7 @@ pub fn client(store: Chains, table: &str) -> Result<BlobKvClient<Chains>> {
     open(Space::local(store), table)
 }
 
-fn open<S: ChunkStore>(space: Space<S>, table: &str) -> Result<BlobKvClient<S>> {
+pub fn open<S: ChunkStore>(space: Space<S>, table: &str) -> Result<BlobKvClient<S>> {
     let mut id = [0; 16];
     let name = table.as_bytes();
     if name.is_empty() || name.len() > id.len() {

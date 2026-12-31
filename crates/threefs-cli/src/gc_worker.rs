@@ -1,4 +1,6 @@
-//! Garbage collection on a local cluster, one pass per command.
+//! Garbage collection on a local or a running cluster.
+
+mod cluster;
 
 use std::fmt::Debug;
 use std::io::Write;
@@ -9,84 +11,108 @@ use std::time::Duration;
 use threefs_client::system_clock;
 use threefs_core::{Result, StatusCode, ThreeFsError};
 use threefs_gc::{
-    BlobCollector, BlobRules, CacheCollector, CacheRules, Failures, FileCollector, FileRules,
-    NotTracked, Recency,
+    BlobCollector, BlobRules, CacheCollector, CacheRules, Failures, FileCollector, FileReport,
+    FileRules, NotTracked, Recency,
 };
 
 use crate::local::{self, invalid};
 use crate::{blobkv, kvcache};
 
 const USAGE: &str = "\
-Usage: threefs gc-worker cache DIR TABLE [--max-age=SECONDS] [--max-bytes=BYTES]
-       threefs gc-worker files DIR [--max-share=SHARE]
+Usage: threefs gc-worker cache DIR TABLE [--max-age=SECONDS] [--max-idle=SECONDS]
+                               [--max-bytes=BYTES] [--every=SECONDS]
+       threefs gc-worker files DIR [--max-share=SHARE] [--wait=SECONDS]
+                               [--every=SECONDS]
        threefs gc-worker blobs DIR TABLE [--min-live=SHARE] [--retention=SECONDS]
+                               [--every=SECONDS]
 
-Make one pass and print a report.
+Make one pass and print a report. On a running cluster, --every repeats it until
+SIGINT or SIGTERM, with this pause in between and one line per pass. A worker
+can be killed at any time, and several can run at once.
 
-  cache  Remove KVCache blobs beyond their age, then the oldest beyond the
-         limit in bytes. Storage does not record reads yet, so the order is
-         that of creation.
-  files  Remove file chunks whose inode no longer exists. Refuses if more than
-         SHARE of all inodes with chunks are missing (default 0.05).
+  cache  Remove KVCache blobs written more than --max-age ago or not read for
+         --max-idle, then the least recently read beyond --max-bytes. A DIR does
+         not record reads, so --max-idle is refused there and --max-bytes goes
+         by creation.
+  files  Remove file chunks whose inode has been missing for --wait. That is a
+         day on a running cluster, so only a worker with --every gets to remove
+         anything, and 0 in a DIR. Refuses if more than SHARE of all inodes with
+         chunks are missing (default 0.05).
   blobs  Compact BlobKV chunks with less than SHARE of live bytes (default
-         0.5), and forget deletions older than --retention (default 7 days).
-
-A worker for servers does not exist yet.";
+         0.5), and forget deletions older than --retention (default 7 days).";
 
 /// Chains examined at once.
 const CONCURRENCY: usize = 4;
 
-fn value<T: FromStr>(option: &str, name: &str) -> Result<Option<T>> {
-    let Some(value) = option.strip_prefix(name) else {
-        return Ok(None);
-    };
-    match value.parse() {
-        Ok(value) => Ok(Some(value)),
-        Err(_) => Err(invalid(format!("invalid {option}"))),
-    }
+enum Work {
+    Cache { table: String, rules: CacheRules },
+    Files { rules: FileRules },
+    Blobs { table: String, rules: BlobRules },
 }
 
-fn cache_rules(options: &[&str]) -> Result<CacheRules> {
-    let mut rules = CacheRules {
-        recency: Recency::Created,
-        ..CacheRules::default()
+fn number<T: FromStr>(option: &str, value: &str) -> Result<T> {
+    value
+        .parse()
+        .map_err(|_| invalid(format!("invalid {option}")))
+}
+
+/// What to do, and the pause between two passes.
+fn parse(args: &[&str], cluster: bool) -> Result<(Work, Option<Duration>)> {
+    let (mut work, options) = match *args {
+        ["cache", _, table, ref options @ ..] => {
+            let recency = if cluster {
+                Recency::Read
+            } else {
+                Recency::Created
+            };
+            let rules = CacheRules {
+                recency,
+                ..CacheRules::default()
+            };
+            let table = table.to_owned();
+            (Work::Cache { table, rules }, options)
+        }
+        ["files", _, ref options @ ..] => {
+            let mut rules = FileRules::default();
+            if !cluster {
+                // Nothing else can use it meanwhile, so waiting adds nothing.
+                rules.wait = Duration::ZERO;
+            }
+            (Work::Files { rules }, options)
+        }
+        ["blobs", _, table, ref options @ ..] => {
+            let (table, rules) = (table.to_owned(), BlobRules::default());
+            (Work::Blobs { table, rules }, options)
+        }
+        _ => return Err(invalid(USAGE)),
     };
+    let mut every = None;
     for option in options {
-        if let Some(seconds) = value(option, "--max-age=")? {
-            rules.max_age = Some(Duration::from_secs(seconds));
-        } else if let Some(bytes) = value(option, "--max-bytes=")? {
-            rules.max_bytes = Some(bytes);
-        } else {
-            return Err(invalid(USAGE));
+        let (name, value) = option.split_once('=').ok_or_else(|| invalid(USAGE))?;
+        let time = || number(option, value).map(Duration::from_secs);
+        match (name, &mut work) {
+            ("--every", _) if cluster => {
+                every = Some(time()?).filter(|every| !every.is_zero());
+                if every.is_none() {
+                    return Err(invalid("--every needs at least one second"));
+                }
+            }
+            ("--max-age", Work::Cache { rules, .. }) => rules.max_age = Some(time()?),
+            ("--max-idle", Work::Cache { rules, .. }) if cluster => rules.max_idle = Some(time()?),
+            ("--max-bytes", Work::Cache { rules, .. }) => {
+                rules.max_bytes = Some(number(option, value)?);
+            }
+            ("--max-share", Work::Files { rules }) => rules.max_share = number(option, value)?,
+            ("--wait", Work::Files { rules }) => rules.wait = time()?,
+            ("--min-live", Work::Blobs { rules, .. }) => rules.min_live = number(option, value)?,
+            ("--retention", Work::Blobs { rules, .. }) => rules.retention = Some(time()?),
+            ("--every" | "--max-idle", _) if !cluster => {
+                return Err(invalid(format!("{name} needs a running cluster")));
+            }
+            _ => return Err(invalid(USAGE)),
         }
     }
-    Ok(rules)
-}
-
-fn file_rules(options: &[&str]) -> Result<FileRules> {
-    // Nothing else can use the cluster meanwhile, so waiting adds nothing.
-    let mut rules = FileRules {
-        wait: Duration::ZERO,
-        ..FileRules::default()
-    };
-    for option in options {
-        rules.max_share = value(option, "--max-share=")?.ok_or_else(|| invalid(USAGE))?;
-    }
-    Ok(rules)
-}
-
-fn blob_rules(options: &[&str]) -> Result<BlobRules> {
-    let mut rules = BlobRules::default();
-    for option in options {
-        if let Some(share) = value(option, "--min-live=")? {
-            rules.min_live = share;
-        } else if let Some(seconds) = value(option, "--retention=")? {
-            rules.retention = Some(Duration::from_secs(seconds));
-        } else {
-            return Err(invalid(USAGE));
-        }
-    }
-    Ok(rules)
+    Ok((work, every))
 }
 
 fn finish(out: &mut impl Write, report: &impl Debug, failures: &Failures) -> Result<()> {
@@ -97,49 +123,54 @@ fn finish(out: &mut impl Write, report: &impl Debug, failures: &Failures) -> Res
     }
 }
 
+fn refused(report: &FileReport) -> Result<()> {
+    if report.refused {
+        return Err(ThreeFsError::new(
+            StatusCode::PreconditionFailed,
+            "nothing removed: too many inodes are missing",
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     if local::asks_for_help(args) {
         return local::help(out, USAGE);
     }
-    let all = local::chain_ids;
-    match local::strings(args)[..] {
-        ["cache", dir, table, ref options @ ..] => {
-            let rules = cache_rules(options)?;
-            local::run(async {
-                let client = Arc::new(kvcache::client(local::chains(dir).await?, table)?);
-                let clock = system_clock();
-                let it = CacheCollector::new(client, NotTracked, all(), rules, CONCURRENCY, clock)?;
-                let report = it.run().await;
-                finish(out, &report, &report.failures)
-            })
+    let args = local::strings(args);
+    let name = args.get(1).copied().unwrap_or_default();
+    let managers = name.strip_prefix("cluster:");
+    let (work, every) = parse(&args, managers.is_some())?;
+    local::run(async {
+        match managers {
+            Some(managers) => cluster::run(managers, work, every, out).await,
+            None => once(name, work, out).await,
         }
-        ["files", dir, ref options @ ..] => {
-            let rules = file_rules(options)?;
-            local::run(async {
-                let (meta, store, _) = local::files(dir).await?;
-                let clock = system_clock();
-                let it = FileCollector::new(store, meta, all(), rules, CONCURRENCY, clock)?;
-                let report = it.run().await;
-                finish(out, &report, &report.failures)?;
-                if report.refused {
-                    return Err(ThreeFsError::new(
-                        StatusCode::PreconditionFailed,
-                        "nothing removed: too many inodes are missing",
-                    ));
-                }
-                Ok(())
-            })
+    })
+}
+
+async fn once(dir: &str, work: Work, out: &mut impl Write) -> Result<()> {
+    let (all, clock) = (local::chain_ids, system_clock());
+    match work {
+        Work::Cache { table, rules } => {
+            let client = Arc::new(kvcache::client(local::chains(dir).await?, &table)?);
+            let it = CacheCollector::new(client, NotTracked, all(), rules, CONCURRENCY, clock)?;
+            let report = it.run().await;
+            finish(out, &report, &report.failures)
         }
-        ["blobs", dir, table, ref options @ ..] => {
-            let rules = blob_rules(options)?;
-            local::run(async {
-                let client = Arc::new(blobkv::client(local::chains(dir).await?, table)?);
-                let it = BlobCollector::new(client, all(), all(), rules, CONCURRENCY)?;
-                let report = it.run().await;
-                finish(out, &report, &report.failures)
-            })
+        Work::Files { rules } => {
+            let (meta, store, _) = local::files(dir).await?;
+            let it = FileCollector::new(store, meta, all(), rules, CONCURRENCY, clock)?;
+            let report = it.run().await;
+            finish(out, &report, &report.failures)?;
+            refused(&report)
         }
-        _ => Err(invalid(USAGE)),
+        Work::Blobs { table, rules } => {
+            let client = Arc::new(blobkv::client(local::chains(dir).await?, &table)?);
+            let it = BlobCollector::new(client, all(), all(), rules, CONCURRENCY)?;
+            let report = it.run().await;
+            finish(out, &report, &report.failures)
+        }
     }
 }
 
@@ -203,6 +234,9 @@ mod tests {
             &["cache", "/nonexistent/x", "t", "--max-idle=5"],
             &["files", "/nonexistent/x", "extra"],
             &["blobs", "/nonexistent/x", "t", "--max-age=5"],
+            &["files", "/nonexistent/x", "--every=5"],
+            &["files", "cluster:127.0.0.1:1", "--every=0"],
+            &["cache", "cluster:127.0.0.1:1,", "t"],
         ] {
             assert_eq!(call(args).unwrap_err().code(), StatusCode::InvalidArgument);
         }
