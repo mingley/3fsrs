@@ -3,6 +3,7 @@
 //! waiting. RPCs may start and finish in any order.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -221,10 +222,9 @@ impl TcpTransport {
         check_count(connections)?;
         let mut streams = Vec::with_capacity(connections);
         for _ in 0..connections {
-            let stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(addr))
+            let stream = timeout(DEFAULT_TIMEOUT, connect(addr))
                 .await
                 .map_err(|_| expired())??;
-            send_at_once(&stream)?;
             streams.push((Stream::Plain(stream), Peer::Trusted));
         }
         Ok(Self::from_streams(local, peer, streams))
@@ -246,13 +246,12 @@ impl TcpTransport {
         check_count(connections)?;
         let mut streams = Vec::with_capacity(connections);
         for _ in 0..connections {
-            let connect = async {
-                let stream = TcpStream::connect(addr).await?;
-                send_at_once(&stream)?;
+            let greet = async {
+                let stream = connect(addr).await?;
                 security.call(stream, role, named.then_some(peer)).await
             };
             streams.push(
-                timeout(DEFAULT_TIMEOUT, connect)
+                timeout(DEFAULT_TIMEOUT, greet)
                     .await
                     .map_err(|_| expired())??,
             );
@@ -512,8 +511,8 @@ impl TcpServer {
                     "unexpected loopback peer",
                 ));
             }
-            send_at_once(&client)?;
-            send_at_once(&server)?;
+            client.set_nodelay(true)?;
+            server.set_nodelay(true)?;
             clients.push((Stream::Plain(client), Peer::Trusted));
             accepted.push(server);
         }
@@ -617,13 +616,24 @@ impl Drop for TcpServer {
 /// Strangers can occupy a connection for this long.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Do not wait for more data before sending a packet. macOS reports an invalid
-/// argument if the other side has closed the connection by now. That must not
+/// What a failed operation on a socket means to a caller. macOS reports an
+/// invalid argument for almost anything done to a connection that the other
+/// side has closed, even for asking whether connecting worked. That must not
 /// look like a fault of the caller, who would then not try another server.
-fn send_at_once(stream: &TcpStream) -> Result<()> {
-    stream.set_nodelay(true).map_err(|error| {
-        ThreeFsError::new(StatusCode::Unavailable, format!("connection lost: {error}"))
-    })
+pub(crate) fn broken(error: io::Error) -> ThreeFsError {
+    match error.kind() {
+        io::ErrorKind::InvalidInput => {
+            ThreeFsError::new(StatusCode::Unavailable, format!("connection lost: {error}"))
+        }
+        _ => error.into(),
+    }
+}
+
+/// Packets do not wait for more data to join them.
+async fn connect(addr: SocketAddr) -> Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await.map_err(broken)?;
+    stream.set_nodelay(true).map_err(broken)?;
+    Ok(stream)
 }
 
 async fn admit<F, Fut>(
@@ -636,7 +646,7 @@ where
     F: Fn(Option<Identity>, MessagePacket) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
 {
-    send_at_once(&stream)?;
+    stream.set_nodelay(true).map_err(broken)?;
     let (stream, peer) = timeout(HANDSHAKE_TIMEOUT, security.answer(stream))
         .await
         .map_err(|_| expired())??;

@@ -421,8 +421,8 @@ impl Security {
         let acceptor = TlsAcceptor::from(Arc::clone(&files.current().server));
         let mut stream = acceptor.accept(stream).await.map_err(refused)?;
         let peer = files.peer(stream.get_ref().1, None)?;
-        stream.write_u8(WELCOME).await?;
-        stream.flush().await?;
+        stream.write_u8(WELCOME).await.map_err(refused)?;
+        stream.flush().await.map_err(refused)?;
         Ok((files.settle(stream.into()), peer))
     }
 }
@@ -436,7 +436,7 @@ fn refused(error: std::io::Error) -> ThreeFsError {
         }
         Some(error) => denied(format!("cannot trust the peer: {error}")),
         None if error.kind() == std::io::ErrorKind::UnexpectedEof => disconnected(),
-        None => error.into(),
+        None => crate::tcp::broken(error),
     }
 }
 

@@ -187,7 +187,7 @@ impl FrameReader {
 fn read_error(error: io::Error) -> ThreeFsError {
     match error.kind() {
         io::ErrorKind::UnexpectedEof => disconnected(),
-        _ => error.into(),
+        _ => super::broken(error),
     }
 }
 
@@ -292,7 +292,8 @@ impl<T> FrameWriter<T> {
             }
             Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..count])
         });
-        match timeout_at(deadline, write).await.map_err(|_| expired())?? {
+        let written = timeout_at(deadline, write).await;
+        match written.map_err(|_| expired())?.map_err(super::broken)? {
             0 => Err(disconnected()),
             written => {
                 self.advance(written);
@@ -300,7 +301,7 @@ impl<T> FrameWriter<T> {
                     // Do not wait here, so that new frames can join the queue.
                     let flush = poll_fn(|cx| Poll::Ready(Pin::new(&mut *writer).poll_flush(cx)));
                     self.unflushed = match flush.await {
-                        Poll::Ready(result) => result.map(|()| false)?,
+                        Poll::Ready(result) => result.map(|()| false).map_err(super::broken)?,
                         Poll::Pending => true,
                     };
                 }
