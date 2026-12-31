@@ -207,8 +207,9 @@ async fn guarded_replacements_are_listed_with_their_versions() -> Result<()> {
         offset: 1,
         len: 2,
     };
-    let read = ReadVersions {
+    let mut read = ReadVersions {
         at: c.at(),
+        flags: 0,
         ranges: ["a", "b", "c", "d"].map(range).into(),
     };
     let mut list = ListChunks {
@@ -218,7 +219,8 @@ async fn guarded_replacements_are_listed_with_their_versions() -> Result<()> {
         limit: 10,
         tombstones: true,
     };
-    for client in clients {
+    for (flags, client) in [0, ReadVersions::BACKGROUND, 0].into_iter().zip(clients) {
+        read.flags = flags;
         let values = call(client, &read).await?.values;
         let expected = [
             (2, ChunkContent::Data(bytes("ho"))),
@@ -245,6 +247,9 @@ async fn guarded_replacements_are_listed_with_their_versions() -> Result<()> {
         });
         assert_eq!((page.rows, page.next), (expected.into(), None));
     }
+    read.flags = ReadVersions::BACKGROUND | 2;
+    let refused = call(clients[1], &read).await;
+    assert_eq!(code(refused), StatusCode::InvalidArgument);
     list.at.version = threefs_core::ChainVersion(9);
     let refused = call(clients[1], &list).await;
     assert_eq!(code(refused), StatusCode::VersionMismatch);

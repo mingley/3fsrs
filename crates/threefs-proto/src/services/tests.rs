@@ -203,6 +203,7 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
     round_trip(
         ReadVersions {
             at: at.clone(),
+            flags: ReadVersions::BACKGROUND,
             ranges: vec![range; 3],
         },
         VersionsRead {

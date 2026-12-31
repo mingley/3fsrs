@@ -135,8 +135,15 @@ message! {
     }
 }
 message! {
-    /// Like [`ReadChunks`], for any kind of content.
-    ReadVersions { at: ChainEpoch, ranges: Vec<ChunkRange> }
+    /// Like [`ReadChunks`], for any kind of content. `flags` holds bits defined
+    /// on this type. Servers refuse a request with any other bit.
+    ReadVersions { at: ChainEpoch, flags: u32, ranges: Vec<ChunkRange> }
+}
+impl ReadVersions {
+    /// Repair, conversion, verification or collection, not use of the data by
+    /// a client. Servers do not record reads yet. Those that do must not count
+    /// this one.
+    pub const BACKGROUND: u32 = 1;
 }
 choice! {
     ChunkContent {

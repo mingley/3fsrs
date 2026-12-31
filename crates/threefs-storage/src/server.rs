@@ -515,6 +515,12 @@ impl<M: Membership> StorageService for Client<M> {
     }
 
     async fn read_versions(&self, request: ReadVersions) -> Result<VersionsRead> {
+        if request.flags & !ReadVersions::BACKGROUND != 0 {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "unsupported read flags",
+            ));
+        }
         let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
         let values = epoch.read_versioned(&ranges(request.ranges)).await?;
         let values = values.into_iter().map(|value| ChunkVersion {
