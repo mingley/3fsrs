@@ -12,18 +12,29 @@
 the latest report of each. Deleted files, directories and expired sessions are
 not its business. The [metadata service](METADATA.md) collects those itself.
 
-**Status.** It works on chains that the same process coordinates.
-`threefs gc-worker` makes one pass over a local cluster. **There is no daemon for
-storage servers yet.** Storage servers record reads, but the collector does not ask
-them yet. Rules that depend on reads fail with `Unimplemented` on real chains and
-are tested against simulated read times. Eviction by creation time works today.
-The speed of a pass was not measured.
+**Status.** `threefs gc-worker` works on a running cluster, as one pass or as a
+daemon, and on a local directory. It evicts by last use on a cluster. The speed
+of a pass was not measured, and no pass was tried on a table larger than a test.
 
 ```sh
-threefs gc-worker cache DIR TABLE --max-age=86400 --max-bytes=100000000000
-threefs gc-worker files DIR
-threefs gc-worker blobs DIR TABLE
+export THREEFS_CERTIFICATE_DIR=worker-1    # if the cluster has certificates
+threefs gc-worker cache cluster:MANAGERS TABLE --max-idle=86400 --max-bytes=100000000000 --every=600
+threefs gc-worker files cluster:MANAGERS --every=3600
+threefs gc-worker blobs cluster:MANAGERS TABLE --every=3600
+threefs gc-worker cache DIR TABLE --max-bytes=100000000
 ```
+
+With `--every` it repeats the pass and prints a line for each. Without it, one
+pass prints a full report. Run one process per table and kind. Each pass asks the
+managers for the current chains and covers those of every earlier version of the
+chain table, because old data stays where it was written.
+
+- **BlobKV after a change of chain table 1:** the collector refuses to work.
+  BlobKV looks up a key on the chain that the current list names. Under another
+  list it would not find older keys, and their data would look dead.
+- **`files` on a cluster:** an inode has to be missing for a day, and the worker
+  remembers that only while it runs. A single pass therefore reports and removes
+  nothing, unless it gets `--wait=0`.
 
 ## Safety
 
@@ -61,7 +72,11 @@ recently used than it is, never less. The record survives changes of the chain
 and is lost in a restart.
 
 Only versioned reads count, which is how cached blobs are read, and only without
-the `BACKGROUND` flag. The collector asks with `list_accesses`.
+the `BACKGROUND` flag. Looking up a blob or listing a table through an ordinary
+client counts as use, because both read the head of the blob. The collector asks
+every serving replica with `list_accesses`, at the chain version of one routing
+snapshot. If the chain changed meanwhile, the page fails and the next pass
+repeats it.
 
 Recording takes about 35 ns for a call with one chunk, and 25 ns per chunk in a
 large call. The effect on whole calls was measured with 2 KiB chunks from memory
@@ -131,6 +146,10 @@ limit.
   Nothing goes early, and nothing is left behind.
 - A late write to a deleted file, with the real metadata service.
 - All three collectors at once on one durable chain of three replicas.
+- A cluster of separate processes with certificates. A blob that only the last
+  replica served outlives newer ones, passes do not count as reads, an orphaned
+  chunk goes while the files next to it stay, and the daemon outlives a killed
+  storage server.
 - Striped blobs on durable chains. The fragments go once their keys are evicted.
 
 Eleven deliberate defects, such as asking only one replica, ignoring a restart or
