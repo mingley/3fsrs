@@ -59,6 +59,8 @@ pub enum Mutation {
     Truncate(u32),
     /// Increase to at least the given length, without shrinking.
     Extend(u32),
+    /// Set the exact length like [`Self::Truncate`]. Creates if absent.
+    Resize(u32),
     /// Retain the chunk version and receipts in a durable tombstone. Fails
     /// with `NotFound` when there is nothing to remove, except under a
     /// matching [`Guard::Version`]. That writes a tombstone at the next
@@ -150,6 +152,10 @@ impl Mutation {
                 hash.update(len.to_be_bytes());
             }
             Self::Remove => hash.update([4]),
+            Self::Resize(len) => {
+                hash.update([9]);
+                hash.update(len.to_be_bytes());
+            }
             Self::Put(data) => {
                 hash.update([5]);
                 hash.update(data);
@@ -165,7 +171,7 @@ impl Mutation {
     pub(crate) fn checked_end(&self) -> Result<usize> {
         let end = match self {
             Self::Write { offset, data } => (*offset as usize).checked_add(data.len()),
-            Self::Truncate(n) | Self::Extend(n) => Some(*n as usize),
+            Self::Truncate(n) | Self::Extend(n) | Self::Resize(n) => Some(*n as usize),
             Self::Remove => Some(0),
             Self::Put(data) => Some(data.len()),
             Self::Seal(descriptor) => Some(descriptor.len()).filter(|&len| len <= MAX_DESCRIPTOR),
@@ -427,7 +433,7 @@ fn apply_to(
         Mutation::Put(_) | Mutation::Seal(_) => true,
         Mutation::Remove => data.is_some() || matches!(guard, Guard::Version(_)),
         _ if sealed => return Err(self::sealed()),
-        Mutation::Write { .. } => true,
+        Mutation::Write { .. } | Mutation::Resize(_) => true,
         Mutation::Truncate(_) | Mutation::Extend(_) => data.is_some(),
     };
     if !allowed {
@@ -443,7 +449,7 @@ fn apply_to(
     let old = data.unwrap_or_default();
     let len = match op {
         Mutation::Write { .. } | Mutation::Extend(_) => old.len().max(end),
-        Mutation::Truncate(_) | Mutation::Remove | Mutation::Put(_) | Mutation::Seal(_) => end,
+        _ => end,
     };
     let state = match op {
         Mutation::Remove => REMOVED,
@@ -659,6 +665,35 @@ mod tests {
             assert!(covered_prefix(&empty, 5)?.is_none());
             rejected(&empty, write(0, "valid"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resize_sets_the_length_of_any_unsealed_key() -> Result<()> {
+        let flags = FeatureFlags::DEFAULT;
+        let live = update(None, id(1, 1, 1), write(0, "abc"));
+        let gone = update(Some(&live), id(1, 1, 2), Mutation::Remove);
+        for (old, len, expected) in [
+            (None, 2, "\0\0"),
+            (None, 0, ""),
+            (Some(&gone), 1, "\0"),
+            (Some(&live), 5, "abc\0\0"),
+            (Some(&live), 1, "a"),
+        ] {
+            let next = update(old, id(1, 1, 3), Mutation::Resize(len));
+            assert_eq!(read(&next)?.unwrap(), expected);
+            // Neither of these is a retry of the other.
+            for op in [Mutation::Truncate(len), Mutation::Extend(len)] {
+                assert_eq!(
+                    code(apply(Some(&next), id(1, 1, 3), &op, flags)),
+                    StatusCode::VersionMismatch
+                );
+            }
+        }
+        assert_eq!(
+            code(apply(None, id(1, 1, 1), &Mutation::Resize(u32::MAX), flags)),
+            StatusCode::InvalidArgument
+        );
         Ok(())
     }
 
@@ -1008,6 +1043,7 @@ mod tests {
                 write(0, "a value that covers a small descriptor"),
                 write(0, ""),
                 write(3, "x"),
+                Mutation::Resize(1),
                 Mutation::Truncate(0),
                 Mutation::Extend(0),
             ] {
