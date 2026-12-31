@@ -1289,3 +1289,98 @@ fn many_reads_at_once_are_ordinary_reads() {
         });
     }
 }
+
+#[test]
+fn trash_can_be_brought_back_until_it_is_over() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let ann = UserInfo {
+            uid: Uid(7),
+            gid: Gid(8),
+            groups: vec![],
+        };
+        let week = Duration::from_secs(7 * 86_400);
+        let missing = fs.trash("ann", at("ann/a"), week).await;
+        assert_eq!(code(missing), StatusCode::NotFound);
+        assert!(fs.empty_trash(&root()).await.unwrap().removed.is_empty());
+        assert!(fs.make_trash(&root(), "root", &root()).await.is_err());
+        assert!(fs.make_trash(&root(), "../x", &ann).await.is_err());
+        fs.make_trash(&root(), "ann", &ann).await.unwrap();
+
+        let directory = async |user: &UserInfo, path: &str| {
+            fs.make_directory(user, at(path), 0o755, true, None)
+                .await
+                .unwrap()
+        };
+        directory(&root(), "ann").await;
+        fs.set_attributes(&root(), at("ann"), true, |change| {
+            change.uid = Some(ann.uid)
+        })
+        .await
+        .unwrap();
+        // The same name twice in one bucket.
+        let mut places = Vec::new();
+        for n in 0..2 {
+            directory(&ann, "ann/a/b").await;
+            let file = fs
+                .open(&ann, at("ann/a/f"), RW.create(0o644))
+                .await
+                .unwrap();
+            file.write_at(0, Bytes::from(vec![n; 10])).await.unwrap();
+            file.close().await.unwrap();
+            places.push(fs.trash("ann", at("ann/a/"), week).await.unwrap());
+        }
+        assert_ne!(places[0], places[1]);
+        assert!(places[0].starts_with(b"/trash/ann/7d-") && places[0].ends_with(b"/a"));
+        let gone = fs.stat(&ann, at("ann/a"), false).await;
+        assert_eq!(code(gone), StatusCode::NotFound);
+        let from = PathAt::root(places[1].clone());
+        fs.rename(&ann, from, at("ann/back"), RenameKind::NoReplace)
+            .await
+            .unwrap();
+        let only = OpenOptions::new(Access::Read);
+        let file = fs.open(&ann, at("ann/back/f"), only).await.unwrap();
+        assert_eq!(file.read_at(0, 100).await.unwrap(), vec![1; 10]);
+
+        // A link goes, and not what it points to.
+        fs.make_symlink(&ann, at("ann/link"), "back").await.unwrap();
+        fs.trash("ann", at("ann/link"), week).await.unwrap();
+        fs.stat(&ann, at("ann/back/f"), true).await.unwrap();
+
+        // Neither what belongs to others nor the trash itself.
+        directory(&root(), "ann/theirs/x").await;
+        let denied = fs.trash("ann", at("ann/theirs"), week).await;
+        assert_eq!(code(denied), StatusCode::PermissionDenied);
+        for path in ["trash", "trash/ann", "ann/../trash/ann", "/", "ann/.."] {
+            let refused = fs.trash("ann", at(path), week).await;
+            assert_eq!(code(refused), StatusCode::InvalidArgument, "{path}");
+        }
+
+        let old = "1d-20240801_1200-20240801_1300";
+        let later = "1d-99980801_1200-99980801_1300";
+        for name in [old, later, "invalid-name"] {
+            directory(&ann, &format!("trash/ann/{name}/data/x")).await;
+        }
+        fs.open(&ann, at(&format!("trash/ann/{later}-x")), RW.create(0o644))
+            .await
+            .unwrap();
+        // Someone else's files in an old bucket stop only that bucket.
+        let stuck = "1h-20240801_1200-20240801_1300";
+        directory(&ann, &format!("trash/ann/{stuck}")).await;
+        directory(&root(), &format!("trash/ann/{stuck}/theirs/x")).await;
+        directory(&root(), &format!("trash/gc-orphans/{old}")).await;
+        let done = fs.empty_trash(&root()).await.unwrap();
+        assert_eq!(done.removed, [format!("/trash/ann/{old}")]);
+        assert_eq!(done.failed.len(), 1);
+        assert_eq!(done.failed[0].0, format!("/trash/ann/{stuck}"));
+        for name in [later, "invalid-name"] {
+            let kept = at(&format!("trash/ann/{name}/data/x"));
+            fs.stat(&root(), kept, false).await.unwrap();
+        }
+        let kept = PathAt::root(places[0].clone());
+        fs.stat(&ann, kept, false).await.unwrap();
+        let orphans = at(&format!("trash/gc-orphans/{old}"));
+        fs.stat(&root(), orphans, false).await.unwrap();
+    });
+}

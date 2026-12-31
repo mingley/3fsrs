@@ -16,6 +16,7 @@ use super::blobs::is_blob;
 use super::notify;
 use super::ops::{Filesystem, errno};
 use super::wire::{self, Answer, Body, Request, inode_id, node_id};
+use crate::fs::may_discard;
 use crate::store::FileStore;
 
 const LOCK: &[u8] = b"hf3fs.lock";
@@ -314,13 +315,17 @@ where
                 if from != node {
                     return Err(Errno::INVAL);
                 }
-                if input.take(1).map_err(input_or)?[0] != 0 {
-                    // There is no service that empties a trash directory.
-                    return Err(Errno::OPNOTSUPP);
-                }
+                let trash = input.take(1).map_err(input_or)?[0] != 0;
                 let (source, target) =
                     (PathAt::new(from, old.clone()), PathAt::new(to, new.clone()));
-                let moved = self.fs.rename(user, source, target, RenameKind::Replace);
+                let kind = if trash {
+                    let found = self.fs.stat(user, source.clone(), false).await;
+                    may_discard(user, &found.map_err(errno)?).map_err(errno)?;
+                    RenameKind::NoReplace
+                } else {
+                    RenameKind::Replace
+                };
+                let moved = self.fs.rename(user, source, target, kind);
                 moved.await.map_err(errno)?;
                 self.renew_entry(from, &old).await;
                 self.renew_entry(to, &new).await;
@@ -563,7 +568,10 @@ mod tests {
             .concat()
         };
         let trash = command(&fs, c, 0, 0x4218_680e, &step(c, "g", a, "h", 1)).await;
-        assert_eq!(trash, Err(Errno::OPNOTSUPP));
+        trash.unwrap();
+        assert_eq!(lookup(&fs, a, "h").await, Ok(f));
+        let back = command(&fs, a, 0, 0x4218_680e, &step(a, "h", c, "g", 1)).await;
+        back.unwrap();
         let elsewhere = command(&fs, a, 0, 0x4218_680e, &step(c, "g", a, "h", 0)).await;
         assert_eq!(elsewhere, Err(Errno::INVAL));
         let path = command(&fs, c, 0, 0x4218_680e, &step(c, "../g", a, "h", 0)).await;

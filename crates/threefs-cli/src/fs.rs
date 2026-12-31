@@ -1,6 +1,7 @@
 //! File commands.
 
 use std::io::{Read, Write};
+use std::time::Duration;
 
 use bytes::Bytes;
 use threefs_client::fs::{BlobDirectory, PutMode};
@@ -24,6 +25,9 @@ Usage: threefs fs ls DIR PATH
        threefs fs ln DIR TARGET PATH
        threefs fs rm DIR PATH
        threefs fs rmtree DIR PATH
+       threefs fs trash-user DIR NAME UID GID
+       threefs fs trash DIR NAME PATH TIME
+       threefs fs trash-clean DIR [SECONDS]
        threefs fs migrate DIR PATH TABLE CHUNK_SIZE STRIPE_SIZE
        threefs fs mkblobs DIR PATH
        threefs fs blob-ls DIR PATH
@@ -36,7 +40,15 @@ Usage: threefs fs ls DIR PATH
 
 Work on files as root. Mkdir also creates missing parents. Write replaces the
 file. Ln makes a symbolic link. Rm removes a file or an empty directory, rmtree
-everything below a path. Migrate copies a file to the chains of TABLE in chunks
+everything below a path.
+
+Trash moves a file or directory to /trash/NAME, with the rights of the user that
+it belongs to, and prints the new path. Trash-user makes /trash/NAME for a user.
+TIME says how long it can be brought back with mv, such as 3h or 7d, 30d at most.
+Trash-clean deletes what is over, once or every SECONDS seconds. Nothing else
+does, so let it run somewhere.
+
+Migrate copies a file to the chains of TABLE in chunks
 of CHUNK_SIZE bytes, while others can go on reading it. Gc frees the data of
 removed files, five minutes after their removal at the earliest. Only a local
 cluster needs it.
@@ -63,6 +75,9 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
         ] | ["mkblobs" | "blob-ls" | "blob-sweep", _, _]
             | ["blob-put" | "blob-get" | "blob-rm", _, _, _]
             | ["truncate" | "mv" | "ln", _, _, _]
+            | ["trash-user" | "trash", _, _, _, _]
+            | ["trash-clean", _]
+            | ["trash-clean", _, _]
             | ["migrate", _, _, _, _, _]
             | ["df" | "gc", _]
     );
@@ -176,6 +191,36 @@ where
             let layout = Layout::template(table, chunk, stripe);
             fs.migrate(&user, at(path), layout).await?;
         }
+        ["trash-user", _, name, uid, gid] => {
+            let number = |text: &str| text.parse().map_err(|_| invalid("invalid UID or GID"));
+            let owner = UserInfo {
+                uid: Uid(number(uid)?),
+                gid: Gid(number(gid)?),
+                groups: Vec::new(),
+            };
+            fs.make_trash(&user, name, &owner).await?;
+        }
+        ["trash", _, name, path, time] => {
+            let place = fs.trash(name, at(path), hours(time)?).await?;
+            out.write_all(&place)?;
+            writeln!(out)?;
+        }
+        ["trash-clean", _, ref every @ ..] => {
+            let every = every.first().map(|text| text.parse());
+            let every = every.transpose().ok().filter(|every| *every != Some(0));
+            let every = every.ok_or_else(|| invalid("invalid SECONDS"))?;
+            loop {
+                let failed = clean(fs, &user, out).await;
+                let Some(every) = every else {
+                    failed?;
+                    break;
+                };
+                if let Err(error) = failed {
+                    eprintln!("cleaning the trash: {error}");
+                }
+                tokio::time::sleep(Duration::from_secs(every)).await;
+            }
+        }
         ["mv", _, from, to] => {
             fs.rename(&user, at(from), at(to), RenameKind::Replace)
                 .await?;
@@ -195,6 +240,40 @@ where
     }
     out.flush()?;
     Ok(())
+}
+
+/// A time such as `3h` or `7d`.
+fn hours(text: &str) -> Result<Duration> {
+    let hours = match text.strip_suffix('d') {
+        Some(days) => days.parse::<u64>().ok().and_then(|d| d.checked_mul(24)),
+        None => text.strip_suffix('h').and_then(|hours| hours.parse().ok()),
+    };
+    let seconds = hours.and_then(|hours| hours.checked_mul(3600));
+    let seconds = seconds.ok_or_else(|| invalid("TIME has to be like 3h or 7d"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
+async fn clean<M, S>(fs: &FsClient<M, S>, user: &UserInfo, out: &mut impl Write) -> Result<()>
+where
+    M: MetaService + Send + 'static,
+    S: FileStore + 'static,
+{
+    let mut done = fs.empty_trash(user).await?;
+    for path in &done.removed {
+        writeln!(out, "removed {path}")?;
+    }
+    out.flush()?;
+    let last = done.failed.pop();
+    for (path, error) in &done.failed {
+        eprintln!("{path}: {error}");
+    }
+    match last {
+        Some((path, error)) => {
+            let message = format!("{path}: {}", error.message());
+            Err(threefs_core::ThreeFsError::new(error.code(), message))
+        }
+        None => Ok(()),
+    }
 }
 
 async fn blobs<M, S>(
@@ -336,6 +415,20 @@ mod tests {
         assert!(call(&["stat", "s"]).unwrap().contains("s -> a/b"));
         let failed = call(&["rm", "a"]).unwrap_err();
         assert_eq!(failed.code(), StatusCode::NotEmpty);
+        call(&["trash-user", "ann", "7", "8"]).unwrap();
+        let denied = call(&["trash", "ann", "a", "3h"]).unwrap_err();
+        assert_eq!(denied.code(), StatusCode::PermissionDenied);
+        for time in ["3", "0h", "31d", "d", "-1h", "99999999999999999999h"] {
+            let wrong = call(&["trash", "ann", "a", time]).unwrap_err();
+            assert_eq!(wrong.code(), StatusCode::InvalidArgument, "{time}");
+        }
+        call(&["mkdir", "trash/ann/1h-20240801_1200-20240801_1300"]).unwrap();
+        // This one belongs to root, and Ann may not remove it.
+        let denied = call(&["trash-clean"]).unwrap_err();
+        assert_eq!(denied.code(), StatusCode::PermissionDenied);
+        assert!(denied.message().contains("/trash/ann/1h-"), "{denied}");
+        assert!(call(&["trash-clean", "0"]).is_err());
+        call(&["rmtree", "trash"]).unwrap();
         call(&["rmtree", "a"]).unwrap();
         assert_eq!(call(&["ls", "/"]).unwrap().lines().count(), 1);
         assert!(call(&["gc"]).unwrap().contains("Collected"));

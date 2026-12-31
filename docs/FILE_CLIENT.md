@@ -121,9 +121,10 @@ Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
 `cargo build` into the mount, shared `mmap` writes, and all of it again after
 `kill -9` of the process and a new mount.
 
-Not implemented: mounting without root, `O_TMPFILE`, locks between mounts, the
-trash, and the C interface of USRBIO. For that there are [batches from other
-programs](#batches-from-other-programs). `flock` and `fcntl` locks work within one mount.
+Not implemented: mounting without root, `O_TMPFILE`, locks between mounts, and the
+C interface of USRBIO. For that there are [batches from other
+programs](#batches-from-other-programs). `flock` and `fcntl` locks work within one
+mount.
 
 ### Commands and attributes of the reference
 
@@ -138,8 +139,8 @@ These have the names, numbers and layouts of DeepSeek 3FS, so its tools find the
 - `chattr` and `lsattr`, for the immutable flag.
 - `ioctl` calls to remove a whole tree, remove or move an entry, make a hard link,
   sync a file, punch holes of whole chunks, make a directory of blobs, and to
-  recognize the file system. A move to the trash fails with `EOPNOTSUPP`, and so
-  do other values that are not supported.
+  recognize the file system. Values that are not supported fail with
+  `EOPNOTSUPP`.
 
 `fallocate` can punch holes of any place and size, which the reference does not
 offer. Whole chunks inside a hole take no space. It cannot reserve space, so
@@ -259,6 +260,28 @@ without that change, in alternating runs of the same load:
 The other rows did not change beyond their noise. All data was in the page cache
 of the servers. Reads from the disk itself were not measured. A small write replaces the
 whole chunk on every replica.
+
+## Trash
+
+A user with a directory `/trash/NAME` can throw files away and get them back for a
+while. `threefs fs trash-user` makes that directory, `threefs fs trash` moves a
+file or directory there, and `mv` brings it back. `threefs fs trash-clean DIR
+SECONDS` deletes what is over, again and again. **Nothing else does**, so a cluster
+with trash has to keep that running somewhere.
+
+The names are those of DeepSeek 3FS: `/trash/NAME/7d-20260903_1430-20260910_1440`
+has the time of deletion at its end, in UTC+8. Its `ioctl` for a move to the trash
+works on a mount.
+
+- A directory can only be thrown away by its owner.
+- Cleaning uses the rights of the user whose trash it is. Files of others in it
+  stay, and are reported each time.
+- Directories in the trash that belong to root and names of another form are left
+  alone.
+
+Unlike in DeepSeek's metadata service, an ordinary `mv` into the trash is allowed.
+It is deleted only if it goes into a bucket. The system directories `/trash` and
+`/trash/gc-orphans` are not made in advance and not protected from root.
 
 ## Batches from other programs
 

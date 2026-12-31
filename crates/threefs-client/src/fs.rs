@@ -14,6 +14,7 @@ mod migrate;
 mod remote;
 mod spread;
 mod storage;
+mod trash;
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -36,6 +37,8 @@ pub use data::{ChainTables, FileData, ReadOutcome};
 pub use file::File;
 pub use remote::RemoteMeta;
 pub use storage::StoredFiles;
+pub use trash::Emptied;
+pub(crate) use trash::may_discard;
 
 use crate::codec::invalid;
 use crate::store::{FileStore, Task, fetch, join_all};
