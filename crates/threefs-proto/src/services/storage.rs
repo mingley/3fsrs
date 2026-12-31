@@ -247,7 +247,12 @@ message! {
     /// The replica has drained all work of earlier versions and recorded this
     /// one. It never serves an earlier version again, even after a restart.
     /// No chunk of the replica can be larger than its slots.
-    EpochAdopted { version: ChainVersion, slot_size: u32 }
+    EpochAdopted { version: ChainVersion, slot_size: u32, room: Room }
+}
+message! {
+    /// Slots that a replica has left at the moment. Writes that need more
+    /// space should leave `reserve` of them for removals.
+    Room { free: u64, reserve: u64 }
 }
 message! {
     /// Every committed chunk of the predecessor is durable at the receiver,

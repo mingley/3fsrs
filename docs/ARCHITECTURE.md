@@ -602,6 +602,21 @@ may still finish later, but nothing it does is acknowledged. A restart reads
 the disk back. Until the limit passes, a stuck disk blocks writes to its chain.
 Read errors and failed data writes only fail the request so far.
 
+**Full disks.** A write that a later replica has no space for would stay staged
+at the head, with an unknown outcome for its client. So
+[the head keeps count](../crates/threefs-storage/src/room.rs). It asks every
+serving member once a second for its free slots, also limited by the file
+system, and counts what it admits in between. Before it stages anything, it
+refuses a write with `NoSpace` that would take the last 1/64 of the slots of any
+member (8 to 1024), or the last 64 MiB plus the size of the metadata log on its
+file system. An overwrite that needs no more bytes than before may use half of
+this reserve, and a removal all of it. `NoSpace` always means that the write had
+no effect. Clients pass it on at once, and the mount reports `ENOSPC`. If the
+count was wrong and a member refuses a staged write, its client gets
+`Unavailable` or a timeout. The head repeats that write every second and
+completes it once there is space. Only its own key waits, also after a failover.
+A replica that runs full while it catches up leaves the chain.
+
 **Hung replication.** A server that renews its lease but answers no peer would
 block its chains for good. Neighbours cannot tell which server is at fault, so
 [each server tests itself](../crates/threefs-storage/src/reach.rs). It asks its

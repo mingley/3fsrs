@@ -378,6 +378,11 @@ pub(crate) fn covered_prefix(image: &Image, coverage: u32) -> Result<Option<Imag
     }))
 }
 
+/// The size of the image that this valid prefix was cut from.
+pub(crate) fn stored_len(prefix: &Image) -> usize {
+    prefix.bytes.len() + (&prefix.bytes[8..HEADER_LEN]).get_u32() as usize
+}
+
 /// Whether an omitted value is live, non-empty and at most `coverage` bytes.
 pub(crate) fn is_covered(prefix: &Image, coverage: u32) -> bool {
     Value::decode(prefix, Some(coverage as usize)).is_ok()

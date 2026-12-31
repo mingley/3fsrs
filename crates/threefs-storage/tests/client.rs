@@ -192,6 +192,9 @@ async fn mutations_keep_their_tag_and_follow_the_head() -> Result<()> {
     setup.fail([TimedOut, PreconditionFailed]);
     let unknown = setup.client.call(setup.write(CHAIN)?, BUDGET).await;
     assert_eq!(code(unknown), Some(TimedOut));
+    setup.fail([StatusCode::NoSpace, StatusCode::NoSpace]);
+    let full = setup.client.call(setup.write(CHAIN)?, BUDGET).await;
+    assert_eq!(code(full), Some(StatusCode::NoSpace));
     setup.fail([VersionMismatch; 1000]);
     let short = Duration::from_millis(100);
     let refused = setup.client.call(setup.write(CHAIN)?, short).await;

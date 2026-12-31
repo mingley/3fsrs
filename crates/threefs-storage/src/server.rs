@@ -34,6 +34,7 @@ use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::reach::Reach;
+use crate::room;
 use crate::target::Target;
 use crate::wire::{Reply, Request};
 use crate::{
@@ -96,6 +97,8 @@ pub struct TargetStatus {
     pub epoch: Option<(ChainId, ChainVersion)>,
     pub reads: bool,
     pub writes: bool,
+    /// It leads a chain that refuses writes because a member is full.
+    pub full: bool,
     /// Why it is not in service, or not completely.
     pub trouble: Option<ThreeFsError>,
 }
@@ -624,6 +627,26 @@ impl<M: Membership> Node<M> {
         Ok(ChunkUpdated { version })
     }
 
+    /// Targets on the same file system, including this one.
+    fn sharing(&self, target: &Target) -> usize {
+        let same = |host: &&Arc<Host>| {
+            let other = host.target.lock().unwrap();
+            other
+                .as_ref()
+                .is_some_and(|other| other.device == target.device)
+        };
+        self.hosts.iter().filter(same).count()
+    }
+
+    /// Learn how full the chain is, if this target leads it.
+    async fn check_space(&self, host: &Host) -> Result<()> {
+        let epoch = host.current.lock().unwrap().clone();
+        match epoch.filter(|epoch| epoch.is_head() && epoch.joined() && epoch.check().is_ok()) {
+            Some(epoch) => epoch.measure().await,
+            None => Ok(()),
+        }
+    }
+
     fn wake_target(&self, target: TargetId) {
         for host in self.hosts.iter().filter(|host| host.id == target) {
             host.wake.notify_one();
@@ -832,13 +855,7 @@ impl<M: Membership> StorageService for Client<M> {
     async fn query_space(&self, request: QuerySpace) -> Result<ChainSpace> {
         let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
         let target = Arc::clone(&epoch.core.target);
-        let sharing = self.0.hosts.iter().filter(|host| {
-            let other = host.target.lock().unwrap();
-            other
-                .as_ref()
-                .is_some_and(|other| other.device == target.device)
-        });
-        let sharing = sharing.count();
+        let sharing = self.0.sharing(&target);
         let health = Arc::clone(&target.health);
         health.run(move || target.space(sharing)).await
     }
@@ -861,16 +878,21 @@ impl<M: Membership> StoragePeerService for Peer<M> {
     async fn query_epoch(&self, request: QueryEpoch) -> Result<EpochAdopted> {
         // The version is a durable fact and needs no lease. A closed epoch
         // still has work in progress, though its record is just as binding.
-        let active = self.0.active.read().unwrap();
-        let epoch = active.get(&request.at.chain).cloned();
-        drop(active);
+        let epoch = {
+            let active = self.0.active.read().unwrap();
+            active.get(&request.at.chain).cloned()
+        };
         if epoch.as_ref().map(|e| e.version()) < Some(request.at.version) {
             self.0.wake.notify_one();
         }
         let epoch = epoch.ok_or_else(|| unavailable("no chain version adopted"))?;
+        let target = Arc::clone(&epoch.core.target);
+        let sharing = self.0.sharing(&target);
+        let health = Arc::clone(&target.health);
         Ok(EpochAdopted {
             version: epoch.version(),
-            slot_size: epoch.core.target.engine.config().slot_size,
+            slot_size: target.engine.config().slot_size,
+            room: health.run(move || target.room(sharing)).await?,
         })
     }
 
@@ -1008,6 +1030,9 @@ impl<M: Membership> StorageServer<M> {
                 let node = Arc::clone(&server.node);
                 let task = watch_replication(node, Arc::clone(host));
                 server.loops.push(tokio::spawn(task));
+                let node = Arc::clone(&server.node);
+                let task = watch_space(node, Arc::clone(host));
+                server.loops.push(tokio::spawn(task));
             }
         }
         Ok(server)
@@ -1061,18 +1086,39 @@ impl<M: Membership> StorageServer<M> {
         result
     }
 
+    /// Ask the members of each chain that starts here how much space they have
+    /// left. If one is nearly full, the chain refuses writes that need more
+    /// with `NoSpace`. The background tasks do this by themselves.
+    pub async fn check_space(&self) -> Result<()> {
+        let mut result = Ok(());
+        for host in &self.node.hosts {
+            result = result.and(self.node.check_space(host).await);
+        }
+        result
+    }
+
     /// Give up a target as if its disk had failed, for instance to replace a
     /// disk that is about to. It serves again after a restart. On an error
     /// the target has stopped, but the management service does not know yet
     /// and will be told by the next [`Self::check_disks`].
     pub async fn fail_target(&self, target: TargetId, reason: &str) -> Result<()> {
+        self.hosted(target)?.health.fail(reason);
+        self.node.check_disks().await
+    }
+
+    fn hosted(&self, target: TargetId) -> Result<Arc<Target>> {
         let host = self.node.hosts.iter().find(|host| host.id == target);
         let disk = host.and_then(|host| host.target.lock().unwrap().clone());
-        let disk = disk.ok_or_else(|| {
+        disk.ok_or_else(|| {
             ThreeFsError::new(StatusCode::NotFound, format!("{target} is not hosted here"))
-        })?;
-        disk.health.fail(reason);
-        self.node.check_disks().await
+        })
+    }
+
+    /// From now on, every write of new data to this target fails like this.
+    #[cfg(feature = "fault-injection")]
+    pub fn fail_writes(&self, target: TargetId, fault: Option<crate::WriteFault>) -> Result<()> {
+        crate::faults::plan::fail_writes(&self.hosted(target)?.engine, fault);
+        Ok(())
     }
 
     /// The state of every hosted target.
@@ -1091,6 +1137,7 @@ impl<M: Membership> StorageServer<M> {
                     reads: live
                         .is_some_and(|e| e.joined() && e.core.role == PublicTargetState::Serving),
                     writes: live.is_some_and(|e| e.is_head() && e.leading()),
+                    full: live.is_some_and(|e| e.is_head() && e.coordinator.room.is_full()),
                     trouble: self
                         .node
                         .lost(host.id)
@@ -1208,6 +1255,14 @@ async fn watch_replication<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
         // An error repeats until the managers know.
         let _ = node.check_replication(&host).await;
         sleep(interval).await;
+    }
+}
+
+async fn watch_space<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
+    loop {
+        // Without an answer the last one stays valid.
+        let _ = node.check_space(&host).await;
+        sleep(room::INTERVAL).await;
     }
 }
 

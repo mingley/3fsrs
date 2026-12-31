@@ -106,7 +106,16 @@ impl Core {
             }
             _ => None,
         };
-        forward::handle(self.next.as_ref(), packet, |msg| self.local(msg)).await
+        let result = forward::handle(self.next.as_ref(), packet, |msg| self.local(msg)).await;
+        if self.role == PublicTargetState::Syncing
+            && let Err(error) = &result
+            && error.code() == StatusCode::NoSpace
+        {
+            // It can never catch up, and every write waits for it.
+            let reason = format!("no space to catch up: {}", error.message());
+            self.target.health.fail(&reason);
+        }
+        result
     }
 }
 
@@ -309,11 +318,12 @@ impl Epoch {
             .coordinator
             .update_if(id, request, guard, op, flags)
             .await;
-        // A failed guard is decided at the head and leaves nothing behind.
-        if result
-            .as_ref()
-            .is_err_and(|e| e.code() != StatusCode::PreconditionFailed)
-        {
+        // A failed guard and a full chain are noticed at the head before
+        // anything is staged.
+        if result.as_ref().is_err_and(|e| {
+            let refused = [StatusCode::PreconditionFailed, StatusCode::NoSpace];
+            !refused.contains(&e.code())
+        }) {
             self.unfinished.store(true, Ordering::SeqCst);
         }
         let version = result.map_err(|error| match error.code() {

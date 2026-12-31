@@ -86,6 +86,7 @@ pub(super) fn errno(error: ThreeFsError) -> Errno {
         StatusCode::TooManyLinks => Errno::MLINK,
         StatusCode::LockHeld => Errno::NOLCK,
         StatusCode::FileTooLarge => Errno::FBIG,
+        StatusCode::NoSpace => Errno::NOSPC,
         StatusCode::TimedOut => Errno::TIMEDOUT,
         _ => Errno::IO,
     }

@@ -275,6 +275,8 @@ pub enum StatusCode {
     /// The server refused the request before it could have any effect, and may
     /// accept it later. [`Self::Unavailable`] leaves the outcome open.
     NotAdmitted = 22,
+    /// Storage is full (`ENOSPC`, `EDQUOT`). The operation had no effect.
+    NoSpace = 23,
 }
 
 impl From<StatusCode> for u16 {
@@ -310,6 +312,7 @@ impl TryFrom<u16> for StatusCode {
             20 => Ok(Self::NotFile),
             21 => Ok(Self::PreconditionFailed),
             22 => Ok(Self::NotAdmitted),
+            23 => Ok(Self::NoSpace),
             _ => Err(ThreeFsError::new(
                 Self::InvalidArgument,
                 format!("unknown error code {value}"),
@@ -343,6 +346,7 @@ impl fmt::Display for StatusCode {
             Self::NotFile => "NOT_FILE",
             Self::PreconditionFailed => "PRECONDITION_FAILED",
             Self::NotAdmitted => "NOT_ADMITTED",
+            Self::NoSpace => "NO_SPACE",
         };
         f.write_str(label)
     }
@@ -405,6 +409,7 @@ impl From<io::Error> for ThreeFsError {
             ErrorKind::InvalidInput => StatusCode::InvalidArgument,
             ErrorKind::Unsupported => StatusCode::Unimplemented,
             ErrorKind::TimedOut => StatusCode::TimedOut,
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => StatusCode::NoSpace,
             ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionReset
             | ErrorKind::ConnectionAborted
@@ -519,11 +524,11 @@ mod tests {
 
     #[test]
     fn wire_errors_round_trip_and_reject_success_or_unknown_codes() {
-        for value in 1..=22 {
+        for value in 1..=23 {
             let code = StatusCode::try_from(value).unwrap();
             assert_eq!(u16::from(code), value);
         }
-        for invalid in [0, 23, u16::MAX] {
+        for invalid in [0, 24, u16::MAX] {
             assert_eq!(
                 StatusCode::try_from(invalid).unwrap_err().code(),
                 StatusCode::InvalidArgument
@@ -537,6 +542,8 @@ mod tests {
         for (kind, code) in [
             (ErrorKind::ConnectionReset, StatusCode::Unavailable),
             (ErrorKind::TimedOut, StatusCode::TimedOut),
+            (ErrorKind::StorageFull, StatusCode::NoSpace),
+            (ErrorKind::QuotaExceeded, StatusCode::NoSpace),
             (ErrorKind::PermissionDenied, StatusCode::PermissionDenied),
             (ErrorKind::InvalidInput, StatusCode::InvalidArgument),
             (ErrorKind::Other, StatusCode::Internal),

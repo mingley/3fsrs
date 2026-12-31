@@ -18,6 +18,7 @@ use threefs_core::{
 use threefs_proto::{MessagePacket, RawPayload};
 
 use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, Retained, intact, load};
+use crate::faults;
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
@@ -944,6 +945,7 @@ impl Replica {
         }
         self.early.remove(id);
         let enter = || {
+            faults::write(&self.engine)?;
             let id = id.clone();
             if self.tail || install {
                 self.engine.put(id, image.version, &image.bytes)
@@ -953,12 +955,32 @@ impl Replica {
         };
         let chunk = match enter() {
             // Early images must not make the disk full.
-            Err(e) if e.code() == StatusCode::Unavailable && self.early.clear() => enter(),
+            Err(e) if self.full(&e) && self.early.clear() => enter(),
             result => result,
-        }?;
+        }
+        .map_err(|error| self.explain(error))?;
         // Already durable. A staged image stays unreachable until its commit.
         self.cache.written(&chunk, &image);
         Ok(Reply::Ack)
+    }
+
+    /// Whether the engine or the file system has no space for more data. Not if
+    /// it was the log that could not grow, because then the engine has failed.
+    fn full(&self, error: &ThreeFsError) -> bool {
+        matches!(error.code(), StatusCode::Unavailable | StatusCode::NoSpace)
+            && self.engine.ensure_healthy().is_ok()
+    }
+
+    /// Give every full disk the same code, and no other failure.
+    fn explain(&self, error: ThreeFsError) -> ThreeFsError {
+        let code = if self.full(&error) {
+            StatusCode::NoSpace
+        } else if error.code() == StatusCode::NoSpace {
+            StatusCode::Unavailable
+        } else {
+            return error;
+        };
+        ThreeFsError::new(code, error.message())
     }
 
     /// Whether `version` is the next one of a key without a write in progress.
@@ -973,7 +995,9 @@ impl Replica {
         if !self.follows(&id, image.version)? {
             return Err(not_prepared());
         }
-        let data = self.engine.prepare(id, image.version, &image.bytes)?;
+        let data = faults::write(&self.engine)
+            .and_then(|()| self.engine.prepare(id, image.version, &image.bytes));
+        let data = data.map_err(|error| self.explain(error))?;
         let retained = Retained::of(image, |bytes| data.block_sums(bytes));
         self.early.add(Arrival {
             attempt,

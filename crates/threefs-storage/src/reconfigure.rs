@@ -37,7 +37,7 @@ use threefs_chunk::ChunkEngine;
 use threefs_core::{
     ChunkId, ChunkVer, NodeId, PublicTargetState, Result, StatusCode, ThreeFsError,
 };
-use threefs_proto::services::{ChainEpoch, FinishSync, QueryEpoch};
+use threefs_proto::services::{ChainEpoch, EpochAdopted, FinishSync, QueryEpoch};
 
 use crate::epoch::{Epoch, unavailable};
 use crate::replica::{commit_image, same_bytes};
@@ -93,9 +93,18 @@ impl Epoch {
             }
             self.set_joined();
         }
+        if self.is_head() && !self.leading() {
+            // Not essential. The next regular question will do as well.
+            let _ = self.measure().await;
+        }
         if self.is_head() && (!self.leading() || self.unfinished.swap(false, Ordering::SeqCst)) {
             if let Err(error) = self.finish_staged().await {
                 self.unfinished.store(true, Ordering::SeqCst);
+                // A write that a full member refuses holds up its own key
+                // only. The next write of that key finishes it first.
+                if error.code() == StatusCode::NoSpace {
+                    self.set_leading();
+                }
                 return Err(error);
             }
             self.set_leading();
@@ -122,15 +131,32 @@ impl Epoch {
             .serving()
             .filter(|m| m.node != self.core.node)
         {
-            let query = QueryEpoch { at: self.at() };
-            let adopted = self.core.links.ask(peer.node, &query).await?;
-            if adopted.version != self.version() {
-                let version = adopted.version;
-                return Err(unavailable(format!("{} is at {version}", peer.node)));
-            }
-            limit = limit.min(adopted.slot_size);
+            limit = limit.min(self.query(peer.node).await?.slot_size);
         }
         Ok(limit)
+    }
+
+    async fn query(&self, node: NodeId) -> Result<EpochAdopted> {
+        let query = QueryEpoch { at: self.at() };
+        let adopted = self.core.links.ask(node, &query).await?;
+        if adopted.version != self.version() {
+            let version = adopted.version;
+            return Err(unavailable(format!("{node} is at {version}")));
+        }
+        Ok(adopted)
+    }
+
+    /// Find out how much the members can still store. Without an answer from
+    /// all of them, the last result stays in use.
+    pub async fn measure(&self) -> Result<()> {
+        let room = &self.coordinator.room;
+        let mark = room.mark();
+        let mut rooms = Vec::new();
+        for member in self.core.route.serving() {
+            rooms.push(self.query(member.node).await?.room);
+        }
+        room.learn(mark, rooms.into_iter());
+        Ok(())
     }
 
     /// Compare each staged image with the head and drop those it never had.
@@ -234,11 +260,15 @@ impl Epoch {
     /// Push every write staged at the head through the chain.
     async fn finish_staged(&self) -> Result<()> {
         let staged = on_disk(self, |engine| Ok(engine.handle_uncommitted_chunks(&[]))).await?;
-        let mut result = Ok(());
+        let mut result: Result<()> = Ok(());
         for meta in staged {
             self.check()?;
             let finished = self.coordinator.recover(&meta.id).await;
-            result = result.and(finished);
+            result = match (result, finished) {
+                // The others matter more.
+                (Err(old), Err(new)) if old.code() == StatusCode::NoSpace => Err(new),
+                (result, finished) => result.and(finished),
+            };
         }
         result
     }

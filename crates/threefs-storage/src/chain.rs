@@ -11,6 +11,7 @@ use threefs_proto::{MessagePacket, RawPayload};
 use tokio::sync::RwLock;
 
 use crate::gates::KeyGates;
+use crate::room::{Budget, Need};
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
 use crate::wire::{
     self, Image, MAX_IMAGE, MAX_PAGE, Manifest, ReadPart, Reply, Request, Stamp, Summary, View,
@@ -38,6 +39,8 @@ pub struct Chain<T> {
     next: AtomicU64,
     /// The largest image that every member can store.
     limit: AtomicUsize,
+    /// Whether they have slots left.
+    pub(crate) room: Budget,
 }
 
 fn invalid(reason: &'static str) -> ThreeFsError {
@@ -80,6 +83,7 @@ impl<T: Transport> Chain<T> {
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
             limit: AtomicUsize::new(MAX_IMAGE),
+            room: Budget::default(),
         })
     }
 
@@ -307,10 +311,15 @@ impl<T: Transport> Chain<T> {
         // Build the next image inside the request that will carry it.
         let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
         let overhead = prefix.len() + 8;
+        let mut replaced = 0;
         let outcome = match self.head_state(id, query).await? {
-            Reply::Covered(old) => value::draft_covered(&old, prefix, request, guard, &op, flags)?,
+            Reply::Covered(old) => {
+                replaced = value::stored_len(&old);
+                value::draft_covered(&old, prefix, request, guard, &op, flags)?
+            }
             Reply::View(head) => {
                 let previous = self.finish_pending(id, head).await?;
+                replaced = previous.as_ref().map_or(0, |image| image.bytes.len());
                 value::draft(previous.as_ref(), prefix, request, guard, &op, flags)?
             }
             Reply::Damaged {
@@ -318,6 +327,7 @@ impl<T: Transport> Chain<T> {
                 pending: Some(image),
             } => {
                 let current = self.finish(id, Some(version), image).await?;
+                replaced = current.bytes.len();
                 value::draft(Some(&current), prefix, request, guard, &op, flags)?
             }
             Reply::Damaged { version, .. } => {
@@ -336,8 +346,22 @@ impl<T: Transport> Chain<T> {
                         format!("chunk needs {size} bytes, but slots of this chain hold {limit}"),
                     ));
                 }
+                let need = match op {
+                    Mutation::Remove => Need::Removal,
+                    _ if size <= replaced => Need::Same,
+                    _ => Need::New,
+                };
+                let permit = self.room.admit(need)?;
                 self.propagate(id, next.version, next.body.into(), false)
-                    .await?;
+                    .await
+                    .map_err(|error| match error.code() {
+                        // Some members may have staged it.
+                        StatusCode::NoSpace => {
+                            ThreeFsError::new(StatusCode::Unavailable, error.to_string())
+                        }
+                        _ => error,
+                    })?;
+                permit.complete();
                 Ok(next.version)
             }
         }

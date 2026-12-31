@@ -14,6 +14,8 @@ default = []
 # Serve reads that miss the replica cache through io_uring. Linux only. Where
 # the kernel refuses, reads use the blocking pool as they do without it.
 io-uring = ["threefs-chunk/io-uring"]
+# Lets the tests of this crate make disks fail. Never enable it in production.
+fault-injection = []
 
 [dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }

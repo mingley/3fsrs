@@ -18,11 +18,12 @@ use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
-use threefs_proto::services::ChainSpace;
+use threefs_proto::services::{ChainSpace, Room};
 
 use crate::access::AccessLog;
 use crate::health::Health;
 use crate::membership::Claim;
+use crate::room;
 use crate::route::{nonce, publish, regular};
 use crate::space::space;
 use crate::wire::MAX_IMAGE;
@@ -245,6 +246,23 @@ impl Target {
     /// Reads from the disk. `sharing` counts the targets on this file system.
     pub fn space(&self, sharing: usize) -> Result<ChainSpace> {
         space(&self.engine, &self.dir, sharing)
+    }
+
+    /// Like [`Self::space`], for the head of the chain.
+    pub fn room(&self, sharing: usize) -> Result<Room> {
+        let measure = || -> Result<_> {
+            let disk = rustix::fs::statvfs(&self.dir).map_err(std::io::Error::from)?;
+            let left = disk.f_bavail.saturating_mul(disk.f_frsize) / sharing.max(1) as u64;
+            let log = self.engine.log_stats().bytes;
+            Ok(room::measure(&self.space(sharing)?, left, log))
+        };
+        let room = measure()?;
+        // Commits that are not durable yet keep the versions they replaced.
+        if room.free <= 2 * room.reserve && self.engine.deferred_commits() > 0 {
+            self.engine.flush()?;
+            return measure();
+        }
+        Ok(room)
     }
 
     /// Write deferred commits if nothing else has written the log since the

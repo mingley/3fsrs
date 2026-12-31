@@ -479,6 +479,10 @@ fn storage_client_and_peer_methods_round_trip() {
         Ok(EpochAdopted {
             version: at.version,
             slot_size: 1 << 20,
+            room: Room {
+                free: 9,
+                reserve: 8,
+            },
         }),
     );
     assert_eq!(
@@ -486,6 +490,10 @@ fn storage_client_and_peer_methods_round_trip() {
         EpochAdopted {
             version: at.version,
             slot_size: 1 << 20,
+            room: Room {
+                free: 9,
+                reserve: 8,
+            },
         }
     );
     let finish = FinishSync { at }.encode_request(2).unwrap();

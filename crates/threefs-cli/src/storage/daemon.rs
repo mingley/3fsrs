@@ -236,6 +236,9 @@ fn describe(status: &TargetStatus) -> String {
         (true, false) => ": serves reads",
         _ => ": does not serve",
     });
+    if status.full {
+        line.push_str(", refuses new data because a replica is full");
+    }
     if let Some(trouble) = &status.trouble {
         line.push_str(&format!(" ({trouble})"));
     }
