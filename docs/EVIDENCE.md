@@ -16,7 +16,7 @@ tests exist and pass.
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
 | `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority, relay and [replicated managers](MANAGEMENT.md) on one machine. Configuration, client sessions, tags, disk checks and the administrator secret pass their TCP tests |
-| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission, and for failover and online repair between servers on loopback with an in-process authority. Replacing a replica with a failed disk and device scheduling are `unimplemented` |
+| `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission, and for failover and online repair between servers and managers on loopback, in one process and in several. Device scheduling is `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `partial` ([design and results](METADATA.md)): names, attributes, sessions, garbage collection and a durable KV with a strict serializability checker under power loss. The KV can replicate its log with failover, tested under crashes and partitions, and the daemon runs replicas with the view kept by the managers. Missing: read sessions, blob directories, the meta cache directory, and a storage client in the daemon |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `partial`: names, open files, sessions, lost replies and storage faults with the real metadata service on an in-memory store, and a cluster restart on local replicated chains. Networked chains are `unimplemented` |
 | `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `pass` for the [codec](ERASURE_CODING.md), and for conversion and fragment repair on simulated chains and on local disks over TCP. The worker also survives lost storage servers on loopback. As a daemon `unimplemented` |
@@ -154,6 +154,20 @@ reads before inherited writes finish, extending a lease before closing old
 versions, not forwarding to a returning replica, and committing a write that
 the head does not hold. Separate machines, network partitions between servers
 that keep their connections, and power loss were not tested.
+
+`tests/managed.rs` registers the servers with a real manager over TCP. It also
+refuses a replaced and a rolled back disk, and disables and enables a target.
+`tests/client.rs` scripts the servers to check every attempt of the client.
+Unit tests of the disk watch block a thread for real. No test makes a disk
+hang or fail a sync underneath a running server. They fail the target by hand
+instead. `cargo test --locked -p threefs-cli --test cluster` starts three
+managers and three storage servers as processes. It kills each storage server
+with SIGKILL, and the leading manager with the second one, while four clients
+write and four check that no read is older than the last acknowledged write.
+At the end, and again after a complete restart, each replica must return the
+last acknowledged value of all 16 keys. This takes about 45 s, mostly for
+leases to run out. Its first run found that a target which gave up under a
+chain version it had not recorded was refused after a restart.
 
 Run `cargo test --locked -p threefs-cli --test storage` for separate CLI
 processes on a common cluster directory. The tests check stable acknowledgements,

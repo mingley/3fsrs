@@ -99,8 +99,9 @@ through peers and commits in reverse order. It supports durable retries,
 [role rotation](RECONFIGURATION.md) under one exclusive authority, paged
 scrubbing and offline repair. [Vector reads](READ_DESIGN.md) merge ranges
 within one call. An optional per-user dispatcher bounds caller admission.
-Remaining work includes fencing across hosts, online repair, guarded
-updates, disk scheduling and measuring latency under contention. Test
+[Networked servers](ARCHITECTURE.md#9-networked-storage-servers) fence with
+leases, fail over and repair online. Remaining work includes authentication,
+disk scheduling and measuring latency under contention. Test
 merging across queued calls separately from explicit vector reads.
 
 Deliverables:

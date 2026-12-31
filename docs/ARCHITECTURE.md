@@ -45,6 +45,7 @@ Rules:
   fuzzed, and crash-tested in complete isolation.
 - `threefs-proto` defines pure data types and service traits without binding to
   a concrete network runtime.
+- `threefs-storage` uses the client of `threefs-mgmtd`, never its server.
 - `threefs-storage`, `threefs-meta`, and `threefs-mgmtd` communicate exclusively
   through `threefs-proto` + `threefs-net` traits so the exact same server code
   runs under both deterministic simulation (`SimNetwork`) and real TCP/RDMA.
@@ -438,9 +439,11 @@ Any serving replica answers reads and asks the tail about dirty keys.
 **Authority.** The [`Membership`](../crates/threefs-storage/src/membership.rs)
 trait is all a server knows of the management service. It states the promises
 that safety depends on. The important one is that a replica is removed from
-service only after its last lease and a drift margin have passed. Tests
-implement it on the authority of section 7 in the same process. No networked
-implementation exists yet, so there is no `threefs storage` daemon command.
+service only after its last lease and a drift margin have passed.
+[`ManagedMembership`](../crates/threefs-storage/src/managed.rs) implements it
+over the [replicated managers](MANAGEMENT.md) and says how they keep each
+promise. Tests with a simulated clock use the authority of section 7 instead.
+`threefs storage run` starts a server with its background tasks.
 
 **Lease.** A server counts its lease on its own clock from before it sent the
 heartbeat. It checks lease and version on admission, after each local step and
@@ -463,5 +466,21 @@ its predecessors could lack that write and return the older value.
 before the last serving replica commits it. In parallel, that replica compares
 both indexes by key, version and SHA-256 and copies what is missing. The copy
 waits until all writes from earlier versions are finished, because a lost tail
-may have shown them to a reader. A stuck replica that keeps its lease blocks
-writes, whether it serves or catches up.
+may have shown them to a reader.
+
+**Lost disks.** The [health check](../crates/threefs-storage/src/health.rs) of
+each target covers all its blocking work. A sync that fails, or an operation
+that takes longer than 10 s, ends the service of that target only. Its callers
+get an error at once and the managers hear that it is offline. A hung thread
+may still finish later, but nothing it does is acknowledged. A restart reads
+the disk back. Until the limit passes, a stuck disk blocks writes to its chain.
+Read errors and failed data writes only fail the request so far. A server that
+stops replicating for another reason, but renews its lease, blocks its chains.
+
+**Clients.** The [`StorageClient`](../crates/threefs-storage/src/client.rs)
+sends mutations to the head and spreads reads over the serving replicas. After
+a failure it gets new routing and repeats the request with the same tag, until
+the caller's time is over. A mutation that ends in `TimedOut` may still take
+effect. Repeating it with the same tag settles that. Each chunk keeps one
+receipt for every client channel that ever changed it, at most 256, and
+refuses further channels. So use few client processes per chunk for now.

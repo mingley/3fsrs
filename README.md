@@ -106,8 +106,39 @@ resulting version.
 For a missing head or middle on an otherwise clean chain, use
 `storage resync DIR NODE`. A persistent repair marker blocks normal use until
 the repair and a full scrub succeed. Losing the tail needs operator recovery.
-The cluster runs on one host. Independent failover and POSIX mounts are
-still planned.
+This cluster runs in one process. See below for separate servers. POSIX
+mounts are still planned.
+
+### Run storage servers that fail over
+
+This starts one manager and three storage servers on one machine. For more
+machines, format [three managers](docs/MANAGEMENT.md) and list all their
+addresses. **There is no authentication or encryption.** Servers refuse to
+listen beyond the loopback interface unless `--allow-remote` states that the
+network is trusted.
+
+```sh
+site=$(mktemp -d)
+"$bin" mgmtd format "$site/manager" 77 1 1=127.0.0.1:7700
+"$bin" mgmtd run "$site/manager" 127.0.0.1:7700 &
+for n in 1 2 3; do
+  "$bin" storage format "$site/$n" 77 $n
+  "$bin" storage run 127.0.0.1:7700 77 $n $n="$site/$n" \
+    --client 127.0.0.1:781$n --peer 127.0.0.1:782$n &
+done
+```
+
+Once all of them print `listening`, create a chain and look at it:
+
+```sh
+echo '{"SetChain":{"id":1,"targets":[1,2,3]}}' | "$bin" mgmtd send 127.0.0.1:7700
+"$bin" mgmtd show 127.0.0.1:7700
+```
+
+Kill a server and the chain continues without it after about ten seconds.
+Start it again with the same command and it catches up. SIGTERM hands over at
+once. There is no command to read or write chunks here yet. Use
+[`StorageClient`](crates/threefs-storage/src/client.rs) from Rust.
 
 ### Read slices of one or more values
 
