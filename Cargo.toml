@@ -4,6 +4,7 @@ members = [
     "crates/threefs-proto",
     "crates/threefs-net",
     "crates/threefs-chunk",
+    "crates/threefs-io",
     "crates/threefs-mgmtd",
     "crates/threefs-storage",
     "crates/threefs-meta",
@@ -33,6 +34,7 @@ threefs-core = { path = "crates/threefs-core" }
 threefs-proto = { path = "crates/threefs-proto" }
 threefs-net = { path = "crates/threefs-net" }
 threefs-chunk = { path = "crates/threefs-chunk" }
+threefs-io = { path = "crates/threefs-io" }
 threefs-mgmtd = { path = "crates/threefs-mgmtd" }
 threefs-storage = { path = "crates/threefs-storage" }
 threefs-meta = { path = "crates/threefs-meta" }

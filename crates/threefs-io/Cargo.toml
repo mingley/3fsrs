@@ -1,0 +1,35 @@
+[package]
+name = "threefs-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Direct extent reads through Linux io_uring"
+
+[features]
+default = []
+# Linux only. Elsewhere the feature compiles and opening a reader fails.
+io-uring = ["dep:io-uring", "dep:libc", "dep:rustix", "dep:tokio"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7.17", optional = true }
+libc = { version = "0.2", optional = true }
+rustix = { version = "1", default-features = false, features = ["std"], optional = true }
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+tokio.workspace = true
+
+# The workspace forbids unsafe code. Here it is denied, and allowed by name in
+# the three modules that talk to the kernel.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "warn"

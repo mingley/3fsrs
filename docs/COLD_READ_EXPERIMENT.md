@@ -202,8 +202,13 @@ buffer back. One test drops thousands of reads in flight and checks that no late
 read sees their data. The kernel owns a buffer until its completion arrives, even
 when the caller has gone.
 
-No runtime crate changed here. The engine's crash and power-loss tests must pass
-with this path enabled before it becomes a default.
+## Status in the engine
+
+`crates/threefs-io` holds this path, and `Chunk::read_direct` uses it behind the
+`io-uring` feature of `threefs-chunk`, which is off by default. It declines on
+systems without io_uring, for values above 512 KiB and on any failure, and the
+caller then uses the blocking `Chunk::read`. Each engine that uses it pins 18 MiB of
+buffers. The storage service does not call it yet, so nothing is faster yet.
 
 ## Reproduce
 

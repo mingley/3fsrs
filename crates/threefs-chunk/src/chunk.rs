@@ -5,12 +5,16 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use rustix::buffer::spare_capacity;
 use rustix::io::Errno;
 use threefs_core::{Result, ThreeFsError, crc32c};
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+use threefs_io::{ExtentReader, open_direct};
 
 use crate::allocator::Lease;
 use crate::{ChunkMeta, corrupt, invalid};
@@ -23,6 +27,11 @@ pub(crate) struct ExtentFile {
     // Holds the advisory lock and performs all writes.
     writer: File,
     readers: Box<[File]>,
+    // Opened by the first direct read. `None` inside if this system refused.
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    direct: OnceLock<Option<ExtentReader>>,
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    path: Box<Path>,
     #[cfg(test)]
     pub(crate) disk: crate::power_tests::Disk,
 }
@@ -31,23 +40,28 @@ impl ExtentFile {
     /// Take ownership of the locked `writer`, opened from `path`.
     pub(crate) fn new(writer: File, path: &Path) -> io::Result<Self> {
         let count = thread::available_parallelism().map_or(1, usize::from) * 2;
-        let expected = writer.metadata()?;
         let readers = (0..count.clamp(2, 64))
-            .map(|_| {
-                let file = File::open(path)?;
-                let actual = file.metadata()?;
-                if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
-                    return Err(io::Error::other("extent file replaced while opening"));
-                }
-                Ok(file)
-            })
+            .map(|_| same_file(&writer, File::open(path)?))
             .collect::<io::Result<_>>()?;
         Ok(Self {
             writer,
             readers,
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            direct: OnceLock::new(),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            path: path.into(),
             #[cfg(test)]
             disk: Default::default(),
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    fn direct(&self) -> Option<&ExtentReader> {
+        let open = || {
+            let direct = same_file(&self.writer, open_direct(&self.path)?)?;
+            ExtentReader::new(self.readers[0].try_clone()?, direct)
+        };
+        self.direct.get_or_init(|| open().ok()).as_ref()
     }
 
     fn reader(&self) -> &File {
@@ -57,6 +71,14 @@ impl ExtentFile {
         let thread = THREAD.try_with(|&n| n).unwrap_or(0);
         &self.readers[thread % self.readers.len()]
     }
+}
+
+fn same_file(expected: &File, file: File) -> io::Result<File> {
+    let (expected, actual) = (expected.metadata()?, file.metadata()?);
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(io::Error::other("extent file replaced while opening"));
+    }
+    Ok(file)
 }
 
 impl std::ops::Deref for ExtentFile {
@@ -140,6 +162,26 @@ impl Chunk {
         Ok(data)
     }
 
+    /// Read without blocking the calling task: from the page cache, or else
+    /// through io_uring without filling it. The bytes are verified.
+    ///
+    /// `None` means that the caller must use `read`, on a thread that may block.
+    /// That covers systems without io_uring, large values and every failure, so
+    /// `read` stays the one place that decides what an error means. The first
+    /// call for an engine sets up the ring.
+    pub async fn read_direct(self: &Arc<Self>) -> Option<Vec<u8>> {
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        {
+            let len = self.meta.len as usize;
+            let reader = self.file.direct()?;
+            let data = reader.read(self.offset, len, self.clone()).await.ok()?;
+            self.verify(&data).ok()?;
+            Some(data.to_vec())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        None
+    }
+
     fn verify(&self, data: &[u8]) -> Result<()> {
         if crc32c(data) == self.meta.checksum {
             Ok(())
@@ -157,7 +199,7 @@ mod tests {
 
     // Run `check` on chunks covering empty, partial, page-sized and full
     // slots, with write access to the extent file beneath them.
-    fn with_chunks(name: &str, check: impl Fn(&Chunk, &[u8], &File)) {
+    fn with_chunks(name: &str, check: impl Fn(&Arc<Chunk>, &[u8], &File)) {
         let root = std::env::temp_dir().join(format!("3fsrs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let config = EngineConfig {
@@ -184,7 +226,14 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    fn assert_both_fail(chunk: &Chunk, message: &str) {
+    fn direct(chunk: &Arc<Chunk>) -> Option<Vec<u8>> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(chunk.read_direct())
+    }
+
+    fn assert_both_fail(chunk: &Arc<Chunk>, message: &str) {
         let mut out = vec![0xaa; chunk.meta.len as usize];
         for error in [
             chunk.read().unwrap_err(),
@@ -194,12 +243,19 @@ mod tests {
             assert!(error.to_string().contains(message), "{error}");
         }
         assert!(out.iter().all(|&b| b == 0), "unverified bytes were exposed");
+        assert!(direct(chunk).is_none(), "a bad extent must decline");
     }
 
     #[test]
     fn reads_match_and_reused_buffers_must_have_the_exact_length() {
         with_chunks("read-into", |chunk, data, _| {
             assert_eq!(chunk.read().unwrap(), data);
+            // Compiled out, refused by this system, or equal.
+            if let Some(direct) = direct(chunk) {
+                assert_eq!(direct, data);
+            } else if cfg!(all(target_os = "linux", feature = "io-uring")) {
+                eprintln!("direct reads are not available here");
+            }
             let mut out = vec![0xaa; data.len() + 1];
             chunk.read_into(&mut out[..data.len()]).unwrap();
             assert_eq!(&out[..data.len()], data);
@@ -244,5 +300,62 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// A direct read in flight holds its slot. Replacing the value over and over
+    /// must neither reuse that slot nor change the bytes returned.
+    #[test]
+    fn direct_reads_race_replacement_and_compaction() {
+        let root = std::env::temp_dir().join(format!("3fsrs-direct-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = EngineConfig {
+            slot_size: 8 << 10,
+            groups: 4,
+        };
+        let engine = ChunkEngine::open_with_config(&root, config).unwrap();
+        let id = |key: u32| ChunkId::new(key.to_be_bytes());
+        let body = |version: u32| vec![version as u8; 5000];
+        for key in 0..8 {
+            engine.put(id(key), ChunkVer(1), &body(1)).unwrap();
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|key| {
+                    let (engine, done, runtime) = (&engine, &done, &runtime);
+                    scope.spawn(move || {
+                        while !done.load(Ordering::Relaxed) {
+                            let chunk = engine.get(&id(key)).unwrap();
+                            // Most reads would otherwise find the page cache full.
+                            #[cfg(target_os = "linux")]
+                            rustix::fs::fadvise(
+                                chunk.file.reader(),
+                                0,
+                                None,
+                                rustix::fs::Advice::DontNeed,
+                            )
+                            .unwrap();
+                            if let Some(data) = runtime.block_on(chunk.read_direct()) {
+                                assert_eq!(data, body(chunk.meta.version.0));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for version in 2..150 {
+                for key in 0..8 {
+                    engine
+                        .put(id(key), ChunkVer(version), &body(version))
+                        .unwrap();
+                }
+                engine.compact_once().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            for reader in readers {
+                reader.join().unwrap();
+            }
+        });
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

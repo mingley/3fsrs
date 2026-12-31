@@ -122,6 +122,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -307,6 +318,8 @@ version = "0.0.1"
 dependencies = [
  "rustix",
  "threefs-core",
+ "threefs-io",
+ "tokio",
 ]
 
 [[package]]
@@ -366,6 +379,16 @@ name = "threefs-gc"
 version = "0.0.1"
 dependencies = [
  "threefs-core",
+]
+
+[[package]]
+name = "threefs-io"
+version = "0.0.1"
+dependencies = [
+ "io-uring",
+ "libc",
+ "rustix",
+ "tokio",
 ]
 
 [[package]]
