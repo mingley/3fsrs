@@ -1,0 +1,17 @@
+# A separate process that drives the unmodified upstream engine. It is outside
+# the 3fsrs workspace and no 3fsrs crate depends on it or links with it.
+[package]
+name = "upstream-engine-load"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chunk_engine = { path = "../../.cache/3fs/source/src/storage/chunk_engine" }
+crc-fast = "1.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace]

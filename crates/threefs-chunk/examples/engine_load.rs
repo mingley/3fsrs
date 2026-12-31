@@ -1,0 +1,55 @@
+//! Closed-loop durable writes and verified reads on the local chunk engine.
+//! The driver in `bench/upstream` runs the same workload on the pinned
+//! DeepSeek engine in a separate process. See `docs/ENGINE_COMPARISON.md`.
+
+#[path = "support/workload.rs"]
+mod workload;
+
+use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_core::{ChunkId, ChunkVer};
+use workload::{Args, Error, Store};
+
+struct Local(ChunkEngine);
+
+fn id(key: u64) -> ChunkId {
+    ChunkId::new(key.to_be_bytes())
+}
+
+impl Store for Local {
+    type Scratch = Vec<u8>;
+
+    fn scratch(&self, _: usize) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn put(&self, key: u64, version: u32, data: &[u8]) -> Result<(), Error> {
+        self.0.put(id(key), ChunkVer(version), data)?;
+        Ok(())
+    }
+
+    fn stage_commit(&self, key: u64, version: u32, data: &[u8]) -> Result<(), Error> {
+        self.0.stage(id(key), ChunkVer(version), data)?;
+        self.0.commit(&id(key), ChunkVer(version))?;
+        Ok(())
+    }
+
+    fn read<'a>(&self, key: u64, scratch: &'a mut Vec<u8>) -> Result<&'a [u8], Error> {
+        *scratch = self.0.get(&id(key))?.read()?;
+        Ok(scratch)
+    }
+}
+
+fn main() -> Result<(), Error> {
+    let args = Args::parse()?;
+    // Room for the live set, plus one replacement in flight per thread.
+    let slots = args.threads * (args.keys + 2);
+    let config = EngineConfig {
+        slot_size: args.size as u32,
+        groups: slots.div_ceil(CHUNKS_PER_GROUP) as u32 + 1,
+    };
+    let engine = Local(ChunkEngine::open_with_config(&args.root, config)?);
+    println!("{}", workload::HEADER);
+    workload::run("3fsrs", &engine, &args)?;
+    drop(engine);
+    Args::cleanup(&args.root)
+}
