@@ -1,7 +1,8 @@
 # The local chunk engine against DeepSeek's
 
-**On this machine the Rust engine is ahead on concurrent writes of small values
-and about level at 512 KiB, where the disk is the limit.** This compares one
+**On this machine the Rust engine writes 4 KiB values 2 to 4.3 times as fast as
+DeepSeek's and 64 KiB values 1.4 to 1.9 times. At 512 KiB, where the disk is the
+limit, and for reads from memory it is level or somewhat ahead.** This compares one
 component. It says nothing about DeepSeek 3FS as a system: no RDMA, no
 FoundationDB, no C++ storage service and no matched cluster was involved.
 
@@ -25,7 +26,8 @@ synchronous RocksDB writes, which is what its server does by default
   asks for its buffered descriptor. Both caches are warmed first.
 
 Medians of five alternating rounds of 500 ms per phase, with ranges in
-parentheses. "Before" is revision `a6c7374`. Four vCPUs, Intel Xeon with AVX-512,
+parentheses, at revision `5f15af3`. That includes log compaction and reserved log
+space. Nothing else ran on the machine. Four vCPUs, Intel Xeon with AVX-512,
 Linux 6.18, ext4 on a shared virtual disk mounted with `nobarrier`, Rust 1.100.1,
 thin LTO. That mount option skips device cache flushes, so syncs cost less here than
 on a drive that must flush. Sharing syncs should matter more on such a drive.
@@ -33,61 +35,66 @@ Differences under about 20% are within the spread seen here.
 
 ### `put`
 
-| Value | Threads | Before | Now | DeepSeek | Now / DeepSeek | p99 now, us | p99 DeepSeek, us |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 4 KiB | 1 | 4,882 | 5,541 (4,664–6,342) | 3,533 (3,195–3,872) | 1.57 | 607 | 1,005 |
-| 4 KiB | 4 | 4,320 | 10,369 (8,968–12,049) | 5,126 (4,019–5,646) | 2.02 | 951 | 1,756 |
-| 4 KiB | 16 | 4,168 | 23,704 (17,996–25,942) | 9,378 (7,304–9,874) | 2.53 | 1,383 | 3,076 |
-| 4 KiB | 64 | 4,493 | 43,008 (37,825–46,781) | 12,376 (11,116–13,500) | 3.48 | 2,533 | 7,898 |
-| 64 KiB | 1 | 3,557 | 4,566 (3,849–5,040) | 4,228 (2,942–4,544) | 1.08 | 548 | 640 |
-| 64 KiB | 4 | 3,684 | 6,771 (6,336–7,792) | 5,408 (4,380–5,870) | 1.25 | 1,380 | 2,131 |
-| 64 KiB | 16 | 4,021 | 11,994 (10,113–12,521) | 9,088 (7,557–9,856) | 1.32 | 2,462 | 3,092 |
-| 64 KiB | 64 | 3,570 | 18,392 (16,738–19,156) | 12,127 (11,013–13,031) | 1.52 | 5,428 | 8,057 |
-| 512 KiB | 1 | 1,620 | 1,498 (1,264–2,470) | 1,573 (1,148–1,942) | 0.95 | 1,598 | 1,394 |
-| 512 KiB | 4 | 1,631 | 2,397 (2,228–2,805) | 1,995 (1,821–2,084) | 1.20 | 3,123 | 3,829 |
-| 512 KiB | 16 | 1,484 | 3,295 (3,221–3,896) | 3,068 (2,884–3,425) | 1.07 | 7,814 | 8,238 |
-| 512 KiB | 64 | 1,695 | 4,049 (3,861–4,378) | 4,016 (3,941–4,233) | 1.01 | 27,577 | 25,715 |
+| Value | Threads | Rust engine | DeepSeek | Ratio | p99 Rust, us | p99 DeepSeek, us |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 9,233 (8,660–11,797) | 4,213 (3,715–4,759) | 2.19 | 280 | 664 |
+| 4 KiB | 4 | 16,874 (15,125–17,158) | 5,908 (5,491–6,294) | 2.86 | 617 | 1,628 |
+| 4 KiB | 16 | 32,316 (29,681–34,134) | 9,489 (7,530–10,330) | 3.41 | 1,126 | 3,246 |
+| 4 KiB | 64 | 56,935 (54,519–57,495) | 13,299 (12,363–13,987) | 4.28 | 2,213 | 7,486 |
+| 64 KiB | 1 | 7,577 (4,119–7,933) | 3,935 (2,839–4,312) | 1.93 | 354 | 1,252 |
+| 64 KiB | 4 | 10,752 (7,677–11,600) | 5,654 (5,217–6,510) | 1.90 | 991 | 1,636 |
+| 64 KiB | 16 | 14,787 (13,514–15,565) | 8,418 (7,447–10,165) | 1.76 | 2,531 | 3,815 |
+| 64 KiB | 64 | 20,107 (18,549–21,068) | 13,108 (12,482–13,649) | 1.53 | 5,827 | 7,751 |
+| 512 KiB | 1 | 2,052 (1,559–3,650) | 1,813 (1,376–2,065) | 1.13 | 992 | 1,196 |
+| 512 KiB | 4 | 2,881 (2,293–3,609) | 2,077 (2,049–2,454) | 1.39 | 2,486 | 3,336 |
+| 512 KiB | 16 | 3,808 (3,341–4,184) | 3,126 (3,097–3,302) | 1.22 | 6,793 | 7,924 |
+| 512 KiB | 64 | 4,471 (3,702–4,714) | 4,096 (3,892–4,267) | 1.09 | 24,748 | 25,899 |
 
 ### `stage_commit`
 
-| Value | Threads | Before | Now | DeepSeek | Now / DeepSeek | p99 now, us | p99 DeepSeek, us |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 4 KiB | 1 | 3,040 | 3,562 (3,222–5,017) | 2,698 (2,473–3,212) | 1.32 | 806 | 1,015 |
-| 4 KiB | 4 | 2,668 | 6,721 (5,375–7,449) | 3,665 (3,303–4,787) | 1.83 | 1,385 | 2,685 |
-| 4 KiB | 16 | 2,781 | 16,250 (14,333–17,046) | 8,133 (6,258–9,315) | 2.00 | 2,136 | 3,485 |
-| 4 KiB | 64 | 2,873 | 31,386 (28,891–32,933) | 11,627 (10,502–12,219) | 2.70 | 3,795 | 8,187 |
-| 64 KiB | 1 | 2,849 | 3,127 (2,621–4,174) | 2,918 (2,557–3,197) | 1.07 | 806 | 873 |
-| 64 KiB | 4 | 2,330 | 4,701 (4,584–5,958) | 4,849 (3,101–4,956) | 0.97 | 2,109 | 1,853 |
-| 64 KiB | 16 | 2,317 | 10,064 (8,487–10,783) | 8,119 (7,038–8,846) | 1.24 | 3,286 | 3,290 |
-| 64 KiB | 64 | 2,187 | 16,083 (13,210–17,071) | 11,186 (8,976–12,438) | 1.44 | 6,390 | 15,217 |
-| 512 KiB | 1 | 1,327 | 1,392 (1,115–1,768) | 1,267 (946–1,647) | 1.10 | 1,661 | 1,882 |
-| 512 KiB | 4 | 1,157 | 2,092 (1,791–2,533) | 1,822 (1,639–2,026) | 1.15 | 3,565 | 3,506 |
-| 512 KiB | 16 | 1,097 | 3,039 (2,208–3,715) | 2,928 (2,732–3,262) | 1.04 | 7,584 | 7,725 |
-| 512 KiB | 64 | 1,124 | 3,926 (3,605–4,297) | 3,683 (3,594–4,073) | 1.07 | 25,380 | 32,840 |
+| Value | Threads | Rust engine | DeepSeek | Ratio | p99 Rust, us | p99 DeepSeek, us |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 5,793 (5,317–7,865) | 2,962 (2,821–3,052) | 1.96 | 363 | 812 |
+| 4 KiB | 4 | 10,937 (9,963–11,614) | 5,340 (3,848–5,554) | 2.05 | 899 | 1,524 |
+| 4 KiB | 16 | 25,013 (24,094–26,790) | 9,106 (8,007–9,703) | 2.75 | 1,314 | 2,842 |
+| 4 KiB | 64 | 39,840 (36,237–44,279) | 12,005 (10,817–12,737) | 3.32 | 3,422 | 7,929 |
+| 64 KiB | 1 | 4,577 (3,617–5,908) | 2,845 (2,259–3,324) | 1.61 | 542 | 778 |
+| 64 KiB | 4 | 8,038 (6,581–8,164) | 4,827 (4,641–4,956) | 1.67 | 1,319 | 1,837 |
+| 64 KiB | 16 | 13,592 (11,223–14,535) | 7,547 (7,299–8,531) | 1.80 | 2,120 | 3,987 |
+| 64 KiB | 64 | 18,083 (17,483–19,421) | 12,506 (11,557–12,634) | 1.45 | 5,716 | 7,871 |
+| 512 KiB | 1 | 1,689 (1,310–2,321) | 1,336 (1,083–1,579) | 1.26 | 1,433 | 1,463 |
+| 512 KiB | 4 | 2,509 (2,147–2,932) | 2,012 (1,713–2,324) | 1.25 | 3,581 | 3,288 |
+| 512 KiB | 16 | 3,488 (3,356–3,583) | 3,138 (2,977–3,230) | 1.11 | 7,506 | 8,287 |
+| 512 KiB | 64 | 4,610 (3,662–4,714) | 3,729 (3,535–4,293) | 1.24 | 22,315 | 23,508 |
 
 ### `read_buffered`
 
-| Value | Threads | Before | Now | DeepSeek | Now / DeepSeek | p99 now, us | p99 DeepSeek, us |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 4 KiB | 1 | 1.18M | 1.70M (1.61M–1.81M) | 1.74M (1.46M–2.04M) | 0.98 | 1 | 1 |
-| 4 KiB | 4 | 2.74M | 4.55M (3.73M–5.29M) | 4.10M (3.81M–4.22M) | 1.11 | 1 | 2 |
-| 4 KiB | 16 | 2.94M | 6.04M (5.50M–6.33M) | 4.00M (3.76M–4.15M) | 1.51 | 1 | 2 |
-| 4 KiB | 64 | 2.76M | 5.26M (4.79M–5.77M) | 3.92M (3.46M–5.98M) | 1.34 | 2 | 2 |
-| 64 KiB | 1 | 116k | 160k (157k–162k) | 168k (161k–187k) | 0.95 | 17 | 18 |
-| 64 KiB | 4 | 436k | 650k (615k–656k) | 603k (539k–607k) | 1.08 | 18 | 20 |
-| 64 KiB | 16 | 371k | 552k (419k–610k) | 522k (456k–592k) | 1.06 | 23 | 26 |
-| 64 KiB | 64 | 722k | 1.29M (815k–1.38M) | 468k (436k–882k) | 2.77 | 24 | 37 |
-| 512 KiB | 1 | 12,470 | 23,968 (20,447–25,840) | 21,641 (20,735–23,440) | 1.11 | 68 | 78 |
-| 512 KiB | 4 | 45,223 | 87,505 (86,009–89,676) | 75,939 (73,511–77,683) | 1.15 | 73 | 87 |
-| 512 KiB | 16 | 37,225 | 62,787 (59,376–77,395) | 58,379 (54,279–62,423) | 1.08 | 12,076 | 8,096 |
-| 512 KiB | 64 | 40,646 | 71,652 (59,546–123k) | 101k (50,619–125k) | 0.71 | 12,106 | 16,134 |
+| Value | Threads | Rust engine | DeepSeek | Ratio | p99 Rust, us | p99 DeepSeek, us |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 1.82M (1.68M–2.20M) | 1.78M (1.30M–1.80M) | 1.02 | 1 | 1 |
+| 4 KiB | 4 | 4.43M (4.18M–4.70M) | 4.39M (3.81M–4.59M) | 1.01 | 1 | 1 |
+| 4 KiB | 16 | 5.43M (5.11M–6.09M) | 3.92M (3.83M–4.06M) | 1.39 | 1 | 2 |
+| 4 KiB | 64 | 5.46M (5.22M–11.78M) | 4.16M (3.63M–5.77M) | 1.31 | 2 | 2 |
+| 64 KiB | 1 | 155k (152k–160k) | 171k (161k–194k) | 0.90 | 17 | 15 |
+| 64 KiB | 4 | 622k (497k–679k) | 531k (516k–562k) | 1.17 | 17 | 21 |
+| 64 KiB | 16 | 517k (452k–701k) | 477k (442k–513k) | 1.08 | 20 | 33 |
+| 64 KiB | 64 | 1.20M (843k–1.27M) | 706k (430k–924k) | 1.70 | 22 | 41 |
+| 512 KiB | 1 | 21,188 (19,780–22,736) | 20,723 (15,505–25,155) | 1.02 | 76 | 81 |
+| 512 KiB | 4 | 83,525 (68,046–86,940) | 69,043 (54,306–70,634) | 1.21 | 80 | 94 |
+| 512 KiB | 16 | 56,922 (51,167–59,683) | 51,330 (36,908–54,386) | 1.11 | 12,095 | 12,117 |
+| 512 KiB | 64 | 83,385 (65,784–105k) | 65,934 (47,848–103k) | 1.26 | 12,180 | 17,914 |
 
 
 ## What changed
 
+Since revision `a6c7374`, whose `put` stayed near 4,500 writes/s at 4 KiB for any
+number of threads:
+
 * Writes of different keys write their extents in parallel. They then share a
   data sync and a log sync. The old engine held one lock across both syncs, so it
   never exceeded one write at a time and starved some callers for a second.
+* The log is [overwritten in reserved space](#reserved-log-space), so a sync has no
+  new file length to store.
 * A hardware CRC32C with wide carry-less multiplication, buffers without a zeroing
   pass, several read descriptors and a sharded lookup map account for the reads.
 
@@ -96,9 +103,6 @@ the same disk peaked at 2.3 GB/s, so no engine change can add much there.
 
 ## What favors the Rust engine here
 
-* The tables predate [log compaction](#metadata-log-compaction). Then the log only
-  grew, while RocksDB paid for compaction as it went. In the runs below compaction
-  made no write rate difference beyond the noise.
 * It stores less metadata per value: no client identity, access times or fragment
   checksums. Upstream also supports partial updates and appends in place.
 * Upstream stores 4 KiB values inline in RocksDB and is tuned for larger ones.
