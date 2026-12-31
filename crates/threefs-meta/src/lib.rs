@@ -1,26 +1,30 @@
-//! Stateless POSIX metadata service backed by `TransactionalKv` for `3fsrs`.
+//! POSIX metadata service of `3fsrs`.
 //!
-//! Planned Phase 5 responsibilities (referencing `src/meta`, `src/fdb`, and
-//! `src/meta_cache_directory` in upstream `vnext`):
-//! - transactional KV trait (in-memory MVCC, local durable store, optional FDB);
-//! - POSIX inodes, dentries, atomic rename, hardlinks, symlinks, ACLs, `iflags`;
-//! - striping (`ChainRange`, `ChainList`, `ProgressiveStripeLayout`);
-//! - `FileSession` tracking, `LazyEof`, directory GC, and meta cache directory.
+//! - [`TransactionalKv`] is the store that the service needs: ordered keys and
+//!   serializable transactions.
+//! - [`PartitionedKv`] implements it in this process, with an optional durable
+//!   log. It is not replicated, and all metadata has to fit in memory.
+//! - [`MetaStore`] implements inodes, directory entries, file sessions and
+//!   garbage collection as transactions. It keeps no state of its own.
+//! - [`MetaServer`] serves a store over TCP.
+//!
+//! The service trusts the identity in each request. Only let authenticated
+//! peers reach its port.
 
-use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
+mod kv;
+mod partitioned;
+mod server;
+mod store;
 
-/// Placeholder metadata daemon handle.
-#[derive(Debug)]
-pub struct MetaServer;
+pub use kv::{KeyValue, MAX_KEY, MAX_TRANSACTION, MAX_VALUE, Transaction, TransactionalKv};
+pub use partitioned::{LogOptions, PartitionedKv, PartitionedTransaction};
+pub use server::MetaServer;
+pub use store::{
+    ChainTables, Collected, FileStorage, FixedChains, MetaStore, NoStorage, StoreOptions,
+    SystemClock, WallClock,
+};
 
-impl MetaServer {
-    /// Starts a stateless metadata daemon (explicitly unimplemented until Phase 5).
-    pub fn start() -> Result<Self> {
-        Err(ThreeFsError::unimplemented(
-            "threefs_meta::MetaServer::start",
-        ))
-    }
-}
+use threefs_core::{ImplementationState, SubsystemInfo};
 
 /// Returns subsystem metadata for `threefs-meta`.
 #[must_use]
@@ -29,18 +33,6 @@ pub const fn subsystem_info() -> SubsystemInfo {
         crate_name: "threefs-meta",
         upstream_path: "src/meta, src/fdb, src/kv, src/meta_cache_directory",
         target_phase: "Phase 5",
-        state: ImplementationState::BootstrapStub,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use threefs_core::StatusCode;
-
-    #[test]
-    fn start_is_explicitly_unimplemented() {
-        let err = MetaServer::start().unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
+        state: ImplementationState::Partial,
     }
 }

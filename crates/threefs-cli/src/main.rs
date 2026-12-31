@@ -34,7 +34,7 @@ COMMANDS:
     status       Print pinned upstream reference and honest subsystem readiness
     mgmtd        Manage local routing snapshots (see threefs mgmtd --help)
     storage      Operate three local replicas (see threefs storage --help)
-    meta         [unimplemented] Run a stateless POSIX metadata server (Phase 5)
+    meta         [partial] Serve file system metadata, not yet connected to storage
     ec-worker    [unimplemented] Run the CR-to-EC background worker (Phase 7)
     gc-worker    [unimplemented] Run the three-phase chain GC worker (Phase 7)
     fuse         [unimplemented] Mount a Linux FUSE / USRBIO client (Phase 8)

@@ -73,6 +73,12 @@ impl Body for ChainSelection {
     }
 }
 
+/// Default for new file systems.
+pub const DEFAULT_CHUNK: u32 = 512 << 10;
+/// The largest value that a storage target can hold together with its retry
+/// receipts. `threefs_storage::MAX_VALUE` has to stay at or above it.
+pub const MAX_CHUNK: u32 = (1 << 20) - (16 << 10);
+
 message! {
     /// `progressive_quota` and `progressive_growth` are both zero for a plain
     /// round robin over the full stripe.
@@ -115,8 +121,8 @@ impl Layout {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.chunk_size == 0 || self.chunk_size > 64 << 20 {
-            return Err(bad("chunk size must be 1 byte to 64 MiB"));
+        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK {
+            return Err(bad("chunk size must be 1 byte to 1 MiB less 16 KiB"));
         }
         if !(1..=MAX_STRIPE).contains(&self.stripe_size) {
             return Err(bad("unsupported stripe size"));
@@ -362,6 +368,7 @@ mod tests {
             changed.validate().unwrap_err();
         };
         with(|l| l.chunk_size = 0);
+        with(|l| l.chunk_size = MAX_CHUNK + 1);
         with(|l| l.stripe_size = 0);
         with(|l| l.stripe_size = MAX_STRIPE + 1);
         with(|l| l.table = ChainTableId(0));

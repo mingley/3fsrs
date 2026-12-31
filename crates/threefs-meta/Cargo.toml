@@ -10,7 +10,11 @@ publish.workspace = true
 description = "Stateless POSIX metadata service backed by a transactional KV abstraction for 3fsrs"
 
 [dependencies]
+bytes.workspace = true
 threefs-core.workspace = true
+threefs-net.workspace = true
+threefs-proto.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

@@ -14,7 +14,9 @@ use super::wire::{self, Body};
 use crate::{MessagePacket, ServiceId, invalid};
 
 mod layout;
-pub use layout::{ChainRef, ChainSelection, Layout, MAX_STRIPE, StripeMap};
+pub use layout::{
+    ChainRef, ChainSelection, DEFAULT_CHUNK, Layout, MAX_CHUNK, MAX_STRIPE, StripeMap,
+};
 
 /// Version byte of a stored inode or directory entry.
 pub const SCHEMA: u8 = 1;
