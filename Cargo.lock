@@ -556,6 +556,7 @@ dependencies = [
  "threefs-core",
  "threefs-ec",
  "threefs-meta",
+ "threefs-mgmtd",
  "threefs-net",
  "threefs-proto",
  "threefs-storage",

@@ -244,7 +244,7 @@ fn shows(found: &Content, op: &Mutation) -> bool {
             let part = found.get(*offset as usize..);
             part.is_some_and(|part| part.starts_with(data))
         }
-        (Content::Data(found), Mutation::Truncate(len)) => found.len() == *len as usize,
+        (Content::Data(found), Mutation::Resize(len)) => found.len() == *len as usize,
         (Content::Absent, Mutation::Remove) => true,
         _ => false,
     }
@@ -274,8 +274,7 @@ impl<B: Coordinators> ChainStore<B> {
         self.0.chains()
     }
 
-    /// An update of whatever is there. Fails with `NotFound` where the
-    /// mutation needs an existing chunk.
+    /// An update of whatever is there. Removing nothing fails with `NotFound`.
     async fn edit(&self, chain: ChainId, id: &ChunkId, op: Mutation) -> Result<()> {
         if B::DELAYED {
             return self.edit_version(chain, id, op).await;
@@ -318,10 +317,10 @@ impl<B: Coordinators> ChainStore<B> {
                         return Ok(());
                     }
                     match (&found.content, &op) {
-                        (Content::Absent, Mutation::Remove | Mutation::Truncate(_)) => {
+                        (Content::Absent, Mutation::Remove) => {
                             return Err(ThreeFsError::new(StatusCode::NotFound, "chunk not found"));
                         }
-                        (Content::Sealed(_), Mutation::Write { .. } | Mutation::Truncate(_)) => {
+                        (Content::Sealed(_), Mutation::Write { .. } | Mutation::Resize(_)) => {
                             self.0.replicate(chain, id).await?
                         }
                         _ => found.version,
@@ -697,21 +696,7 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
     }
 
     async fn resize(&self, chain: ChainId, id: ChunkId, len: u32) -> Result<()> {
-        loop {
-            match self.edit(chain, &id, Mutation::Truncate(len)).await {
-                Err(error) if error.code() == StatusCode::NotFound => {}
-                result => return result,
-            }
-            let zeros = Mutation::Put(vec![0; len as usize].into());
-            match self
-                .guarded(chain, id.clone(), Expect::Absent, zeros)
-                .await?
-            {
-                Decision::Applied(_) => return Ok(()),
-                // Someone created it meanwhile, possibly an earlier attempt.
-                Decision::Conflict => {}
-            }
-        }
+        self.edit(chain, &id, Mutation::Resize(len)).await
     }
 
     async fn discard(&self, chain: ChainId, id: ChunkId) -> Result<()> {
@@ -721,7 +706,6 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
         }
     }
 
-    /// Lists the whole prefix, because storage has no reverse listing yet.
     async fn last(&self, chain: ChainId, prefix: Vec<u8>) -> Result<Option<(ChunkId, u32)>> {
         let mut query = ListQuery {
             prefix: prefix.into(),

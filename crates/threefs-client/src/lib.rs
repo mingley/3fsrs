@@ -9,20 +9,24 @@
 //! They run on any [`ChunkStore`], files on any [`FileStore`].
 
 pub mod blobkv;
+mod cluster;
 mod codec;
 pub mod fs;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 pub mod fuse;
 pub mod kvcache;
+mod networked;
 mod placement;
 mod replicated;
 mod stamp;
 mod store;
 
 pub use blobkv::{BlobKvClient, BlobKvConfig};
+pub use cluster::{Cluster, ClusterConfig};
 pub use codec::{Attrs, MAX_ATTRS};
 pub use fs::{File, FsClient, FsConfig, OpenOptions};
 pub use kvcache::{KvCacheClient, KvCacheConfig};
+pub use networked::{NetworkStore, Servers};
 pub use placement::{MAX_WIDTH, Placement, Spread};
 pub use replicated::{ChainStore, Coordinators, Failed, InProcess, Replicas, ReplicatedStore};
 pub use stamp::{Stamp, WallClock, system_clock};

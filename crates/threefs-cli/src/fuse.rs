@@ -27,12 +27,12 @@ mod mounted {
     use threefs_core::Result;
     use tokio::signal::unix::{SignalKind, signal};
 
-    use crate::local::{self, invalid};
+    use crate::local::{self, Place, invalid};
 
     const USAGE: &str = "\
 Usage: threefs fuse DIR MOUNTPOINT [OPTION ...]
 
-Mount the files of a local cluster on an existing directory. Runs until the
+Mount the files of a cluster on an existing directory. Runs until the
 directory is unmounted, or until it receives SIGINT or SIGTERM. Needs root.
 
   --read-only        Refuse all changes
@@ -74,24 +74,40 @@ directory is unmounted, or until it receives SIGINT or SIGTERM. Needs root.
         };
         let options = parse(options)?;
         local::run(async {
-            let (meta, store, tables) = local::files(dir).await?;
-            let fs = FsClient::start(meta.clone(), store, tables, FsConfig::default()).await?;
-            let mut mount = Mount::new(fs, Path::new(path), options)?;
+            let config = FsConfig::default();
+            let path = Path::new(path);
+            let mut collector = None;
+            let mut mount = match local::place(dir).await? {
+                Place::Local(dir) => {
+                    let (meta, store, tables) = local::files(dir).await?;
+                    let fs = FsClient::start(meta.clone(), store, tables, config).await?;
+                    let mount = Mount::new(fs, path, options)?;
+                    collector = Some(tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(COLLECT).await;
+                            if let Err(error) = meta.collect().await {
+                                eprintln!("collecting removed files: {error}");
+                            }
+                        }
+                    }));
+                    mount
+                }
+                // The metadata servers of a cluster collect by themselves.
+                Place::Cluster(cluster) => {
+                    let store = cluster.store().clone();
+                    let tables = cluster.tables().clone();
+                    let fs = FsClient::start(cluster.metadata(), store, tables, config).await?;
+                    Mount::new(fs, path, options)?
+                }
+            };
             writeln!(out, "mounted on {}", mount.path().display())?;
             out.flush()?;
-            let collector = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(COLLECT).await;
-                    if let Err(error) = meta.collect().await {
-                        eprintln!("collecting removed files: {error}");
-                    }
-                }
-            });
+            let stop_collecting = || collector.iter().for_each(|task| task.abort());
             let mut stop = signal(SignalKind::terminate())?;
             loop {
                 tokio::select! {
                     done = mount.wait() => {
-                        collector.abort();
+                        stop_collecting();
                         return done;
                     }
                     _ = tokio::signal::ctrl_c() => {}
@@ -100,7 +116,7 @@ directory is unmounted, or until it receives SIGINT or SIGTERM. Needs root.
                 if let Err(error) = mount.unmount().await {
                     eprintln!("still mounted: {error}");
                 } else {
-                    collector.abort();
+                    stop_collecting();
                     return Ok(());
                 }
             }

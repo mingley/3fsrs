@@ -7,7 +7,9 @@
 //! spans chunks is not, as in the reference implementation.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use threefs_core::{
@@ -17,6 +19,7 @@ use threefs_proto::services::{
     ChainRef, Inode, Layout, StripeMap, file_chunk_id, parse_file_chunk_id,
 };
 use threefs_storage::{MAX_VALUE, ReadRange};
+use tokio::sync::Notify;
 
 use super::combine::Combiner;
 use crate::codec::{corrupt, invalid};
@@ -29,16 +32,56 @@ type Tables = BTreeMap<(ChainTableId, ChainTableVersion), Vec<ChainId>>;
 /// Chain tables from the cluster's routing information. Clones share them, so
 /// a new version reaches every client that was built from this value.
 #[derive(Debug, Clone, Default)]
-pub struct ChainTables(Arc<RwLock<Tables>>);
+pub struct ChainTables(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    tables: RwLock<Tables>,
+    /// Asks the task that keeps the tables current, if there is one.
+    wanted: Arc<Notify>,
+    followed: AtomicBool,
+}
+
+/// How long to wait for a table version that is not known yet.
+const TABLE_WAIT: Duration = Duration::from_secs(10);
+
+pub(crate) struct WeakTables(Weak<Shared>);
+
+impl WeakTables {
+    pub fn upgrade(&self) -> Option<ChainTables> {
+        self.0.upgrade().map(ChainTables)
+    }
+}
 
 impl ChainTables {
     pub fn insert(&self, id: ChainTableId, version: ChainTableVersion, chains: Vec<ChainId>) {
-        let mut tables = self.0.write().expect("chain table lock");
+        let mut tables = self.0.tables.write().expect("chain table lock");
         tables.insert((id, version), chains);
     }
 
+    /// The chains of the newest known version of a table.
+    #[must_use]
+    pub fn newest(&self, id: ChainTableId) -> Option<Vec<ChainId>> {
+        let tables = self.0.tables.read().expect("chain table lock");
+        let all = (id, ChainTableVersion(0))..=(id, ChainTableVersion(u32::MAX));
+        tables
+            .range(all)
+            .next_back()
+            .map(|(_, chains)| chains.clone())
+    }
+
+    /// The caller promises to fetch new tables whenever this is notified.
+    pub(crate) fn follower(&self) -> Arc<Notify> {
+        self.0.followed.store(true, Ordering::Relaxed);
+        Arc::clone(&self.0.wanted)
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakTables {
+        WeakTables(Arc::downgrade(&self.0))
+    }
+
     pub fn resolve(&self, at: ChainRef) -> Result<ChainId> {
-        let tables = self.0.read().expect("chain table lock");
+        let tables = self.0.tables.read().expect("chain table lock");
         tables
             .get(&(at.table, at.table_version))
             .and_then(|chains| Some(chains[at.position(chains.len())?]))
@@ -80,6 +123,25 @@ struct Piece {
 }
 
 impl FileData {
+    /// Like [`Self::new`], but waits for a chain table that the managers may
+    /// have published a moment ago.
+    pub async fn resolve(inode: &Inode, tables: &ChainTables) -> Result<Self> {
+        let end = Instant::now() + TABLE_WAIT;
+        loop {
+            match Self::new(inode, tables) {
+                Err(error)
+                    if error.code() == StatusCode::VersionMismatch
+                        && tables.0.followed.load(Ordering::Relaxed)
+                        && Instant::now() < end =>
+                {
+                    tables.0.wanted.notify_one();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub fn new(inode: &Inode, tables: &ChainTables) -> Result<Self> {
         let layout = &inode.file()?.layout;
         if layout.chunk_size as usize > MAX_VALUE {

@@ -130,14 +130,14 @@ fn now() -> i64 {
 }
 
 impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
-    pub(super) fn new(
+    pub(super) async fn new(
         fs: FsClient<M, S>,
         user: UserInfo,
         access: Access,
         session: Option<u128>,
         inode: Inode,
     ) -> Result<Self> {
-        let data = match FileData::new(&inode, &fs.0.tables) {
+        let data = match FileData::resolve(&inode, &fs.0.tables).await {
             Ok(data) => data,
             Err(error) => {
                 fs.abandon(&inode, session);

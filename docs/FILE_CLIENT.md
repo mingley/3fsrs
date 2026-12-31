@@ -36,6 +36,22 @@ the end of the file makes one, because only the current length tells them
 apart. Writes make none until a sync. `sync_lazy` lets the service skip the
 durable update while the file grows within its last chunk.
 
+## Running clusters
+
+`threefs_client::Cluster::connect` takes the addresses of the managers. It finds
+the storage servers, the chain tables and the primary metadata server from
+there, and follows them when they change. The commands `fs`, `fuse`, `kvcache`
+and `blobkv` accept `cluster:ADDR[,ADDR ...]` in place of a local directory. They
+take their [certificate](SECURITY.md) from `THREEFS_CERTIFICATE_DIR`.
+
+In a trial on one machine with three managers, three storage servers and three
+metadata servers as separate processes, a 200 MB copy into a mount was correct
+although the head of the chain was killed during it. The copy took 10.5 s
+instead of 2.0 s, because a lost server's lease has to end first. After the
+primary metadata server was killed, the next write returned after 2.0 s. The
+storage servers had slots of 1 MiB for this. With the 64 KiB that `threefs
+storage run` uses at the moment, chunks over about 64 KiB are refused.
+
 ## Updates over a network
 
 A reply can get lost, and the request can still arrive later. Storage could
@@ -56,12 +72,11 @@ that write the same bytes at the same time.
 
 ## Limits
 
-- `ReplicatedStore` keeps data on three-way replicated chains, but only on
-  chains that run in the client's own process. The logic for updates over a
-  network is there and tested with simulated losses and delays. The connection
-  to storage servers is not.
-- An exact length costs a listing of all chunks of the file until storage can
-  list backwards. Free space is not reported for replicated chains.
+- The metadata servers do not reach chunk storage yet. Until they do, the data
+  of removed files stays, and a file whose writer vanished without closing it
+  cannot settle its length.
+- Free space is not reported for replicated chains, so `df` fails.
+- No speed over a network was measured.
 - Access times are not updated by reads.
 - A cancelled `open` with write access, or one whose outcome stays unknown for
   60 s, can leave a session until the client stops. It delays the removal of an

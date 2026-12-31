@@ -1,23 +1,32 @@
-//! A simulated bad network between the client and the coordinator of a chain:
-//! updates that arrive late, more than once or never.
+//! Clients and chains with a network in between: updates that arrive late or
+//! more than once, and storage servers that fail during the work.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use threefs_client::fs::{ChainTables, StoredFiles};
+use threefs_client::kvcache::{BlobKey, ReadBlob, WriteBlob};
 use threefs_client::{
-    ChainStore, ChunkStore, Coordinators, Decision, Expect, Failed, FileStore, MemoryStore,
+    ChainStore, ChunkStore, Coordinators, Decision, Expect, Failed, FileStore, FsClient, FsConfig,
+    KvCacheClient, KvCacheConfig, MemoryStore, NetworkStore, OpenOptions, Placement, Spread,
 };
-use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_core::{
+    ChainId, ChainTableId, ChainTableVersion, ChunkId, ChunkVer, ClientId, Gid, NodeId, Result,
+    StatusCode, ThreeFsError, Uid, UserInfo,
+};
+use threefs_meta::{FixedChains, LogOptions, MetaStore, PartitionedKv, StoreOptions, SystemClock};
+use threefs_proto::services::{Access, Layout, PathAt};
 use threefs_storage::{
-    Content, EntryState, Guard, ListEntry, ListPage, ListQuery, Mutation, ReadRange,
-    Versioned as Stored,
+    ClientConfig, Content, EntryState, Guard, ListEntry, ListPage, ListQuery, Mutation, ReadRange,
+    StorageClient, Versioned as Stored,
 };
 
+#[path = "../../threefs-storage/tests/cluster/mod.rs"]
+mod cluster;
 mod support;
+use cluster::{CHAIN, Cluster, Manager};
 use support::Rng;
-
-const CHAIN: ChainId = ChainId(1);
 
 fn pattern(len: usize, seed: u64) -> Bytes {
     let mut rng = Rng(seed);
@@ -74,9 +83,8 @@ impl Late {
                 data[offset..offset + part.len()].copy_from_slice(&part);
                 Some(data.into())
             }
-            Mutation::Truncate(len) => {
-                let missing = || ThreeFsError::new(StatusCode::NotFound, "absent");
-                let mut data = data.ok_or_else(missing)?.to_vec();
+            Mutation::Resize(len) => {
+                let mut data = data.unwrap_or_default().to_vec();
                 data.resize(len as usize, 0);
                 Some(data.into())
             }
@@ -145,6 +153,7 @@ impl Coordinators for Late {
                 state: EntryState::Live(data.as_ref()?.len() as u32),
             })
         });
+        assert!(!query.reverse, "not needed here");
         let entries: Vec<_> = rows
             .filter(|row| row.id.as_bytes().starts_with(&query.prefix))
             .filter(|row| query.after.as_ref().is_none_or(|after| row.id > *after))
@@ -280,4 +289,121 @@ async fn writers_of_one_chunk_keep_each_others_bytes() {
         }
         assert_eq!(get(&*store, &id).await.unwrap().data, expected);
     }
+}
+
+/// A client with connections of its own.
+fn connect(cluster: &Cluster) -> Arc<NetworkStore<Manager>> {
+    let config = ClientConfig {
+        attempt: Duration::from_secs(2),
+        connections: 1,
+        ..ClientConfig::default()
+    };
+    let client = StorageClient::new(Arc::clone(&cluster.manager), config).unwrap();
+    Arc::new(NetworkStore::new(Arc::new(client), Duration::from_secs(30)))
+}
+
+/// Files and cached blobs on storage servers that fail one after the other
+/// while clients write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_work_through_failing_servers() {
+    let mut c = Cluster::new("client", 3).await.unwrap();
+    let store = connect(&c);
+    let (table, version) = (ChainTableId(1), ChainTableVersion(1));
+    let tables = ChainTables::default();
+    tables.insert(table, version, vec![CHAIN]);
+    let meta = MetaStore::open(
+        PartitionedKv::open(&c.root.join("meta"), 8, LogOptions::default()).unwrap(),
+        // The metadata service has a connection of its own.
+        StoredFiles::new(connect(&c), tables.clone(), 4),
+        FixedChains {
+            table,
+            version,
+            chains: 1,
+        },
+        SystemClock,
+        Layout::template(table, 2048, 1),
+        StoreOptions::default(),
+    );
+    let meta = meta.await.unwrap();
+    let fs = FsClient::start(meta, store.clone(), tables, FsConfig::default());
+    let fs = fs.await.unwrap();
+    let user = UserInfo {
+        uid: Uid(0),
+        gid: Gid(0),
+        groups: vec![],
+    };
+    let placement = Placement::new(vec![CHAIN], 1, Spread::Key).unwrap();
+    let config = KvCacheConfig::new("models", placement);
+    let cache = KvCacheClient::new(store.clone(), ClientId(7), config).unwrap();
+    let cache = Arc::new(cache);
+
+    let mut work = tokio::task::JoinSet::new();
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for task in 0..6_u64 {
+        let (fs, user, cache) = (fs.clone(), user.clone(), cache.clone());
+        let (done, stop) = (done.clone(), stop.clone());
+        work.spawn(async move {
+            use std::sync::atomic::Ordering;
+            let path = || PathAt::root(format!("file-{task}"));
+            let options = OpenOptions::new(Access::ReadWrite).create(0o600);
+            let file = fs.open(&user, path(), options).await.unwrap();
+            let mut model = Vec::new();
+            let mut rng = Rng(task);
+            let mut blobs = 0;
+            while !stop.load(Ordering::Relaxed) || blobs < 20 {
+                let at = rng.below(9000) as usize;
+                let data = pattern(1 + rng.below(3000) as usize, rng.next());
+                model.resize(model.len().max(at + data.len()), 0);
+                model[at..at + data.len()].copy_from_slice(&data);
+                file.write_at(at as u64, data).await.unwrap();
+                if blobs % 7 == 6 {
+                    let len = rng.below(9000) as usize;
+                    model.resize(len, 0);
+                    file.truncate(len as u64).await.unwrap();
+                }
+                let key = BlobKey::root(format!("{task}-{blobs}").into_bytes());
+                let write = WriteBlob::new(key, pattern(1500, blobs));
+                cache.write(&[write]).await.remove(0).unwrap();
+                blobs += 1;
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+            file.close().await.unwrap();
+            let file = fs.open(&user, path(), OpenOptions::new(Access::Read)).await;
+            let found = file.unwrap().read_at(0, 1 << 20).await.unwrap();
+            assert_eq!(found, model, "task {task}");
+            for blob in 0..blobs {
+                let read = ReadBlob {
+                    key: BlobKey::root(format!("{task}-{blob}").into_bytes()),
+                    len_hint: 1500,
+                };
+                let found = cache.read(&[read]).await.remove(0).unwrap().unwrap();
+                assert_eq!(found.data, pattern(1500, blob));
+            }
+        });
+    }
+    let progress = async |more: usize| {
+        let target = done.load(std::sync::atomic::Ordering::Relaxed) + more;
+        while done.load(std::sync::atomic::Ordering::Relaxed) < target {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    // Every server fails once, each time the current head.
+    for _ in 0..3 {
+        progress(30).await;
+        let head = c.serving()[0];
+        c.kill(head);
+        assert_eq!(c.expire().await, [NodeId(head)]);
+        c.settle().await;
+        progress(30).await;
+        c.start(head).await.unwrap();
+        c.settle().await;
+        assert_eq!(c.serving().len(), 3);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    while let Some(result) = work.join_next().await {
+        result.unwrap();
+    }
+    let prefix = Vec::new();
+    assert!(store.last(CHAIN, prefix).await.unwrap().is_some());
 }

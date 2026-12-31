@@ -1,12 +1,12 @@
-//! KVCache commands on a local cluster.
+//! KVCache commands.
 
 use std::io::Write;
 
 use threefs_client::kvcache::{BlobKey, BlobMeta, ReadBlob, WriteBlob, Written};
-use threefs_client::{KvCacheClient, KvCacheConfig, Placement, Spread};
+use threefs_client::{ChunkStore, KvCacheClient, KvCacheConfig, Placement, Spread};
 use threefs_core::{Result, StatusCode, ThreeFsError};
 
-use crate::local::{self, Chains, invalid};
+use crate::local::{self, Chains, Place, Space, invalid};
 
 const USAGE: &str = "\
 Usage: threefs kvcache put DIR TABLE KEY [ROOT DEPTH] < file
@@ -24,9 +24,17 @@ const MAX_INPUT: usize = 1 << 30;
 const PAGE: usize = 256;
 
 pub fn client(store: Chains, table: &str) -> Result<KvCacheClient<Chains>> {
-    let placement = Placement::new(local::chain_ids(), local::CHAINS as usize, Spread::Key)?;
-    let config = KvCacheConfig::new(table, placement);
-    KvCacheClient::new(store, local::client_id(), config)
+    open(Space::local(store), table)
+}
+
+fn open<S: ChunkStore>(space: Space<S>, table: &str) -> Result<KvCacheClient<S>> {
+    let count = space.chains.len();
+    let placement = Placement::new(space.chains, count, Spread::Key)?;
+    KvCacheClient::new(
+        space.store,
+        space.client,
+        KvCacheConfig::new(table, placement),
+    )
 }
 
 fn describe(out: &mut impl Write, key: &BlobKey, meta: &BlobMeta) -> Result<()> {
@@ -43,7 +51,7 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
         return local::help(out, USAGE);
     }
     let args = local::strings(args);
-    let (op, dir, table, key) = match args[..] {
+    let (op, name, table, key) = match args[..] {
         [op @ ("ls" | "collect"), dir, table] => (op, dir, table, None),
         [op @ ("put" | "get" | "stat" | "rm"), dir, table, key] => {
             let key = BlobKey::root(key.as_bytes().to_vec());
@@ -64,67 +72,84 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
         _ => return Err(invalid(USAGE)),
     };
     local::run(async {
-        let cache = client(local::chains(dir).await?, table)?;
-        let Some(key) = key else {
-            let mut failures = Vec::new();
-            for chain in local::chain_ids() {
-                let mut after = None;
-                loop {
-                    let next = if op == "ls" {
-                        let page = cache.list(chain, after, PAGE).await?;
-                        for blob in &page.items {
-                            describe(out, &blob.key, &blob.meta)?;
-                        }
-                        failures.extend(page.failures);
-                        page.next
-                    } else {
-                        let page = cache.collect(chain, after, PAGE).await?;
-                        writeln!(out, "chain {}: {} removed", chain.get(), page.removed)?;
-                        failures.extend(page.failures);
-                        page.next
-                    };
-                    if next.is_none() {
-                        break;
+        match local::place(name).await? {
+            Place::Local(dir) => {
+                let space = Space::local(local::chains(dir).await?);
+                work(space, op, table, key, out).await
+            }
+            Place::Cluster(cluster) => work(Space::cluster(&cluster)?, op, table, key, out).await,
+        }
+    })
+}
+
+async fn work<S: ChunkStore>(
+    space: Space<S>,
+    op: &str,
+    table: &str,
+    key: Option<BlobKey>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let chains = space.chains.clone();
+    let cache = open(space, table)?;
+    let Some(key) = key else {
+        let mut failures = Vec::new();
+        for chain in chains {
+            let mut after = None;
+            loop {
+                let next = if op == "ls" {
+                    let page = cache.list(chain, after, PAGE).await?;
+                    for blob in &page.items {
+                        describe(out, &blob.key, &blob.meta)?;
                     }
-                    after = next;
+                    failures.extend(page.failures);
+                    page.next
+                } else {
+                    let page = cache.collect(chain, after, PAGE).await?;
+                    writeln!(out, "chain {}: {} removed", chain.get(), page.removed)?;
+                    failures.extend(page.failures);
+                    page.next
+                };
+                if next.is_none() {
+                    break;
                 }
-            }
-            return match failures.first() {
-                Some((_, error)) => Err(ThreeFsError::new(
-                    error.code(),
-                    format!("{} unreadable chunks, first: {error}", failures.len()),
-                )),
-                None => Ok(()),
-            };
-        };
-        match op {
-            "put" => {
-                let write = WriteBlob::new(key, local::input(MAX_INPUT)?);
-                match cache.write(&[write]).await.remove(0)? {
-                    Written::Stored(_) => writeln!(out, "stored")?,
-                    Written::Present => writeln!(out, "already present")?,
-                }
-            }
-            "get" => {
-                let read = ReadBlob { key, len_hint: 0 };
-                let blob = cache.read(&[read]).await.remove(0)?.ok_or_else(missing)?;
-                out.write_all(&blob.data)?;
-                out.flush()?;
-            }
-            "stat" => {
-                let found = cache.stat(std::slice::from_ref(&key)).await.remove(0)?;
-                describe(out, &key, &found.ok_or_else(missing)?)?;
-            }
-            _ => {
-                cache
-                    .remove(std::slice::from_ref(&key))
-                    .await
-                    .remove(0)?
-                    .ok_or_else(missing)?;
+                after = next;
             }
         }
-        Ok(())
-    })
+        return match failures.first() {
+            Some((_, error)) => Err(ThreeFsError::new(
+                error.code(),
+                format!("{} unreadable chunks, first: {error}", failures.len()),
+            )),
+            None => Ok(()),
+        };
+    };
+    match op {
+        "put" => {
+            let write = WriteBlob::new(key, local::input(MAX_INPUT)?);
+            match cache.write(&[write]).await.remove(0)? {
+                Written::Stored(_) => writeln!(out, "stored")?,
+                Written::Present => writeln!(out, "already present")?,
+            }
+        }
+        "get" => {
+            let read = ReadBlob { key, len_hint: 0 };
+            let blob = cache.read(&[read]).await.remove(0)?.ok_or_else(missing)?;
+            out.write_all(&blob.data)?;
+            out.flush()?;
+        }
+        "stat" => {
+            let found = cache.stat(std::slice::from_ref(&key)).await.remove(0)?;
+            describe(out, &key, &found.ok_or_else(missing)?)?;
+        }
+        _ => {
+            cache
+                .remove(std::slice::from_ref(&key))
+                .await
+                .remove(0)?
+                .ok_or_else(missing)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

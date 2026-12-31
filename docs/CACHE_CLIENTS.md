@@ -5,12 +5,11 @@ need only single-key operations from storage: a whole-value replace guarded by
 absence or an exact version, a guarded remove, versioned range reads, and an
 ordered listing by prefix. The `ChunkStore` trait states that contract.
 
-**Status.** Two stores implement the trait. `MemoryStore` is volatile and local
+**Status.** Three stores implement the trait. `MemoryStore` is volatile and local
 to one process. `ReplicatedStore` runs on three-way replicated chains whose
-coordinators run in the client's process, such as `LocalChain`. It is one form
-of `ChainStore`, which can also repeat [updates over a
-network](FILE_CLIENT.md#updates-over-a-network) safely, but is not connected to
-storage servers yet. Nothing here has been benchmarked against DeepSeek 3FS.
+coordinators run in the client's process, such as `LocalChain`. `NetworkStore`
+reaches the storage servers of a [running cluster](FILE_CLIENT.md#running-clusters).
+Nothing here has been benchmarked against DeepSeek 3FS.
 
 ## What differs from upstream, and why
 

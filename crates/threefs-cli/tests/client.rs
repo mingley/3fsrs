@@ -1,0 +1,227 @@
+//! The client commands against a cluster of separate processes, one of whose
+//! storage servers gets killed.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+struct Site {
+    root: PathBuf,
+    /// Every process has a certificate.
+    certified: bool,
+    managers: String,
+    servers: Vec<Child>,
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        for server in &mut self.servers {
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn cli(certificate: Option<&str>, args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_threefs"))
+        .args(args)
+        .envs(certificate.map(|dir| ("THREEFS_CERTIFICATE_DIR", dir)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A command that fails early does not read its input.
+    let _ = child.stdin.take().unwrap().write_all(input);
+    child.wait_with_output().unwrap()
+}
+
+impl Site {
+    fn new(certified: bool) -> Self {
+        let name = format!("client-{certified}-{}", std::process::id());
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir(&root).unwrap();
+        let probes: Vec<_> = (0..8)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs: Vec<_> = probes
+            .iter()
+            .map(|probe| probe.local_addr().unwrap().to_string())
+            .collect();
+        drop(probes);
+        let mut site = Self {
+            root,
+            certified,
+            managers: addrs[0].clone(),
+            servers: Vec::new(),
+        };
+        if certified {
+            let authority = site.dir("authority");
+            site.eventually(None, &["auth", "create", &authority], b"");
+            let storage = (1..=3).map(|id| ("storage", id));
+            let rest = [("manager", 1), ("meta", 1), ("admin", 1), ("client", 1)];
+            for (role, id) in storage.chain(rest) {
+                let dir = site.dir(&format!("{role}-{id}"));
+                let issue = ["auth", "issue", &authority, role, &id.to_string(), &dir];
+                site.eventually(None, &issue, b"");
+            }
+        }
+        let managers = site.managers.clone();
+        let manager = site.dir("manager");
+        site.eventually(
+            None,
+            &[
+                "mgmtd",
+                "format",
+                &manager,
+                "77",
+                "1",
+                &format!("1={managers}"),
+            ],
+            b"",
+        );
+        site.serve("manager-1", &["mgmtd", "run", &manager, &managers]);
+        for id in 1..=3 {
+            let target = site.dir(&format!("target{id}"));
+            let id_text = id.to_string();
+            site.eventually(None, &["storage", "format", &target, "77", &id_text], b"");
+            let target = format!("{id}={target}");
+            let (client, peer) = (&addrs[2 * id - 1], &addrs[2 * id]);
+            let place = ["--client", client, "--peer", peer];
+            let run = ["storage", "run", &managers, "77", &id_text, &target];
+            site.serve(&format!("storage-{id}"), &[&run[..], &place].concat());
+        }
+        let admin = site.certificate("admin-1");
+        let send = ["mgmtd", "send", &managers];
+        site.eventually(
+            admin.as_deref(),
+            &send,
+            br#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#,
+        );
+        site.eventually(
+            admin.as_deref(),
+            &send,
+            br#"{"SetTable":{"id":1,"chains":[1]}}"#,
+        );
+        let metadata = format!("1={}", addrs[7]);
+        site.eventually(
+            admin.as_deref(),
+            &["meta", "format", &managers, &metadata],
+            b"",
+        );
+        let dir = site.dir("meta");
+        // Small chunks, so that a file has several.
+        site.serve(
+            "meta-1",
+            &[
+                "meta", "run", "1", &dir, &metadata, &managers, "1", "1", "32768",
+            ],
+        );
+        site
+    }
+
+    fn dir(&self, name: &str) -> String {
+        self.root.join(name).to_str().unwrap().to_owned()
+    }
+
+    fn certificate(&self, name: &str) -> Option<String> {
+        self.certified.then(|| self.dir(name))
+    }
+
+    /// Repeat a command that depends on servers that are still starting.
+    fn eventually(&self, certificate: Option<&str>, args: &[&str], input: &[u8]) {
+        let start = Instant::now();
+        loop {
+            let output = cli(certificate, args, input);
+            if output.status.success() {
+                return;
+            }
+            assert!(start.elapsed() < LIMIT, "{args:?}: {output:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Returns once the server reports that it listens.
+    fn serve(&mut self, certificate: &str, args: &[&str]) {
+        let certificate = self.certificate(certificate);
+        let start = Instant::now();
+        loop {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_threefs"))
+                .args(args)
+                .envs(
+                    certificate
+                        .iter()
+                        .map(|dir| ("THREEFS_CERTIFICATE_DIR", dir)),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            let output = child.stdout.take().unwrap();
+            BufReader::new(output).read_line(&mut line).unwrap();
+            if !line.is_empty() {
+                self.servers.push(child);
+                return;
+            }
+            assert!(!child.wait().unwrap().success());
+            assert!(start.elapsed() < LIMIT, "{args:?} never started");
+        }
+    }
+}
+
+#[test]
+fn client_commands_outlive_a_storage_server() {
+    outlive_a_storage_server(false);
+}
+
+#[test]
+fn client_commands_with_certificates_outlive_a_storage_server() {
+    outlive_a_storage_server(true);
+}
+
+fn outlive_a_storage_server(certified: bool) {
+    let mut site = Site::new(certified);
+    let certificate = site.certificate("client-1");
+    let cluster = format!("cluster:{}", site.managers);
+    let run = |args: &[&str], input: &[u8]| -> Vec<u8> {
+        let args = [&args[..2], &[&cluster], &args[2..]].concat();
+        let output = cli(certificate.as_deref(), &args, input);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output.stdout
+    };
+    let data: Vec<u8> = (0..300_000_u32).map(|i| ((i * 7) >> 3) as u8).collect();
+    run(&["fs", "mkdir", "a/b"], b"");
+    run(&["fs", "write", "a/b/f"], &data);
+    run(&["kvcache", "put", "t", "k"], b"cached");
+    run(&["blobkv", "put", "t", "k"], b"value");
+
+    // The head of the chain. The commands themselves have to outlast its lease.
+    let mut head = site.servers.remove(1);
+    head.kill().unwrap();
+    head.wait().unwrap();
+
+    assert_eq!(run(&["fs", "read", "a/b/f"], b""), data);
+    run(&["fs", "append", "a/b/f"], b"tail");
+    run(&["fs", "mv", "a/b/f", "g"], b"");
+    assert_eq!(
+        run(&["fs", "read", "g"], b""),
+        [&data[..], b"tail"].concat()
+    );
+    run(&["fs", "truncate", "g", "40000"], b"");
+    assert_eq!(run(&["fs", "read", "g"], b""), data[..40_000]);
+    assert_eq!(run(&["kvcache", "get", "t", "k"], b""), b"cached");
+    run(&["kvcache", "rm", "t", "k"], b"");
+    assert!(run(&["kvcache", "ls", "t"], b"").is_empty());
+    run(&["blobkv", "put", "t", "k"], b"newer");
+    assert_eq!(run(&["blobkv", "get", "t", "k"], b""), b"newer");
+
+    let refused = cli(certificate.as_deref(), &["fs", "gc", &cluster], b"");
+    assert!(!refused.status.success());
+}

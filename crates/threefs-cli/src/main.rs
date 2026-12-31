@@ -40,8 +40,8 @@ COMMANDS:
     meta         [partial] Serve file system metadata, not yet connected to storage
     ec-worker    Turn cold chunks into erasure-coded stripes (see threefs ec-worker --help)
     gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV locally
-    fuse         [partial] Mount a local cluster (see threefs fuse --help)
-    fs           [partial] Work with files of a local cluster (see threefs fs --help)
+    fuse         [partial] Mount a cluster (see threefs fuse --help)
+    fs           [partial] Work with files of a cluster (see threefs fs --help)
     kvcache      [partial] Work with cached blobs (see threefs kvcache --help)
     blobkv       [partial] Work with a key-value table (see threefs blobkv --help)
 

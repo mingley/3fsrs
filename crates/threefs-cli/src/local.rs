@@ -1,26 +1,82 @@
-//! A complete cluster of one process in one directory, for the client
-//! commands: replicated chains, metadata and nothing else.
+//! What the client commands work on: a complete cluster of one process in one
+//! directory, or a running cluster behind its managers.
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use threefs_client::ReplicatedStore;
 use threefs_client::fs::{ChainTables, StoredFiles};
+use threefs_client::{Cluster, ClusterConfig, NetworkStore, ReplicatedStore};
 use threefs_core::{
     ChainId, ChainTableId, ChainTableVersion, ClientId, Result, StatusCode, ThreeFsError,
 };
 use threefs_meta::{FixedChains, LogOptions, MetaStore, PartitionedKv, StoreOptions, SystemClock};
 use threefs_proto::services::{DEFAULT_CHUNK, Layout};
-use threefs_storage::LocalChain;
+use threefs_storage::{LocalChain, ManagedMembership};
 
 /// Appended to the usage of each command.
 pub const ABOUT: &str = "\
 DIR holds a whole cluster on this machine: four chains with three replicas
 each, and the metadata. The first use creates it. One process at a time can
-use a DIR.";
+use a DIR.
+
+In place of DIR, cluster:ADDR[,ADDR ...] names the managers of a running
+cluster. Cached blobs and tables then use the chains of chain table 1.";
+
+/// A place that the first argument of a command can name.
+pub enum Place<'a> {
+    Local(&'a str),
+    Cluster(Cluster),
+}
+
+/// Has to run on the runtime that does the work.
+pub async fn place(name: &str) -> Result<Place<'_>> {
+    let Some(managers) = name.strip_prefix("cluster:") else {
+        return Ok(Place::Local(name));
+    };
+    let managers: Vec<_> = managers.split(',').map(str::to_owned).collect();
+    if managers.iter().any(String::is_empty) {
+        return Err(invalid("expected cluster:ADDR[,ADDR ...]"));
+    }
+    let mut config = ClusterConfig::default();
+    config.storage.security = crate::auth::security()?;
+    let cluster = Cluster::connect(managers, config).await?;
+    Ok(Place::Cluster(cluster))
+}
+
+/// Storage for cached blobs and tables.
+pub struct Space<S> {
+    pub store: S,
+    pub chains: Vec<ChainId>,
+    pub client: ClientId,
+}
+
+impl Space<Chains> {
+    pub fn local(store: Chains) -> Self {
+        Self {
+            store,
+            chains: chain_ids(),
+            client: client_id(),
+        }
+    }
+}
+
+pub type Remote = Arc<NetworkStore<ManagedMembership>>;
+
+impl Space<Remote> {
+    pub fn cluster(cluster: &Cluster) -> Result<Self> {
+        // Random, because any number of processes can use a cluster.
+        let half = || u128::from(RandomState::new().build_hasher().finish());
+        Ok(Self {
+            store: Arc::clone(cluster.store()),
+            chains: cluster.chains(TABLE)?,
+            client: ClientId(half() << 64 | half()),
+        })
+    }
+}
 
 pub const CHAINS: u32 = 4;
 const TABLE: ChainTableId = ChainTableId(1);

@@ -26,12 +26,12 @@ impl<S: FileStore> StoredFiles<S> {
 
 impl<S: FileStore + 'static> FileStorage for StoredFiles<S> {
     async fn length(&self, file: &Inode) -> Result<u64> {
-        let data = FileData::new(file, &self.tables)?;
+        let data = FileData::resolve(file, &self.tables).await?;
         data.stored_length(&self.store, self.concurrency).await
     }
 
     async fn remove(&self, file: &Inode) -> Result<()> {
-        let data = FileData::new(file, &self.tables)?;
+        let data = FileData::resolve(file, &self.tables).await?;
         data.truncate(&self.store, self.concurrency, 0).await
     }
 

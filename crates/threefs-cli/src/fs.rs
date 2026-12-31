@@ -1,15 +1,15 @@
-//! File commands on a local cluster.
+//! File commands.
 
 use std::io::{Read, Write};
 
 use bytes::Bytes;
-use threefs_client::{FsClient, FsConfig, OpenOptions};
+use threefs_client::{FileStore, FsClient, FsConfig, OpenOptions};
 use threefs_core::{Gid, Result, Uid, UserInfo};
 use threefs_proto::services::{
-    Access, EntryKind, Inode, InodeData, PathAt, RemoveKind, RenameKind,
+    Access, EntryKind, Inode, InodeData, MetaService, PathAt, RemoveKind, RenameKind,
 };
 
-use crate::local::{self, Chains, Meta, invalid};
+use crate::local::{self, Place, invalid};
 
 const USAGE: &str = "\
 Usage: threefs fs ls DIR PATH
@@ -28,12 +28,10 @@ Usage: threefs fs ls DIR PATH
 Work on files as root. Mkdir also creates missing parents. Write replaces the
 file. Ln makes a symbolic link. Rm removes a file or an empty directory, rmtree
 everything below a path. Gc frees the data of removed files, five minutes after
-their removal at the earliest.";
+their removal at the earliest. Only a local cluster needs it.";
 
 /// Bytes moved by one read or write call.
 const STEP: usize = 4 << 20;
-
-type Fs = FsClient<Meta, Chains>;
 
 pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     if local::asks_for_help(args) {
@@ -53,87 +51,120 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
         return Err(invalid(USAGE));
     }
     local::run(async {
-        let (meta, store, tables) = local::files(args[1]).await?;
-        let fs = FsClient::start(meta.clone(), store, tables, FsConfig::default()).await?;
-        let user = UserInfo {
-            uid: Uid(0),
-            gid: Gid(0),
-            groups: Vec::new(),
-        };
-        let at = |path: &str| PathAt::root(path.to_owned());
-        match args[..] {
-            ["ls", _, path] => list(&fs, &user, path, out).await?,
-            ["stat", _, path] => {
-                let inode = fs.stat(&user, at(path), false).await?;
-                describe(out, &inode, path.as_bytes())?;
-            }
-            ["mkdir", _, path] => {
-                fs.make_directory(&user, at(path), 0o755, true, None)
-                    .await?;
-            }
-            ["read", _, path] => {
-                let options = OpenOptions::new(Access::Read);
-                let file = fs.open(&user, at(path), options).await?;
-                let mut offset = 0;
-                loop {
-                    let data = file.read_at(offset, STEP).await?;
-                    out.write_all(&data)?;
-                    offset += data.len() as u64;
-                    if data.len() < STEP {
-                        break;
-                    }
+        let config = FsConfig::default();
+        match local::place(args[1]).await? {
+            Place::Local(dir) => {
+                let (meta, store, tables) = local::files(dir).await?;
+                if args[0] == "gc" {
+                    let done = meta.collect().await?;
+                    writeln!(out, "{done:?}")?;
+                    return Ok(());
                 }
+                let fs = FsClient::start(meta, store, tables, config).await?;
+                work(&fs, &args, out).await
             }
-            [op @ ("write" | "append"), _, path] => {
-                let mut options = OpenOptions::new(Access::Write).create(0o644);
-                if op == "write" {
-                    options = options.truncate();
-                }
-                let file = fs.open(&user, at(path), options).await?;
-                let mut offset = file.length().await?;
-                loop {
-                    let mut data = Vec::with_capacity(STEP);
-                    let step = STEP as u64;
-                    std::io::stdin().lock().take(step).read_to_end(&mut data)?;
-                    let len = data.len();
-                    file.write_at(offset, Bytes::from(data)).await?;
-                    offset += len as u64;
-                    if len < STEP {
-                        break;
-                    }
-                }
-                file.close().await?;
-            }
-            ["truncate", _, path, length] => {
-                let length = length.parse().map_err(|_| invalid("invalid LENGTH"))?;
-                fs.truncate(&user, at(path), length).await?;
-            }
-            ["mv", _, from, to] => {
-                fs.rename(&user, at(from), at(to), RenameKind::Replace)
-                    .await?;
-            }
-            ["ln", _, target, path] => {
-                fs.make_symlink(&user, at(path), target.to_owned()).await?;
-            }
-            [op, _, path] => {
-                let kind = if op == "rmtree" {
-                    RemoveKind::Recursive
-                } else {
-                    RemoveKind::Any
-                };
-                fs.remove(&user, at(path), kind).await?;
-            }
-            _ => {
-                let done = meta.collect().await?;
-                writeln!(out, "{done:?}")?;
+            Place::Cluster(_) if args[0] == "gc" => Err(invalid(
+                "the metadata servers of a cluster do this themselves",
+            )),
+            Place::Cluster(cluster) => {
+                let store = cluster.store().clone();
+                let tables = cluster.tables().clone();
+                let fs = FsClient::start(cluster.metadata(), store, tables, config).await?;
+                work(&fs, &args, out).await
             }
         }
-        out.flush()?;
-        Ok(())
     })
 }
 
-async fn list(fs: &Fs, user: &UserInfo, path: &str, out: &mut impl Write) -> Result<()> {
+async fn work<M, S>(fs: &FsClient<M, S>, args: &[&str], out: &mut impl Write) -> Result<()>
+where
+    M: MetaService + Send + 'static,
+    S: FileStore + 'static,
+{
+    let user = UserInfo {
+        uid: Uid(0),
+        gid: Gid(0),
+        groups: Vec::new(),
+    };
+    let at = |path: &str| PathAt::root(path.to_owned());
+    match args[..] {
+        ["ls", _, path] => list(fs, &user, path, out).await?,
+        ["stat", _, path] => {
+            let inode = fs.stat(&user, at(path), false).await?;
+            describe(out, &inode, path.as_bytes())?;
+        }
+        ["mkdir", _, path] => {
+            fs.make_directory(&user, at(path), 0o755, true, None)
+                .await?;
+        }
+        ["read", _, path] => {
+            let options = OpenOptions::new(Access::Read);
+            let file = fs.open(&user, at(path), options).await?;
+            let mut offset = 0;
+            loop {
+                let data = file.read_at(offset, STEP).await?;
+                out.write_all(&data)?;
+                offset += data.len() as u64;
+                if data.len() < STEP {
+                    break;
+                }
+            }
+        }
+        [op @ ("write" | "append"), _, path] => {
+            let mut options = OpenOptions::new(Access::Write).create(0o644);
+            if op == "write" {
+                options = options.truncate();
+            }
+            let file = fs.open(&user, at(path), options).await?;
+            let mut offset = file.length().await?;
+            loop {
+                let mut data = Vec::with_capacity(STEP);
+                let step = STEP as u64;
+                std::io::stdin().lock().take(step).read_to_end(&mut data)?;
+                let len = data.len();
+                file.write_at(offset, Bytes::from(data)).await?;
+                offset += len as u64;
+                if len < STEP {
+                    break;
+                }
+            }
+            file.close().await?;
+        }
+        ["truncate", _, path, length] => {
+            let length = length.parse().map_err(|_| invalid("invalid LENGTH"))?;
+            fs.truncate(&user, at(path), length).await?;
+        }
+        ["mv", _, from, to] => {
+            fs.rename(&user, at(from), at(to), RenameKind::Replace)
+                .await?;
+        }
+        ["ln", _, target, path] => {
+            fs.make_symlink(&user, at(path), target.to_owned()).await?;
+        }
+        [op, _, path] => {
+            let kind = if op == "rmtree" {
+                RemoveKind::Recursive
+            } else {
+                RemoveKind::Any
+            };
+            fs.remove(&user, at(path), kind).await?;
+        }
+        _ => return Err(invalid(USAGE)),
+    }
+    out.flush()?;
+    Ok(())
+}
+
+async fn list<M, S>(
+    fs: &FsClient<M, S>,
+    user: &UserInfo,
+    path: &str,
+    out: &mut impl Write,
+) -> Result<()>
+where
+    M: MetaService + Send + 'static,
+    S: FileStore + 'static,
+{
     let mut after = Bytes::new();
     loop {
         let at = PathAt::root(path.to_owned());

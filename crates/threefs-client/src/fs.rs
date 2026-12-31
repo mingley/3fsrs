@@ -260,7 +260,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
         if let InodeData::File(file) = &inode.data
             && file.lazy_length
         {
-            let data = FileData::new(&inode, &self.0.tables)?;
+            let data = FileData::resolve(&inode, &self.0.tables).await?;
             let stored = data
                 .stored_length(&self.0.store, self.0.config.concurrency)
                 .await?;
@@ -316,7 +316,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
             };
             call!(self, open_file, request)?
         };
-        let file = File::new(self.clone(), user.clone(), access, session, opened.inode)?;
+        let file = File::new(self.clone(), user.clone(), access, session, opened.inode).await?;
         if opened.must_truncate {
             file.truncate(0).await?;
         }
