@@ -12,14 +12,12 @@ description = "CRAQ storage server, resync/verify workers, and QoS fair queuing 
 [dependencies]
 threefs-proto.workspace = true
 threefs-net.workspace = true
+threefs-mgmtd.workspace = true
 threefs-chunk.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 sha2 = "0.10"
 threefs-core.workspace = true
-
-[dev-dependencies]
-threefs-mgmtd.workspace = true
 
 [lints]
 workspace = true

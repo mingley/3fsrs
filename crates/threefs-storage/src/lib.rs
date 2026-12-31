@@ -12,6 +12,7 @@ mod gates;
 mod links;
 mod list;
 mod local;
+mod managed;
 mod membership;
 mod qos;
 mod reconfigure;
@@ -28,8 +29,9 @@ pub use chain::Chain;
 pub use dispatch::Dispatcher;
 pub use list::{EntryState, ListEntry, ListPage, ListQuery, MAX_LIST_ROWS};
 pub use local::LocalChain;
+pub use managed::ManagedMembership;
 pub use membership::{
-    ChainRoute, Claim, ClusterId, Grant, Member, Membership, Registration, Snapshot,
+    ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
 };
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;

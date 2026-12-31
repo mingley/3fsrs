@@ -27,15 +27,6 @@ fn code<T>(result: Result<T>) -> StatusCode {
     }
 }
 
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-    let _ = fs::remove_dir_all(to);
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_replica_serves_and_misdirected_requests_change_nothing() -> Result<()> {
     let c = Cluster::new("basic", 3).await?;

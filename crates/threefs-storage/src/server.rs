@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use threefs_chunk::EngineConfig;
@@ -31,7 +31,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::epoch::{Epoch, unavailable};
 use crate::links::Links;
-use crate::membership::{Claim, ClusterId, Lease, Membership, Registration, Snapshot};
+use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::target::Target;
 use crate::wire::Request;
 use crate::{Content, EntryState, Guard, ListQuery, Mutation, ReadRange, RequestId, value};
@@ -53,7 +53,8 @@ pub struct TargetPath {
 
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
-    pub cluster: ClusterId,
+    /// Must match the managers and the formatted targets.
+    pub cluster: u64,
     pub node: NodeId,
     /// Listening address of the client API.
     pub client: SocketAddr,
@@ -97,6 +98,8 @@ struct Host {
 struct Node<M> {
     config: StorageConfig,
     membership: Arc<M>,
+    /// Announced client and peer address.
+    addresses: OnceLock<(SocketAddr, SocketAddr)>,
     lease: Arc<Lease>,
     links: Arc<Links>,
     hosts: Vec<Arc<Host>>,
@@ -134,6 +137,19 @@ impl<M: Membership> Node<M> {
             .collect()
     }
 
+    fn registration(&self) -> Result<Registration> {
+        let (client, peer) = *self
+            .addresses
+            .get()
+            .ok_or_else(|| unavailable("not started"))?;
+        Ok(Registration {
+            node: self.config.node,
+            client,
+            peer,
+            claims: self.claims(),
+        })
+    }
+
     /// Renew the lease. Returns its duration.
     async fn heartbeat(&self) -> Result<Duration> {
         let _one = self.heartbeats.lock().await;
@@ -141,17 +157,28 @@ impl<M: Membership> Node<M> {
             return Err(stopping());
         }
         let sent = self.lease.now();
-        let grant = self
-            .membership
-            .heartbeat(self.config.node, self.claims())
-            .await?;
+        let beat = self.membership.heartbeat(self.config.node, self.claims());
+        let grant = match beat.await {
+            Err(error)
+                if matches!(
+                    error.code(),
+                    StatusCode::VersionMismatch | StatusCode::NotFound
+                ) =>
+            {
+                // Possibly only by a delayed copy of our own registration.
+                // If a different disk serves now, registering fails.
+                self.lease.revoke();
+                self.membership.register(self.registration()?).await?;
+                return Err(error);
+            }
+            result => result?,
+        };
         let known = self.routing.lock().unwrap().as_ref().map(|s| s.version);
         if known > Some(grant.routing) {
             return Err(stale("management service lost routing changes"));
         }
         if known < Some(grant.routing) {
             let next = self.membership.snapshot().await?;
-            next.validate()?;
             if next.cluster != self.config.cluster || next.version < grant.routing {
                 return Err(stale("routing snapshot of another cluster or time"));
             }
@@ -199,6 +226,12 @@ impl<M: Membership> Node<M> {
             self.retire(host).await;
             return Ok(true);
         };
+        route.validate()?;
+        if member.disabled {
+            self.retire(host).await;
+            self.give_up(host.id).await?;
+            return Ok(true);
+        }
         let current = host.current.lock().unwrap().clone();
         let current = current.filter(|e| e.core.chain == chain && e.version() == route.version);
         let epoch = match current {
@@ -212,6 +245,8 @@ impl<M: Membership> Node<M> {
                         .map_err(|_| {
                             ThreeFsError::new(StatusCode::Internal, "storage task aborted")
                         })??;
+                // The authority should soon know what this disk recorded.
+                self.wake.notify_one();
                 match member.state {
                     PublicTargetState::Serving | PublicTargetState::Syncing => {}
                     PublicTargetState::Waiting => return Ok(false),
@@ -330,6 +365,9 @@ impl<M: Membership> Node<M> {
         }
         let Some(epoch) = self.active.read().unwrap().get(&chain).cloned() else {
             let routing = self.routing.lock().unwrap().clone();
+            let latest = routing
+                .as_ref()
+                .and_then(|s| Some(s.chains.get(&chain)?.version));
             let hosted = routing.is_none_or(|s| {
                 let members = s.chains.get(&chain).map(|r| &r.members[..]);
                 members
@@ -341,6 +379,11 @@ impl<M: Membership> Node<M> {
                 self.wake.notify_one();
                 unavailable("target is not in service")
             } else {
+                // The caller may know a chain that is new to this server.
+                let known = version.is_none() || version <= latest;
+                if !known {
+                    self.wake.notify_one();
+                }
                 stale("chain is not hosted here, refresh routing")
             });
         };
@@ -599,7 +642,6 @@ pub struct StorageServer<M: Membership> {
     node: Arc<Node<M>>,
     client: Option<TcpServer>,
     peer: Option<TcpServer>,
-    addresses: (SocketAddr, SocketAddr),
     loops: Vec<JoinHandle<()>>,
 }
 
@@ -640,6 +682,7 @@ impl<M: Membership> StorageServer<M> {
             .collect();
         let node = Arc::new(Node {
             membership,
+            addresses: OnceLock::new(),
             lease: Arc::new(Lease::new(clock)),
             links: Arc::new(Links::new(config.node, config.peer_timeout)),
             hosts,
@@ -671,19 +714,12 @@ impl<M: Membership> StorageServer<M> {
             .config
             .advertise
             .unwrap_or((client.local_addr(), peer.local_addr()));
-        node.membership
-            .register(Registration {
-                node: node.config.node,
-                client: addresses.0,
-                peer: addresses.1,
-                claims: node.claims(),
-            })
-            .await?;
+        node.addresses.get_or_init(|| addresses);
+        node.membership.register(node.registration()?).await?;
         let mut server = Self {
             node,
             client: Some(client),
             peer: Some(peer),
-            addresses,
             loops: Vec::new(),
         };
         if server.node.config.background {
@@ -701,7 +737,7 @@ impl<M: Membership> StorageServer<M> {
     /// Announced client and peer addresses.
     #[must_use]
     pub fn addresses(&self) -> (SocketAddr, SocketAddr) {
-        self.addresses
+        *self.node.addresses.get().expect("set on start")
     }
 
     /// Renew the lease and stop serving any chain version that was replaced.

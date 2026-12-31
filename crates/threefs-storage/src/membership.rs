@@ -28,16 +28,14 @@ use threefs_core::{
 };
 use threefs_net::Clock;
 
-/// Distinguishes unrelated deployments that reuse the same small numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClusterId(pub [u8; 16]);
-
 /// One replica of a chain and where to reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub target: TargetId,
     pub node: NodeId,
     pub state: PublicTargetState,
+    /// The operator wants it out of service. Its server has to give it up.
+    pub disabled: bool,
     /// Serves the typed client API.
     pub client: SocketAddr,
     /// Serves replication. Expose it to other storage servers only.
@@ -66,7 +64,8 @@ impl ChainRoute {
             .find(|m| m.state == PublicTargetState::Syncing)
     }
 
-    fn validate(&self) -> Result<()> {
+    /// One unusable chain must not stop the others.
+    pub(crate) fn validate(&self) -> Result<()> {
         let distinct = |count| count == self.members.len();
         let serving = self.serving().count();
         if self.version.get() == 0
@@ -96,7 +95,7 @@ impl ChainRoute {
         {
             return Err(ThreeFsError::new(
                 StatusCode::InvalidArgument,
-                "unusable chain in routing snapshot",
+                "unusable chain in routing",
             ));
         }
         Ok(())
@@ -104,18 +103,15 @@ impl ChainRoute {
 }
 
 /// An immutable routing decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub cluster: ClusterId,
+    /// Distinguishes deployments that reuse the same small numbers.
+    pub cluster: u64,
     pub version: RoutingInfoVersion,
     pub chains: BTreeMap<ChainId, ChainRoute>,
 }
 
 impl Snapshot {
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.chains.values().try_for_each(ChainRoute::validate)
-    }
-
     pub(crate) fn find(&self, target: TargetId) -> Option<(ChainId, &ChainRoute, &Member)> {
         self.chains.iter().find_map(|(&id, route)| {
             let member = route.members.iter().find(|m| m.target == target)?;
@@ -148,18 +144,24 @@ pub struct Grant {
     pub routing: RoutingInfoVersion,
 }
 
+/// Where to learn the current routing. Every answer is at least as new as
+/// all that were given before the call.
+pub trait RouteSource: Send + Sync + 'static {
+    fn snapshot(&self) -> impl Future<Output = Result<Arc<Snapshot>>> + Send;
+}
+
 /// The management service as seen by a storage server. An error or a lost
 /// reply is always safe. The server stops serving when its lease runs out.
-pub trait Membership: Send + Sync + 'static {
+pub trait Membership: RouteSource {
     fn register(&self, node: Registration) -> impl Future<Output = Result<()>> + Send;
 
+    /// Fails with `VersionMismatch` or `NotFound` if the node has to register
+    /// again, because another process may have taken its place.
     fn heartbeat(
         &self,
         node: NodeId,
         claims: Vec<Claim>,
     ) -> impl Future<Output = Result<Grant>> + Send;
-
-    fn snapshot(&self) -> impl Future<Output = Result<Arc<Snapshot>>> + Send;
 
     /// Fails with `VersionMismatch` unless `version` is the current version of
     /// the chain. `Offline` gives up the right to serve and `UpToDate` ends a
@@ -196,6 +198,11 @@ impl Lease {
     pub fn extend(&self, sent: u64, micros: u64) {
         self.until
             .fetch_max(sent.saturating_add(micros), Ordering::SeqCst);
+    }
+
+    /// Another process may serve in place of this one.
+    pub fn revoke(&self) {
+        self.until.store(0, Ordering::SeqCst);
     }
 
     pub fn check(&self) -> Result<()> {

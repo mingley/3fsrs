@@ -22,11 +22,11 @@ use threefs_proto::services::{
     ChainEpoch, ChunkRange, ReadChunks, RpcRequest, UpdateTag, WriteChunk,
 };
 use threefs_storage::{
-    ChainRoute, Claim, ClusterId, Grant, Member, Membership, Registration, Snapshot, StorageConfig,
-    StorageServer, TargetPath, format_target,
+    ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
+    StorageConfig, StorageServer, TargetPath, format_target,
 };
 
-pub const CLUSTER: ClusterId = ClusterId(*b"storage failover");
+pub const CLUSTER: u64 = 7;
 pub const CHAIN: ChainId = ChainId(1);
 pub const LEASE: u64 = 1_000_000;
 /// The authority waits this much longer, in case clocks drift apart.
@@ -116,6 +116,7 @@ impl Manager {
                     target,
                     node: info.node,
                     state: info.public,
+                    disabled: info.disabled,
                     client,
                     peer,
                 }
@@ -153,6 +154,12 @@ impl Manager {
             }
         }
         Ok(())
+    }
+}
+
+impl RouteSource for Manager {
+    async fn snapshot(&self) -> Result<Arc<Snapshot>> {
+        Ok(self.current())
     }
 }
 
@@ -203,10 +210,6 @@ impl Membership for Manager {
         })
     }
 
-    async fn snapshot(&self) -> Result<Arc<Snapshot>> {
-        Ok(self.current())
-    }
-
     async fn report(
         &self,
         target: TargetId,
@@ -246,6 +249,15 @@ pub fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     root
+}
+
+pub fn copy_dir(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
 }
 
 pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {

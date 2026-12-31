@@ -17,12 +17,12 @@ use threefs_core::{
     ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
 
-use crate::membership::{Claim, ClusterId};
+use crate::membership::Claim;
 use crate::route::{nonce, publish, regular};
 
 const FILE: &str = "target.identity";
-const MAGIC: &[u8; 8] = b"3FSTGT\0\x01";
-const SIZE: usize = 64;
+const MAGIC: &[u8; 8] = b"3FSTGT\0\x02";
+const SIZE: usize = 56;
 
 /// What the data on this disk is good for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ enum Contents {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Record {
-    cluster: ClusterId,
+    cluster: u64,
     disk: [u8; 16],
     target: TargetId,
     chain: ChainId,
@@ -57,31 +57,32 @@ fn corrupt() -> ThreeFsError {
 }
 
 impl Record {
-    // Network byte order: magic 8, cluster 16, disk 16, target 8, chain 4,
+    // Network byte order: magic 8, cluster 8, disk 16, target 8, chain 4,
     // version 4, contents 1, zero 3, CRC32C 4.
     fn encode(&self) -> [u8; SIZE] {
         let mut out = [0; SIZE];
         out[..8].copy_from_slice(MAGIC);
-        out[8..24].copy_from_slice(&self.cluster.0);
-        out[24..40].copy_from_slice(&self.disk);
-        out[40..48].copy_from_slice(&self.target.get().to_be_bytes());
-        out[48..52].copy_from_slice(&self.chain.get().to_be_bytes());
-        out[52..56].copy_from_slice(&self.version.get().to_be_bytes());
-        out[56] = self.contents as u8;
-        let crc = crc32c(&out[..60]);
-        out[60..].copy_from_slice(&crc.to_be_bytes());
+        out[8..16].copy_from_slice(&self.cluster.to_be_bytes());
+        out[16..32].copy_from_slice(&self.disk);
+        out[32..40].copy_from_slice(&self.target.get().to_be_bytes());
+        out[40..44].copy_from_slice(&self.chain.get().to_be_bytes());
+        out[44..48].copy_from_slice(&self.version.get().to_be_bytes());
+        out[48] = self.contents as u8;
+        let crc = crc32c(&out[..52]);
+        out[52..].copy_from_slice(&crc.to_be_bytes());
         out
     }
 
     fn decode(bytes: &[u8; SIZE]) -> Result<Self> {
+        let long = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
         let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
         let record = Self {
-            cluster: ClusterId(bytes[8..24].try_into().unwrap()),
-            disk: bytes[24..40].try_into().unwrap(),
-            target: TargetId(u64::from_be_bytes(bytes[40..48].try_into().unwrap())),
-            chain: ChainId(word(48)),
-            version: ChainVersion(word(52)),
-            contents: match bytes[56] {
+            cluster: long(8),
+            disk: bytes[16..32].try_into().unwrap(),
+            target: TargetId(long(32)),
+            chain: ChainId(word(40)),
+            version: ChainVersion(word(44)),
+            contents: match bytes[48] {
                 0 => Contents::Blank,
                 1 => Contents::Complete,
                 2 => Contents::Behind,
@@ -102,7 +103,7 @@ impl Record {
 /// Prepare an empty directory as a new disk for `target`. A server refuses a
 /// directory without this step, so an unmounted or wiped disk cannot pass for
 /// a replica that holds no chunks.
-pub fn format_target(dir: &Path, cluster: ClusterId, target: TargetId) -> Result<()> {
+pub fn format_target(dir: &Path, cluster: u64, target: TargetId) -> Result<()> {
     fs::create_dir_all(dir)?;
     if dir.is_symlink() || fs::read_dir(dir)?.next().is_some() {
         return Err(ThreeFsError::new(
@@ -129,12 +130,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub fn open(
-        dir: &Path,
-        cluster: ClusterId,
-        id: TargetId,
-        config: EngineConfig,
-    ) -> Result<Self> {
+    pub fn open(dir: &Path, cluster: u64, id: TargetId, config: EngineConfig) -> Result<Self> {
         let path = dir.join(FILE);
         match regular(&path)? {
             Some(len) if len == SIZE as u64 => {}
@@ -248,7 +244,7 @@ mod tests {
     use super::*;
     use PublicTargetState::{LastSrv, Offline, Serving, Syncing};
 
-    const CLUSTER: ClusterId = ClusterId([7; 16]);
+    const CLUSTER: u64 = 7;
     const SMALL: EngineConfig = EngineConfig {
         slot_size: 4096,
         groups: 1,
@@ -286,7 +282,7 @@ mod tests {
         format_target(&dir.0, CLUSTER, TargetId(1))?;
         assert!(format_target(&dir.0, CLUSTER, TargetId(1)).is_err());
         assert_eq!(code(dir.open(2)), refused);
-        let foreign = Target::open(&dir.0, ClusterId([8; 16]), TargetId(1), SMALL);
+        let foreign = Target::open(&dir.0, 8, TargetId(1), SMALL);
         assert_eq!(code(foreign), refused);
 
         let chain = ChainId(3);
