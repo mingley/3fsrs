@@ -346,6 +346,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "futures-util",
+ "threefs-chunk",
  "threefs-core",
  "threefs-meta",
  "threefs-net",

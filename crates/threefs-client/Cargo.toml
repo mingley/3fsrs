@@ -19,5 +19,8 @@ threefs-proto.workspace = true
 threefs-storage.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+threefs-chunk.workspace = true
+
 [lints]
 workspace = true

@@ -5,10 +5,12 @@ need only single-key operations from storage: a whole-value replace guarded by
 absence or an exact version, a guarded remove, versioned range reads, and an
 ordered listing by prefix. The `ChunkStore` trait states that contract.
 
-**Status.** The only implementation of the trait today is `MemoryStore`, which
-is volatile and local to one process. An adapter for replicated chains is
-waiting for these operations in `threefs-storage`. Nothing here has been
-benchmarked against DeepSeek 3FS.
+**Status.** Two stores implement the trait. `MemoryStore` is volatile and local
+to one process. `ReplicatedStore` runs on three-way replicated chains whose
+coordinators run in the client's process, such as `LocalChain`. A network
+between client and coordinator needs another adapter, because this one repeats
+updates without retry receipts. Nothing here has been benchmarked against
+DeepSeek 3FS.
 
 ## What differs from upstream, and why
 

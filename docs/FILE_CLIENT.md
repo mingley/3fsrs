@@ -36,8 +36,10 @@ durable update while the file grows within its last chunk.
 
 ## Limits
 
-- Tested on an in-memory store only. The adapter for replicated chains waits
-  for storage calls that are not there yet. No speed was measured.
+- `ReplicatedStore` keeps data on three-way replicated chains, but only on
+  chains that run in the client's own process. No speed was measured.
+- An exact length costs a listing of all chunks of the file until storage can
+  list backwards. Free space is not reported for replicated chains.
 - Access times are not updated by reads.
 - A cancelled `open` with write access, or one whose outcome stays unknown for
   60 s, can leave a session until the client stops. It delays the removal of an

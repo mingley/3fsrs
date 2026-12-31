@@ -12,6 +12,7 @@ mod codec;
 pub mod fs;
 pub mod kvcache;
 mod placement;
+mod replicated;
 mod stamp;
 mod store;
 
@@ -20,6 +21,7 @@ pub use codec::{Attrs, MAX_ATTRS};
 pub use fs::{File, FsClient, FsConfig, OpenOptions};
 pub use kvcache::{KvCacheClient, KvCacheConfig};
 pub use placement::{MAX_WIDTH, Placement, Spread};
+pub use replicated::{Replicas, ReplicatedStore};
 pub use stamp::{Stamp, WallClock, system_clock};
 pub use store::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Versioned};
 
