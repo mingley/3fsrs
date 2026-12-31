@@ -72,7 +72,9 @@ that write the same bytes at the same time.
 
 ## Limits
 
-- Free space is not reported for replicated chains, so `df` fails.
+- `df` counts the slots of storage targets, one copy of each chain in the chain
+  tables. A chunk takes a whole slot, so files with smaller chunks fit less than
+  it says. It does not see a disk that is smaller than the targets on it.
 - No speed over a network was measured.
 - Access times are not updated by reads.
 - A cancelled `open` with write access, or one whose outcome stays unknown for
@@ -114,9 +116,8 @@ Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
 
 Not implemented: mounting without root, extended attributes, `fallocate`,
 `O_TMPFILE`, locks between mounts, the trash and ioctl interface of the
-reference, and USRBIO. Locks work within one mount. `df` fails on replicated
-chains, because they do not report free space. A file that is open for reading
-only loses its data five minutes after its last name is gone.
+reference, and USRBIO. Locks work within one mount. A file that is open for
+reading only loses its data five minutes after its last name is gone.
 
 ## Speed
 

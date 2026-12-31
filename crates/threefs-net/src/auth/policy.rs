@@ -72,7 +72,8 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
             | ReadChunks::METHOD_ID
             | ReplaceChunk::METHOD_ID
             | ReadVersions::METHOD_ID
-            | ListChunks::METHOD_ID => USERS,
+            | ListChunks::METHOD_ID
+            | QuerySpace::METHOD_ID => USERS,
             ListAccesses::METHOD_ID => &[Worker, Admin],
             QueryEpoch::METHOD_ID | FinishSync::METHOD_ID => &[Storage],
             _ if REPLICATION.contains(&method) => &[Storage],
@@ -145,8 +146,9 @@ mod tests {
             methods
         };
         let files: Vec<u16> = (1..=19).collect();
-        let chunks = vec![12, 20, 21, 22, 23, 24, 25, 26, 27];
-        let chunks_and_times = [&chunks[..], &[28]].concat();
+        let chunks = vec![12, 20, 21, 22, 23, 24, 25, 26, 27, 29];
+        let mut chunks_and_times = [&chunks[..], &[28]].concat();
+        chunks_and_times.sort_unstable();
         let peers: Vec<u16> = (100..=121).collect();
         let none = Vec::new;
         let everyone = [5, 34, 39, 46];

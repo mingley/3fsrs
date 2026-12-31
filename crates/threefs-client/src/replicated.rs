@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use threefs_core::{
     ChainId, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags, NodeId, Result,
     StatusCode, ThreeFsError,
 };
 use threefs_ec::{Chains, Change, Descriptor, EcStore, Row, RowState, State};
 use threefs_net::{TcpMesh, Transport};
-use threefs_proto::services::FilesystemStats;
+use threefs_proto::services::{ChainSpace, FilesystemStats};
 use threefs_storage::{
     Chain, Content, EntryState, Guard, ListPage, ListQuery, LocalChain, MAX_LIST_ROWS, MAX_VALUE,
     Mutation, ReadRange, RequestId, Versioned as Stored,
@@ -57,6 +58,9 @@ pub trait Coordinators: Send + Sync {
     ) -> impl Future<Output = Result<ListPage>> + Send;
 
     /// Without a retry receipt.
+    /// Room of the fullest replica.
+    fn space(&self, chain: ChainId) -> impl Future<Output = Result<ChainSpace>> + Send;
+
     fn update(
         &self,
         chain: ChainId,
@@ -72,6 +76,8 @@ pub trait Replicas: Send + Sync {
 
     fn chain(&self) -> &Chain<Self::Transport>;
     fn peers(&self) -> Vec<NodeId>;
+    /// Room of the fullest replica.
+    fn space(&self) -> Result<ChainSpace>;
 }
 
 impl Replicas for LocalChain {
@@ -84,6 +90,10 @@ impl Replicas for LocalChain {
     fn peers(&self) -> Vec<NodeId> {
         self.route().peers.to_vec()
     }
+
+    fn space(&self) -> Result<ChainSpace> {
+        Ok(self.space())
+    }
 }
 
 impl<T: Transport> Replicas for (Chain<T>, Vec<NodeId>) {
@@ -95,6 +105,12 @@ impl<T: Transport> Replicas for (Chain<T>, Vec<NodeId>) {
 
     fn peers(&self) -> Vec<NodeId> {
         self.1.clone()
+    }
+
+    fn space(&self) -> Result<ChainSpace> {
+        Err(ThreeFsError::unimplemented(
+            "free space of a chain without access to its disks",
+        ))
     }
 }
 
@@ -137,6 +153,10 @@ impl<C: Replicas> Coordinators for InProcess<C> {
     async fn list(&self, chain: ChainId, turn: usize, query: &ListQuery) -> Result<ListPage> {
         let chain = self.chain(chain)?;
         chain.chain().list(Self::peer(chain, turn)?, query).await
+    }
+
+    async fn space(&self, chain: ChainId) -> Result<ChainSpace> {
+        self.chain(chain)?.space()
     }
 
     async fn update(
@@ -203,6 +223,8 @@ const VERSIONS: usize = 1 << 16;
 const RESTORES: usize = 8;
 /// Stripes of one batch that are read at the same time.
 const STRIPES: usize = 16;
+/// Chains that are asked for their free space at the same time.
+const SPACES: usize = 32;
 
 /// A pause that grows, up to a point in time.
 struct Patience {
@@ -734,10 +756,22 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
         .transpose()
     }
 
-    async fn stats(&self) -> Result<FilesystemStats> {
-        Err(ThreeFsError::unimplemented(
-            "free space of replicated chains",
-        ))
+    async fn stats(&self, chains: &[ChainId]) -> Result<FilesystemStats> {
+        let spaces = chains.iter().map(|&chain| self.backend().space(chain));
+        let spaces = stream::iter(spaces.collect::<Vec<_>>())
+            .buffer_unordered(SPACES)
+            .try_collect::<Vec<_>>();
+        let mut stats = FilesystemStats {
+            capacity_bytes: 0,
+            free_bytes: 0,
+        };
+        for space in spaces.await? {
+            let bytes = |slots: u64| slots.saturating_mul(space.slot_bytes.into());
+            let free = bytes(space.slots.saturating_sub(space.used));
+            stats.capacity_bytes = stats.capacity_bytes.saturating_add(bytes(space.slots));
+            stats.free_bytes = stats.free_bytes.saturating_add(free);
+        }
+        Ok(stats)
     }
 }
 

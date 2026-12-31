@@ -23,6 +23,7 @@ Usage: threefs fs ls DIR PATH
        threefs fs ln DIR TARGET PATH
        threefs fs rm DIR PATH
        threefs fs rmtree DIR PATH
+       threefs fs df DIR
        threefs fs gc DIR
 
 Work on files as root. Mkdir also creates missing parents. Write replaces the
@@ -45,7 +46,7 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             _,
             _
         ] | ["truncate" | "mv" | "ln", _, _, _]
-            | ["gc", _]
+            | ["df" | "gc", _]
     );
     if !known {
         return Err(invalid(USAGE));
@@ -89,6 +90,11 @@ where
     let at = |path: &str| PathAt::root(path.to_owned());
     match args[..] {
         ["ls", _, path] => list(fs, &user, path, out).await?,
+        ["df", _] => {
+            let space = fs.stat_filesystem(&user).await?;
+            let (capacity, free) = (space.capacity_bytes, space.free_bytes);
+            writeln!(out, "capacity {capacity} bytes, free {free} bytes")?;
+        }
         ["stat", _, path] => {
             let inode = fs.stat(&user, at(path), false).await?;
             describe(out, &inode, path.as_bytes())?;

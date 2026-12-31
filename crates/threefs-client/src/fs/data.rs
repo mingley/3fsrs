@@ -6,7 +6,7 @@
 //! its last chunk. Each chunk is read and written atomically. A range that
 //! spans chunks is not, as in the reference implementation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -68,6 +68,18 @@ impl ChainTables {
             .range(all)
             .next_back()
             .map(|(_, chains)| chains.clone())
+    }
+
+    /// Every chain in the newest known version of any table.
+    pub(crate) fn chains(&self) -> Vec<ChainId> {
+        let tables = self.0.tables.read().expect("chain table lock");
+        // Versions of one table follow each other in order.
+        let newest: BTreeMap<_, _> = tables
+            .iter()
+            .map(|((id, _), chains)| (id, chains))
+            .collect();
+        let chains: BTreeSet<_> = newest.into_values().flatten().copied().collect();
+        chains.into_iter().collect()
     }
 
     /// The caller promises to fetch new tables whenever this is notified.

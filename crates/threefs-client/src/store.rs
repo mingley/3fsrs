@@ -108,8 +108,8 @@ pub trait FileStore: ChunkStore {
         prefix: Vec<u8>,
     ) -> impl Future<Output = Result<Option<(ChunkId, u32)>>> + Send;
 
-    /// Capacity and free space of the whole store.
-    fn stats(&self) -> impl Future<Output = Result<FilesystemStats>> + Send;
+    /// Capacity and free space of these chains together.
+    fn stats(&self, chains: &[ChainId]) -> impl Future<Output = Result<FilesystemStats>> + Send;
 }
 
 impl<S: ChunkStore> ChunkStore for Arc<S> {
@@ -183,8 +183,8 @@ impl<S: FileStore> FileStore for Arc<S> {
         (**self).last(chain, prefix)
     }
 
-    fn stats(&self) -> impl Future<Output = Result<FilesystemStats>> + Send {
-        (**self).stats()
+    fn stats(&self, chains: &[ChainId]) -> impl Future<Output = Result<FilesystemStats>> + Send {
+        (**self).stats(chains)
     }
 }
 
@@ -432,7 +432,7 @@ impl FileStore for MemoryStore {
     }
 
     /// The capacity is nominal. Memory is the actual limit.
-    async fn stats(&self) -> Result<FilesystemStats> {
+    async fn stats(&self, _: &[ChainId]) -> Result<FilesystemStats> {
         const CAPACITY: u64 = 1 << 40;
         let map = self.0.lock().unwrap();
         let used: usize = map

@@ -271,8 +271,8 @@ impl FileStore for Flaky {
         self.0.memory.last(chain, prefix).await
     }
 
-    async fn stats(&self) -> Result<FilesystemStats> {
-        self.0.memory.stats().await
+    async fn stats(&self, chains: &[ChainId]) -> Result<FilesystemStats> {
+        self.0.memory.stats(chains).await
     }
 }
 

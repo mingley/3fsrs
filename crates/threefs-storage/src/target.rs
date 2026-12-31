@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use threefs_chunk::{ChunkEngine, EngineConfig};
+use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
+
+use threefs_proto::services::ChainSpace;
 
 use crate::access::AccessLog;
 use crate::health::Health;
@@ -136,6 +138,15 @@ pub(crate) struct Target {
     changing: Mutex<()>,
     /// What the disk holds. Never locked during disk access.
     record: Mutex<Record>,
+}
+
+pub(crate) fn space(engine: &ChunkEngine) -> ChainSpace {
+    let config = engine.config();
+    ChainSpace {
+        slot_bytes: config.slot_size,
+        slots: u64::from(config.groups) * CHUNKS_PER_GROUP as u64,
+        used: engine.used_slots() as u64,
+    }
 }
 
 impl Target {

@@ -16,7 +16,7 @@ use threefs_core::{
     StatusCode, ThreeFsError, Uid, UserInfo,
 };
 use threefs_meta::{FixedChains, LogOptions, MetaStore, PartitionedKv, StoreOptions, SystemClock};
-use threefs_proto::services::{Access, Layout, PathAt};
+use threefs_proto::services::{Access, ChainSpace, Layout, PathAt};
 use threefs_storage::{
     ClientConfig, Content, EntryState, Guard, ListEntry, ListPage, ListQuery, Mutation, ReadRange,
     StorageClient, Versioned as Stored,
@@ -119,6 +119,10 @@ impl Coordinators for Late {
 
     fn choices(&self, _: ChainId) -> Result<usize> {
         Ok(1)
+    }
+
+    async fn space(&self, _: ChainId) -> Result<ChainSpace> {
+        Err(ThreeFsError::unimplemented("free space of this simulation"))
     }
 
     async fn read(&self, _: ChainId, _: usize, ranges: &[ReadRange]) -> Result<Vec<Stored>> {
@@ -372,6 +376,8 @@ async fn clients_work_through_failing_servers() {
             let file = fs.open(&user, path(), OpenOptions::new(Access::Read)).await;
             let found = file.unwrap().read_at(0, 1 << 20).await.unwrap();
             assert_eq!(found, model, "task {task}");
+            let space = fs.stat_filesystem(&user).await.unwrap();
+            assert!(space.free_bytes < space.capacity_bytes);
             for blob in 0..blobs {
                 let read = ReadBlob {
                     key: BlobKey::root(format!("{task}-{blob}").into_bytes()),
@@ -389,12 +395,18 @@ async fn clients_work_through_failing_servers() {
         }
     };
     // Every server fails once, each time the current head.
+    let capacity = fs.stat_filesystem(&user).await.unwrap().capacity_bytes;
     for _ in 0..3 {
         progress(30).await;
         let head = c.serving()[0];
         c.kill(head);
+        // Asks the dead server first, and waits for the managers to drop it.
+        let user = user.clone();
+        let fs = fs.clone();
+        let space = tokio::spawn(async move { fs.stat_filesystem(&user).await });
         assert_eq!(c.expire().await, [NodeId(head)]);
         c.settle().await;
+        assert_eq!(space.await.unwrap().unwrap().capacity_bytes, capacity);
         progress(30).await;
         c.start(head).await.unwrap();
         c.settle().await;

@@ -8,8 +8,8 @@ use threefs_core::{
     StatusCode, ThreeFsError,
 };
 use threefs_proto::services::{
-    ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkSummary, ListChunks, ReadVersions,
-    ReplaceChunk, UpdateTag,
+    ChainSpace, ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkSummary, ListChunks,
+    ReadVersions, ReplaceChunk, UpdateTag,
 };
 use threefs_storage::{
     Content, EntryState, Guard, ListEntry, ListPage, ListQuery, Mutation, ReadRange, RouteSource,
@@ -152,6 +152,10 @@ impl<R: RouteSource> Coordinators for Servers<R> {
             entries: entries.collect(),
             next: page.next,
         })
+    }
+
+    async fn space(&self, chain: ChainId) -> Result<ChainSpace> {
+        self.client.space(chain, self.budget).await
     }
 
     async fn update(

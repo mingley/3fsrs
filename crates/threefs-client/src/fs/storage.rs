@@ -36,6 +36,6 @@ impl<S: FileStore + 'static> FileStorage for StoredFiles<S> {
     }
 
     async fn stats(&self) -> Result<FilesystemStats> {
-        self.store.stats().await
+        self.store.stats(&self.tables.chains()).await
     }
 }

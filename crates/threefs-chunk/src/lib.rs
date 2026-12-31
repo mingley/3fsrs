@@ -480,6 +480,10 @@ impl ChunkEngine {
             .is_some_and(|current| cached.ptr_eq(&Arc::downgrade(current)))
     }
 
+    pub fn config(&self) -> EngineConfig {
+        self.storage.config
+    }
+
     pub fn used_slots(&self) -> usize {
         self.storage.allocator.used()
     }

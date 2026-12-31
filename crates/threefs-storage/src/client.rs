@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{
-    ChannelId, ChannelSeqNum, ClientId, FeatureFlags, NodeId, Result, RoutingInfoVersion,
+    ChainId, ChannelId, ChannelSeqNum, ClientId, FeatureFlags, NodeId, Result, RoutingInfoVersion,
     StatusCode, ThreeFsError,
 };
 use threefs_net::{Clock, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{
-    ChainEpoch, ExtendChunk, ListChunks, ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk,
-    RpcRequest, TruncateChunk, UpdateTag, WriteChunk,
+    ChainEpoch, ChainSpace, ExtendChunk, ListChunks, QuerySpace, ReadChunks, ReadVersions,
+    RemoveChunk, ReplaceChunk, RpcRequest, TruncateChunk, UpdateTag, WriteChunk,
 };
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -307,6 +307,86 @@ impl<S: RouteSource> StorageClient<S> {
         route.validate()?;
         let member = self.choose::<R>(route, turn)?;
         request.at().version = route.version;
+        self.send(member, request, limit, &mut progress.sent).await
+    }
+
+    /// Ask one particular replica, once. For questions about the replica
+    /// itself, which no other one can answer. The caller takes the member and
+    /// the chain version in the request from the same routing snapshot, and
+    /// starts over with a new one after an error.
+    pub async fn ask<R: RpcRequest>(
+        &self,
+        member: &Member,
+        request: &R,
+        budget: Duration,
+    ) -> Result<R::Response> {
+        let limit = Instant::now() + budget.min(self.config.attempt);
+        self.send(member, request, limit, &mut false).await
+    }
+
+    /// Room of a chain, which is that of its fullest serving replica.
+    pub async fn space(&self, chain: ChainId, budget: Duration) -> Result<ChainSpace> {
+        let deadline = Instant::now() + budget;
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        let mut failed_at = None;
+        let mut failures = 0;
+        loop {
+            let error = match self.fullest(chain, &mut failed_at, deadline).await {
+                Ok(space) => return Ok(space),
+                Err(error) => error,
+            };
+            let pause = self.pause(turn, failures);
+            failures += 1;
+            if !transient(&error) || Instant::now() + pause >= deadline {
+                return Err(error);
+            }
+            sleep(pause).await;
+        }
+    }
+
+    async fn fullest(
+        &self,
+        chain: ChainId,
+        failed_at: &mut Option<RoutingInfoVersion>,
+        deadline: Instant,
+    ) -> Result<ChainSpace> {
+        let limit = deadline.min(Instant::now() + self.config.attempt);
+        let mut snapshot = within(limit, self.snapshot(*failed_at)).await?;
+        if !snapshot.chains.contains_key(&chain) {
+            snapshot = within(limit, self.snapshot(Some(snapshot.version))).await?;
+        }
+        *failed_at = Some(snapshot.version);
+        let route = snapshot.chains.get(&chain).ok_or_else(|| {
+            ThreeFsError::new(StatusCode::NotFound, format!("{chain} does not exist"))
+        })?;
+        let request = QuerySpace {
+            at: ChainEpoch {
+                chain,
+                version: route.version,
+            },
+        };
+        let mut fullest: Option<ChainSpace> = None;
+        for member in route.serving() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let space = self.ask(member, &request, left).await?;
+            let free = |space: &ChainSpace| {
+                let slots = space.slots.saturating_sub(space.used);
+                slots.saturating_mul(space.slot_bytes.into())
+            };
+            if fullest.as_ref().is_none_or(|old| free(&space) < free(old)) {
+                fullest = Some(space);
+            }
+        }
+        fullest.ok_or_else(|| unavailable("no replica of this chain serves"))
+    }
+
+    async fn send<R: RpcRequest>(
+        &self,
+        member: &Member,
+        request: &R,
+        limit: Instant,
+        sent: &mut bool,
+    ) -> Result<R::Response> {
         let mut packet = request.encode_request(1)?;
         let transport = within(limit, self.connection(member))
             .await
@@ -314,7 +394,7 @@ impl<S: RouteSource> StorageClient<S> {
         // The connection has a clock of its own.
         let left = limit.saturating_duration_since(Instant::now());
         packet.header.deadline_micros = transport.now_micros() + left.as_micros().max(1) as u64;
-        progress.sent = true;
+        *sent = true;
         let reply = transport
             .call(member.node, packet)
             .await

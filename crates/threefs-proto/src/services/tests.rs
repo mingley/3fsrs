@@ -365,6 +365,14 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
         summary,
     });
     round_trip(
+        QuerySpace { at: at.clone() },
+        ChainSpace {
+            slot_bytes: 1 << 20,
+            slots: 1 << 33,
+            used: 5,
+        },
+    );
+    round_trip(
         ListAccesses {
             at: at.clone(),
             chunks: vec![chunk.clone(); 2],

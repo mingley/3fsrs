@@ -227,8 +227,19 @@ fn outlive_a_storage_server(certified: bool) {
     };
     let empty = site.chunks();
     let data: Vec<u8> = (0..300_000_u32).map(|i| ((i * 7) >> 3) as u8).collect();
+    let free = || -> u64 {
+        let text = String::from_utf8(run(&["fs", "df"], b"")).unwrap();
+        let words: Vec<_> = text.split_whitespace().collect();
+        words[words.len() - 2].parse().unwrap()
+    };
+    let unused = free();
     run(&["fs", "mkdir", "a/b"], b"");
     run(&["fs", "write", "a/b/f"], &data);
+    let written = free();
+    assert!(
+        written + data.len() as u64 <= unused,
+        "{written} of {unused}"
+    );
     // The metadata server removes the data of a deleted file by itself.
     assert_eq!(site.chunks().len(), empty.len() + 10);
     run(&["fs", "write", "gone"], &data);
@@ -248,6 +259,7 @@ fn outlive_a_storage_server(certified: bool) {
     head.wait().unwrap();
 
     assert_eq!(run(&["fs", "read", "a/b/f"], b""), data);
+    assert!(free() < unused);
     run(&["fs", "append", "a/b/f"], b"tail");
     run(&["fs", "mv", "a/b/f", "g"], b"");
     assert_eq!(

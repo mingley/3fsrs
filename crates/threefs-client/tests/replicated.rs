@@ -500,6 +500,16 @@ fn everything_survives_a_restart_of_the_whole_cluster() {
         assert_eq!(file.read_at(0, 1 << 20).await.unwrap(), data[..250_000]);
         let file = fs.open(&user, at("open"), options).await.unwrap();
         assert_eq!(file.read_at(0, 1 << 20).await.unwrap(), data[..100_000]);
+        // Three copies of two chains with 16 groups of 256 slots of 1 MiB.
+        // One copy counts, and each chunk takes a whole slot.
+        let before = fs.stat_filesystem(&user).await.unwrap();
+        assert_eq!(before.capacity_bytes, (2 * 16 * 256) << 20);
+        let options = OpenOptions::new(Access::Write).create(0o644);
+        let file = fs.open(&user, at("small"), options).await.unwrap();
+        file.write_at(0, data.slice(..10)).await.unwrap();
+        file.close().await.unwrap();
+        let after = fs.stat_filesystem(&user).await.unwrap();
+        assert_eq!(before.free_bytes - after.free_bytes, 1 << 20);
         fs.remove(&user, at("d"), RemoveKind::Recursive)
             .await
             .unwrap();

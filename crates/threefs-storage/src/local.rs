@@ -11,8 +11,10 @@ use std::sync::Arc;
 use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{ChainVersion, NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::TcpMesh;
+use threefs_proto::services::ChainSpace;
 
 use crate::session::{Disks, Session};
+use crate::target::space;
 use crate::{Chain, LocalRoute};
 
 const PEERS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
@@ -124,6 +126,14 @@ impl LocalChain {
 
     pub fn chain(&self) -> &Chain<TcpMesh> {
         &self.session.chain
+    }
+
+    /// Room of the fullest replica.
+    pub fn space(&self) -> ChainSpace {
+        let spaces = self.disks.values().map(|disk| space(disk));
+        spaces
+            .min_by_key(|space| space.slots.saturating_sub(space.used))
+            .expect("three replicas")
     }
 
     /// Last installed routing order on this local handle.

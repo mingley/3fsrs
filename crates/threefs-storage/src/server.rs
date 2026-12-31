@@ -19,11 +19,12 @@ use threefs_core::{
 use threefs_net::{Clock, Role, Security, ServerLimits, TcpServer};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
-    AccessesListed, ChainEpoch, ChunkAccess, ChunkChange, ChunkContent, ChunkGuard, ChunkMetadata,
-    ChunkRange, ChunkRow, ChunkSummary, ChunkUpdated, ChunkVersion, ChunksListed, ChunksRead,
-    EpochAdopted, ExtendChunk, FinishSync, ListAccesses, ListChunks, QueryChunk, QueryEpoch,
-    ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk, RpcRequest, StoragePeerService,
-    StorageService, SyncFinished, TruncateChunk, UpdateTag, VersionsRead, WriteChunk,
+    AccessesListed, ChainEpoch, ChainSpace, ChunkAccess, ChunkChange, ChunkContent, ChunkGuard,
+    ChunkMetadata, ChunkRange, ChunkRow, ChunkSummary, ChunkUpdated, ChunkVersion, ChunksListed,
+    ChunksRead, EpochAdopted, ExtendChunk, FinishSync, ListAccesses, ListChunks, QueryChunk,
+    QueryEpoch, QuerySpace, ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk, RpcRequest,
+    StoragePeerService, StorageService, SyncFinished, TruncateChunk, UpdateTag, VersionsRead,
+    WriteChunk,
 };
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -33,7 +34,7 @@ use crate::epoch::{Epoch, unavailable};
 use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
-use crate::target::Target;
+use crate::target::{Target, space};
 use crate::wire::Request;
 use crate::{
     Content, EntryState, Guard, ListQuery, MAX_LIST_ROWS, Mutation, ReadRange, RequestId, value,
@@ -722,6 +723,11 @@ impl<M: Membership> StorageService for Client<M> {
         Ok(AccessesListed {
             accesses: accesses.collect(),
         })
+    }
+
+    async fn query_space(&self, request: QuerySpace) -> Result<ChainSpace> {
+        let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
+        Ok(space(&epoch.core.target.engine))
     }
 }
 

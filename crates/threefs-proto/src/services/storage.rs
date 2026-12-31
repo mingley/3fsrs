@@ -208,6 +208,13 @@ message! {
     AccessesListed { accesses: Vec<ChunkAccess> }
 }
 
+message! { QuerySpace { at: ChainEpoch } }
+message! {
+    /// Room of this one replica. Every chunk takes a whole slot, whatever its
+    /// length. The disk itself can fill up earlier if it is smaller.
+    ChainSpace { slot_bytes: u32, slots: u64, used: u64 }
+}
+
 service!(StorageService, Storage {
     /// Local state of one replica. A diagnostic, not a linearizable read.
     query_chunk = 12: QueryChunk -> ChunkMetadata,
@@ -225,6 +232,7 @@ service!(StorageService, Storage {
     list_chunks = 27: ListChunks -> ChunksListed,
     /// Answered by every replica for itself. Ask all of them.
     list_accesses = 28: ListAccesses -> AccessesListed,
+    query_space = 29: QuerySpace -> ChainSpace,
 });
 
 message! { QueryEpoch { at: ChainEpoch } }
