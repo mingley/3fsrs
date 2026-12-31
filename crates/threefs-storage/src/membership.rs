@@ -27,6 +27,7 @@ use threefs_core::{
     StatusCode, TargetId, ThreeFsError,
 };
 use threefs_net::Clock;
+use threefs_proto::services::{LeaveChain, Unreachable};
 
 /// One replica of a chain and where to reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,10 +139,13 @@ pub struct Registration {
     pub claims: Vec<Claim>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub lease_micros: u64,
     pub routing: RoutingInfoVersion,
+    /// Targets of this node that have to stop and report themselves offline,
+    /// because they and another member of their chain cannot reach each other.
+    pub leave: Vec<LeaveChain>,
 }
 
 /// Where to learn the current routing. Every answer is at least as new as
@@ -157,10 +161,12 @@ pub trait Membership: RouteSource {
 
     /// Fails with `VersionMismatch` or `NotFound` if the node has to register
     /// again, because another process may have taken its place.
+    /// `unreachable` replaces what the node complained about before.
     fn heartbeat(
         &self,
         node: NodeId,
         claims: Vec<Claim>,
+        unreachable: Vec<Unreachable>,
     ) -> impl Future<Output = Result<Grant>> + Send;
 
     /// Fails with `VersionMismatch` unless `version` is the current version of

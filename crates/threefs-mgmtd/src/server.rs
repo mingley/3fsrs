@@ -28,13 +28,17 @@ use crate::auth::{Challenges, is_admin};
 use crate::consensus::{Change, Envelope, Member, Outgoing, Reply};
 use crate::session::{SessionTable, labels};
 use crate::{
-    AdminSecret, Applied, Beat, ClusterChange, ClusterState, Command, Config, Group, Heard,
-    JoinTarget, NodeLease, Observation, Replica, RoutingService, RoutingSource, SESSION_TIMEOUT,
-    STORAGE_CONFIG,
+    AdminSecret, Applied, Beat, ClusterChange, ClusterState, Command, Complaints, Config, Group,
+    Heard, JoinTarget, NodeLease, Observation, Replica, RoutingService, RoutingSource,
+    SESSION_TIMEOUT, STORAGE_CONFIG,
 };
 
 /// A snapshot can be several megabytes.
 const BULK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Two heartbeats, so that everyone in a chain can complain before one of its
+/// members has to leave.
+const SETTLE: Duration = Duration::from_secs(5);
 
 /// Every storage node and client keeps one connection to the leader.
 const LIMITS: ServerLimits = ServerLimits {
@@ -159,6 +163,7 @@ struct Shared {
     security: Security,
     challenges: Challenges,
     sessions: SessionTable,
+    complaints: Complaints,
 }
 
 /// Run blocking protocol work, which may wait for the disk.
@@ -331,10 +336,17 @@ impl MgmtdService for Service {
                 self.0.replica.grant(node, incarnation)?
             }
         };
+        let leave = self.0.complaints.hear(
+            self.0.replica.leading()?,
+            &*self.0.replica.confirmed_snapshot()?,
+            node,
+            &request.unreachable,
+        );
         Ok(HeartbeatReply {
             version,
             lease_micros,
             config_version: self.0.replica.config_version(STORAGE_CONFIG),
+            leave,
         })
     }
 
@@ -656,6 +668,7 @@ impl ManagerServer {
             security: options.security.clone(),
             challenges: Challenges::default(),
             sessions: SessionTable::default(),
+            complaints: Complaints::new(SETTLE),
         });
         let service = Arc::clone(&shared);
         let handler = move |caller, packet| Service(Arc::clone(&service), caller).serve(packet);

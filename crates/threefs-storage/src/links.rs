@@ -24,6 +24,8 @@ pub(crate) struct Links {
     timeout: Duration,
     pub load: Load,
     addresses: Mutex<BTreeMap<NodeId, SocketAddr>>,
+    #[cfg(feature = "fault-injection")]
+    pub cut: Mutex<std::collections::BTreeSet<NodeId>>,
     /// Keyed by peer and whether the connection is for forwarded writes.
     open: Mutex<BTreeMap<(NodeId, bool), (SocketAddr, TcpTransport)>>,
 }
@@ -41,6 +43,8 @@ impl Links {
             timeout,
             load: Load::default(),
             addresses: Mutex::default(),
+            #[cfg(feature = "fault-injection")]
+            cut: Mutex::default(),
             open: Mutex::default(),
         }
     }
@@ -78,6 +82,10 @@ impl Links {
     }
 
     pub async fn send(&self, peer: NodeId, mut packet: MessagePacket) -> Result<MessagePacket> {
+        #[cfg(feature = "fault-injection")]
+        if self.cut.lock().unwrap().contains(&peer) {
+            return Err(expired());
+        }
         let requested = packet.header.deadline_micros;
         let deadline = match requested {
             0 => Instant::now() + self.timeout,

@@ -414,6 +414,7 @@ async fn requests_are_checked_before_they_reach_the_log() -> Result<()> {
         node: NodeId(5),
         incarnation,
         targets: Vec::new(),
+        unreachable: Vec::new(),
     };
     let stale = client.call(&beat(first.incarnation), BUDGET).await;
     assert_eq!(code(stale.map(|_| ())), StatusCode::VersionMismatch);

@@ -26,7 +26,9 @@ use threefs_core::{
     TargetId, ThreeFsError,
 };
 use threefs_mgmtd::{Fault, ManagerClient, RoutingInfo};
-use threefs_proto::services::{Adopted, Heartbeat, RegisterNode, RegisterTarget, TargetReport};
+use threefs_proto::services::{
+    Adopted, Heartbeat, RegisterNode, RegisterTarget, TargetReport, Unreachable,
+};
 
 use crate::membership::{
     ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
@@ -69,6 +71,8 @@ impl Identity {
 struct State {
     identity: Option<Identity>,
     latest: Option<(Arc<RoutingInfo>, Arc<Snapshot>)>,
+    /// Every message to the managers repeats it.
+    unreachable: Vec<Unreachable>,
 }
 
 /// One storage server's or client's view of the managers. Each server needs
@@ -173,23 +177,24 @@ impl ManagedMembership {
         targets: Vec<TargetReport>,
         budget: Duration,
     ) -> Result<Grant> {
-        let incarnation = {
+        let (incarnation, unreachable) = {
             let state = self.state.lock().unwrap();
             let identity = state.identity.as_ref().filter(|known| known.node == node);
-            identity
-                .ok_or_else(|| mismatch("node is not registered"))?
-                .incarnation
+            let identity = identity.ok_or_else(|| mismatch("node is not registered"))?;
+            (identity.incarnation, state.unreachable.clone())
         };
         let request = Heartbeat {
             cluster: self.client.cluster(),
             node,
             incarnation,
             targets,
+            unreachable,
         };
         let reply = self.client.call(&request, budget).await?;
         Ok(Grant {
             lease_micros: reply.lease_micros,
             routing: reply.version,
+            leave: reply.leave,
         })
     }
 }
@@ -234,8 +239,17 @@ impl Membership for ManagedMembership {
         self.snapshot().await.map(drop)
     }
 
-    async fn heartbeat(&self, node: NodeId, claims: Vec<Claim>) -> Result<Grant> {
-        let known = self.state.lock().unwrap().latest.clone();
+    async fn heartbeat(
+        &self,
+        node: NodeId,
+        claims: Vec<Claim>,
+        unreachable: Vec<Unreachable>,
+    ) -> Result<Grant> {
+        let known = {
+            let mut state = self.state.lock().unwrap();
+            state.unreachable = unreachable;
+            state.latest.clone()
+        };
         let reports = known.map(|(routing, _)| progress(&routing, &claims));
         self.beat(node, reports.unwrap_or_default(), HEARTBEAT_BUDGET)
             .await

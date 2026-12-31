@@ -9,14 +9,18 @@
 //! that a neighbour would send, and gives up a target that does not answer
 //! them. Giving up is always safe, because the target stops first.
 //!
-//! The test does not leave the host. If two servers cannot reach each other
-//! but both reach the managers, neither gives up, and the chain stays blocked.
-//! Only the managers could decide which of them has to go.
+//! That test does not leave the host. If two servers cannot reach each other but
+//! both reach the managers, neither gives up. So a target that passes its own
+//! test also asks the other members. If one gives no answer for half as long
+//! again, which leaves it time to find a fault of its own, this server
+//! complains to the managers with every heartbeat. They pick one of the two and
+//! tell its server, which then gives up that target in the same way.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use threefs_core::{ChainId, ChainVersion};
+use threefs_core::{ChainId, ChainVersion, TargetId};
 
 type At = (ChainId, ChainVersion);
 
@@ -71,9 +75,74 @@ impl Reach {
     }
 }
 
+/// How one target sees the other members of its chain.
+pub(crate) struct Neighbours {
+    limit: Duration,
+    members: Mutex<BTreeMap<TargetId, Reach>>,
+    unreachable: Mutex<Vec<(TargetId, At)>>,
+    order: Mutex<Option<At>>,
+}
+
+impl Neighbours {
+    /// `limit` is that of the target's own test.
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            limit: limit + limit / 2,
+            members: Mutex::default(),
+            unreachable: Mutex::default(),
+            order: Mutex::default(),
+        }
+    }
+
+    /// Note who has just answered under this chain version.
+    pub fn update(&self, now: u64, at: At, answers: &[(TargetId, bool)]) {
+        let mut members = self.members.lock().unwrap();
+        members.retain(|target, _| answers.iter().any(|(other, _)| other == target));
+        let mut lost = Vec::new();
+        for &(target, answered) in answers {
+            let member = members
+                .entry(target)
+                .or_insert_with(|| Reach::new(self.limit));
+            if answered {
+                member.reset();
+            } else if member.failed(now, at) {
+                lost.push((target, at));
+            }
+        }
+        *self.unreachable.lock().unwrap() = lost;
+    }
+
+    pub fn unreachable(&self) -> Vec<(TargetId, At)> {
+        self.unreachable.lock().unwrap().clone()
+    }
+
+    /// The managers want this target to leave.
+    pub fn order(&self, at: At) {
+        *self.order.lock().unwrap() = Some(at);
+    }
+
+    pub fn ordered(&self) -> Option<At> {
+        *self.order.lock().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_neighbour_counts_as_unreachable_after_a_longer_time() {
+        let neighbours = Neighbours::new(Duration::from_micros(100));
+        let at = (ChainId(1), ChainVersion(1));
+        let (a, b) = (TargetId(1), TargetId(2));
+        for now in (0..=150).step_by(50) {
+            assert_eq!(neighbours.unreachable(), []);
+            neighbours.update(now, at, &[(a, false), (b, now != 100)]);
+        }
+        assert_eq!(neighbours.unreachable(), [(a, at)]);
+        neighbours.update(200, at, &[(a, true), (b, true)]);
+        assert_eq!(neighbours.unreachable(), []);
+    }
 
     #[test]
     fn only_a_lasting_failure_in_one_chain_version_counts() {

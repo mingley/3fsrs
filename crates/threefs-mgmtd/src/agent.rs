@@ -195,6 +195,7 @@ async fn exchange(
         node: config.node,
         incarnation: current,
         targets,
+        unreachable: Vec::new(),
     };
     // Before the first attempt, which is at or before the one that succeeds.
     let sent = state.clock.now_micros();

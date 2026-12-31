@@ -205,6 +205,7 @@ mod tests {
                 node: NodeId(node),
                 incarnation: 1,
                 targets: Vec::new(),
+                unreachable: Vec::new(),
             }
             .encode_request(1)
         };

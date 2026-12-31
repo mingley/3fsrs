@@ -1,6 +1,8 @@
 //! Clients keep reading and writing while a seed decides which servers crash,
 //! return, lose contact with the authority or change places, and which disks
-//! are full, reject writes or lose chunks. Clients often act on outdated routes and ask replicas that were replaced long ago.
+//! are full, reject writes or lose chunks, and which servers cannot reach each
+//! other. Clients often act on outdated routes and ask replicas that were
+//! replaced long ago.
 //!
 //! Every write is retried under one identity until its outcome is known. The
 //! replies then give the writes of a key a total order, which makes checking
@@ -161,12 +163,18 @@ fn expected(code: StatusCode) -> bool {
     )
 }
 
-/// Make a disk misbehave, or a full one recover. Returns whether it needs a
+/// Make a disk misbehave or a full one recover, or change which servers this
+/// one can reach. Returns whether it needs a
 /// restart to be readable again.
 #[cfg(feature = "fault-injection")]
 async fn disturb(server: &StorageServer<Manager>, disk: TargetId, rng: &mut Rng) -> bool {
     use threefs_storage::WriteFault;
-    match rng.below(8) {
+    match rng.below(12) {
+        n @ 8.. => {
+            let peer = threefs_core::NodeId(1 + rng.below(3) as u32);
+            server.cut_off(peer, n > 8);
+            false
+        }
         0 | 1 => server.fail_writes(disk, Some(WriteFault::Full)).is_err(),
         2 | 3 => server.fail_writes(disk, None).is_err(),
         4 => server
@@ -179,6 +187,28 @@ async fn disturb(server: &StorageServer<Manager>, disk: TargetId, rng: &mut Rng)
         }
     }
 }
+
+/// A connection breaks while nothing else happens for long enough that the
+/// manager has to pick one of the two servers. Clients go on meanwhile.
+#[cfg(feature = "fault-injection")]
+async fn part(c: &Cluster, rng: &mut Rng) {
+    let (from, to) = (1 + rng.below(3) as u32, 1 + rng.below(3) as u32);
+    if let Some(server) = c.servers.get(&from) {
+        server.cut_off(threefs_core::NodeId(to), true);
+    }
+    for _ in 0..20 {
+        c.clock.pass(LEASE / 3);
+        for server in c.servers.values() {
+            let _ = server.heartbeat().await;
+            let _ = server.advance().await;
+            let _ = server.check_replication().await;
+        }
+        c.manager.expire();
+    }
+}
+
+#[cfg(not(feature = "fault-injection"))]
+async fn part(_: &Cluster, _: &mut Rng) {}
 
 #[cfg(not(feature = "fault-injection"))]
 async fn disturb(_: &StorageServer<Manager>, _: TargetId, _: &mut Rng) -> bool {
@@ -294,7 +324,7 @@ async fn run(seed: u64) -> Result<()> {
     }
 
     let mut versions = std::collections::BTreeSet::new();
-    let mut hung = 0;
+    let (mut hung, mut lonely) = (0, 0);
     let mut held = BTreeMap::new();
     let mut disturbed = 0;
     for _ in 0..60 {
@@ -323,6 +353,7 @@ async fn run(seed: u64) -> Result<()> {
                 let disk = TargetId(node.into());
                 let _ = c.servers[&node].fail_target(disk, "random").await;
             }
+            9 if rng.below(3) == 0 => part(&c, &mut rng).await,
             _ => {}
         }
         for (&node, server) in &c.servers {
@@ -354,8 +385,10 @@ async fn run(seed: u64) -> Result<()> {
         }
         versions.insert(c.route().version);
         let status = c.servers.values().flat_map(StorageServer::status);
-        let trouble = status.filter_map(|status| status.trouble);
-        hung += trouble.filter(|e| e.message().contains("hangs")).count();
+        for trouble in status.filter_map(|status| status.trouble) {
+            hung += usize::from(trouble.message().contains("hangs"));
+            lonely += usize::from(trouble.message().contains("cannot be reached"));
+        }
     }
 
     // Repair everything. Then the remaining writes have to complete.
@@ -397,7 +430,7 @@ async fn run(seed: u64) -> Result<()> {
     let reads = std::mem::take(&mut *shared.reads.lock().unwrap());
     let known = std::mem::take(&mut *shared.versions.lock().unwrap());
     println!(
-        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}, unreadable {disturbed}",
+        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}, unreachable {lonely}, unreadable {disturbed}",
         versions.len(),
         writes.iter().map(Vec::len).sum::<usize>(),
         shared.abandoned.load(Ordering::SeqCst),

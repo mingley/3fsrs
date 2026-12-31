@@ -138,7 +138,7 @@ impl Epoch {
         Ok(limit)
     }
 
-    async fn query(&self, node: NodeId) -> Result<EpochAdopted> {
+    pub async fn query(&self, node: NodeId) -> Result<EpochAdopted> {
         let query = QueryEpoch { at: self.at() };
         let adopted = self.core.links.ask(node, &query).await?;
         if adopted.version != self.version() {

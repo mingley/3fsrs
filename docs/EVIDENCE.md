@@ -158,8 +158,16 @@ defects were each caught by at least one of the two files: ignoring the lease,
 skipping the wait for other members, a new tail that commits alone, serving
 reads before inherited writes finish, extending a lease before closing old
 versions, not forwarding to a returning replica, and committing a write that
-the head does not hold. Separate machines, network partitions between servers
-that keep their connections, and power loss were not tested.
+the head does not hold. Separate machines and power loss were not tested.
+
+With the feature `fault-injection`, which `--all-features` turns on, the same
+randomized test also fills disks, makes them read-only, makes chunks unreadable
+and breaks connections between servers in one direction. Seeds 0..60 passed.
+`tests/full.rs`, `tests/bad_disk.rs` and `tests/partition.rs` check each of
+these alone. The faults are injected above the engine, by refusing its writes or
+its reads. No test ran on a disk or file system that really returned `EIO` or
+turned read-only. Real wrong bytes in a data file are covered by
+`tests/damage.rs`.
 
 `tests/managed.rs` registers the servers with a real manager over TCP. It also
 refuses a replaced and a rolled back disk, and disables and enables a target.

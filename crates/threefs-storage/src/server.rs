@@ -22,18 +22,19 @@ use threefs_proto::services::{
     ChunkMetadata, ChunkRange, ChunkRow, ChunkSummary, ChunkUpdated, ChunkVersion, ChunksListed,
     ChunksRead, EpochAdopted, ExtendChunk, FinishSync, ListAccesses, ListChunks, QueryChunk,
     QueryEpoch, QuerySpace, ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk, RpcRequest,
-    StoragePeerService, StorageService, SyncFinished, TruncateChunk, UpdateTag, VersionsRead,
-    WriteChunk,
+    StoragePeerService, StorageService, SyncFinished, TruncateChunk, Unreachable, UpdateTag,
+    VersionsRead, WriteChunk,
 };
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use crate::ChainRoute;
 use crate::epoch::{Epoch, not_admitted, unavailable};
 use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
-use crate::reach::Reach;
+use crate::reach::{Neighbours, Reach};
 use crate::repair::Step;
 use crate::room;
 use crate::target::Target;
@@ -136,6 +137,7 @@ struct Host {
     current: Mutex<Option<Arc<Epoch>>>,
     trouble: Mutex<Option<ThreeFsError>>,
     reach: Reach,
+    neighbours: Neighbours,
     /// A chain version that this target must not take part in, because it is
     /// about to report that it left. Changed only with the routing locked.
     left: Mutex<Option<(ChainId, ChainVersion)>>,
@@ -190,6 +192,20 @@ impl<M: Membership> Node<M> {
             .collect()
     }
 
+    fn complaints(&self) -> Vec<Unreachable> {
+        let of = |host: &Arc<Host>| {
+            let target = host.id;
+            let unreachable = host.neighbours.unreachable().into_iter();
+            unreachable.map(move |(peer, (chain, chain_version))| Unreachable {
+                target,
+                peer,
+                chain,
+                chain_version,
+            })
+        };
+        self.hosts.iter().flat_map(of).collect()
+    }
+
     fn registration(&self) -> Result<Registration> {
         let (client, peer) = *self
             .addresses
@@ -210,7 +226,9 @@ impl<M: Membership> Node<M> {
             return Err(stopping());
         }
         let sent = self.lease.now();
-        let beat = self.membership.heartbeat(self.config.node, self.claims());
+        let unreachable = self.complaints();
+        let node = self.config.node;
+        let beat = self.membership.heartbeat(node, self.claims(), unreachable);
         let grant = match beat.await {
             Err(error)
                 if matches!(
@@ -241,6 +259,11 @@ impl<M: Membership> Node<M> {
         // granted under. Extending it earlier could revive a replica that
         // was replaced while it had no lease.
         self.lease.extend(sent, grant.lease_micros);
+        for order in grant.leave {
+            for host in self.hosts.iter().filter(|host| host.id == order.target) {
+                host.neighbours.order((order.chain, order.chain_version));
+            }
+        }
         Ok(Duration::from_micros(grant.lease_micros))
     }
 
@@ -453,17 +476,32 @@ impl<M: Membership> Node<M> {
     /// Test whether a target answers its peers, and give it up after a while
     /// if it does not. See `reach.rs`.
     async fn check_replication(&self, host: &Host) -> Result<()> {
+        let patience = Reach::interval(self.config.disk_timeout).min(self.config.peer_timeout);
         let Some((target, chain, version)) = self.dispensable(host) else {
             host.reach.reset();
+            // The only one that serves stays, but it may have to complain
+            // about a replica that catches up.
+            match self.taking_part(host) {
+                Some((_, chain, route)) => {
+                    let at = (chain, route.version);
+                    self.check_neighbours(host, at, patience).await;
+                }
+                None => host.neighbours.update(0, Default::default(), &[]),
+            }
             return Ok(());
         };
+        if host.neighbours.ordered() == Some((chain, version)) {
+            let reason = "another member of the chain cannot be reached";
+            return self.leave(host, &target, (chain, version), reason).await;
+        }
         let at = ChainEpoch { chain, version };
-        let patience = Reach::interval(self.config.disk_timeout).min(self.config.peer_timeout);
         let Err(error) = timeout(patience, self.ask_itself(at))
             .await
             .unwrap_or_else(|_| Err(unavailable("no answer")))
         else {
             host.reach.reset();
+            self.check_neighbours(host, (chain, version), patience)
+                .await;
             return Ok(());
         };
         if !host.reach.failed(self.lease.now(), (chain, version)) {
@@ -473,9 +511,38 @@ impl<M: Membership> Node<M> {
         self.leave(host, &target, (chain, version), &reason).await
     }
 
-    /// A healthy target that takes part in its chain, and that the others in
-    /// there can do without. Never the last serving member.
+    /// Ask everyone else in the chain, all at the same time.
+    async fn check_neighbours(&self, host: &Host, at: (ChainId, ChainVersion), patience: Duration) {
+        let epoch = host.current.lock().unwrap().clone();
+        let Some(epoch) = epoch.filter(|e| (e.core.chain, e.version()) == at) else {
+            return;
+        };
+        let mut asked = JoinSet::new();
+        let route = &epoch.core.route;
+        for member in route.serving().chain(route.syncing()) {
+            let (target, node) = (member.target, member.node);
+            if target != host.id {
+                let epoch = Arc::clone(&epoch);
+                asked.spawn(async move {
+                    let answer = timeout(patience, epoch.query(node)).await;
+                    (target, matches!(answer, Ok(Ok(_))))
+                });
+            }
+        }
+        let answers = asked.join_all().await;
+        host.neighbours.update(self.lease.now(), at, &answers);
+    }
+
+    /// The target if the others in its chain can do without it. Never the last
+    /// serving member.
     fn dispensable(&self, host: &Host) -> Option<(Arc<Target>, ChainId, ChainVersion)> {
+        let (target, chain, route) = self.taking_part(host)?;
+        let others = route.serving().any(|other| other.target != host.id);
+        others.then_some((target, chain, route.version))
+    }
+
+    /// A healthy target that serves in its chain or catches up.
+    fn taking_part(&self, host: &Host) -> Option<(Arc<Target>, ChainId, ChainRoute)> {
         let target = host.target.lock().unwrap().clone();
         let target = target.filter(|target| target.health.failure().is_none())?;
         let routing = self.routing.lock().unwrap().clone()?;
@@ -486,11 +553,10 @@ impl<M: Membership> Node<M> {
         );
         let fits = expected
             && !member.disabled
-            && route.serving().any(|other| other.target != host.id)
             && route.validate().is_ok()
             && self.lease.check().is_ok()
             && !self.closing.load(Ordering::SeqCst);
-        fits.then_some((target, chain, route.version))
+        fits.then(|| (target, chain, route.clone()))
     }
 
     /// Take a target out of this very chain version. If several members want
@@ -1022,6 +1088,7 @@ impl<M: Membership> StorageServer<M> {
                     current: Mutex::default(),
                     trouble: Mutex::default(),
                     reach: Reach::new(limit),
+                    neighbours: Neighbours::new(limit),
                     left: Mutex::default(),
                     transition: tokio::sync::Mutex::default(),
                     wake: Notify::new(),
@@ -1214,6 +1281,17 @@ impl<M: Membership> StorageServer<M> {
     pub fn fail_writes(&self, target: TargetId, fault: Option<crate::WriteFault>) -> Result<()> {
         crate::faults::plan::fail_writes(&self.hosted(target)?.engine, fault);
         Ok(())
+    }
+
+    /// Let nothing reach another server from here, or let it through again.
+    #[cfg(feature = "fault-injection")]
+    pub fn cut_off(&self, peer: NodeId, cut: bool) {
+        let mut peers = self.node.links.cut.lock().unwrap();
+        if cut {
+            peers.insert(peer);
+        } else {
+            peers.remove(&peer);
+        }
     }
 
     /// The committed version of this chunk cannot be read any more. Later ones

@@ -91,11 +91,22 @@ fn all_methods_round_trip_and_reject_each_truncation() {
                 report(LocalTargetState::Offline),
                 report(LocalTargetState::UpToDate),
             ],
+            unreachable: vec![Unreachable {
+                target: TargetId(1),
+                peer: TargetId(2),
+                chain: ChainId(3),
+                chain_version: ChainVersion(4),
+            }],
         },
         HeartbeatReply {
             version: RoutingInfoVersion(5),
             lease_micros: 1,
             config_version: 2,
+            leave: vec![LeaveChain {
+                target: TargetId(1),
+                chain: ChainId(3),
+                chain_version: ChainVersion(4),
+            }],
         },
     );
     round_trip(

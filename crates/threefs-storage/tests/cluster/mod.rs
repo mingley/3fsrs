@@ -16,11 +16,11 @@ use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, LocalTargetState, NodeId,
     PublicTargetState, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError,
 };
-use threefs_mgmtd::{Authority, Command, MemoryStore};
+use threefs_mgmtd::{Authority, Command, Complaints, MemoryStore};
 use threefs_net::{Clock, ServerLimits, TcpTransport, Transport};
 use threefs_proto::services::{
     ChainEpoch, ChunkChange, ChunkGuard, ChunkRange, ReadChunks, ReplaceChunk, RpcRequest,
-    UpdateTag, WriteChunk,
+    Unreachable, UpdateTag, WriteChunk,
 };
 use threefs_storage::{
     ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
@@ -75,6 +75,8 @@ pub struct Manager {
     primary: threefs_mgmtd::Lease,
     lease: u64,
     extra: Mutex<Extra>,
+    complaints: Complaints,
+    clock: Arc<dyn Clock + Send + Sync>,
 }
 
 fn stale(reason: &str) -> ThreeFsError {
@@ -82,14 +84,16 @@ fn stale(reason: &str) -> ThreeFsError {
 }
 
 impl Manager {
-    pub fn new(clock: impl Clock + Send + Sync + 'static, lease: u64) -> Self {
-        let authority = Authority::new(MemoryStore::default(), clock).unwrap();
+    pub fn new(clock: impl Clock + Clone + Send + Sync + 'static, lease: u64) -> Self {
+        let authority = Authority::new(MemoryStore::default(), clock.clone()).unwrap();
         let primary = authority.acquire(NodeId(1000), u64::MAX / 2).unwrap();
         Self {
             authority,
             primary,
             lease,
             extra: Mutex::default(),
+            complaints: Complaints::new(Duration::from_micros(lease)),
+            clock: Arc::new(clock),
         }
     }
 
@@ -201,7 +205,12 @@ impl Membership for Manager {
         Ok(())
     }
 
-    async fn heartbeat(&self, node: NodeId, claims: Vec<Claim>) -> Result<Grant> {
+    async fn heartbeat(
+        &self,
+        node: NodeId,
+        claims: Vec<Claim>,
+        unreachable: Vec<Unreachable>,
+    ) -> Result<Grant> {
         let mut extra = self.extra.lock().unwrap();
         if extra.isolated.contains(&node) {
             return Err(ThreeFsError::new(StatusCode::Unavailable, "isolated"));
@@ -211,7 +220,11 @@ impl Membership for Manager {
             extra.disks.insert(claim.target, claim);
         }
         let version = self.authority.heartbeat(self.primary, node)?;
+        let routing = self.authority.snapshot();
+        let now = (1, self.clock.now_micros());
+        let leave = self.complaints.hear(now, &routing, node, &unreachable);
         Ok(Grant {
+            leave,
             lease_micros: self.lease,
             routing: RoutingInfoVersion(version.get() + extra.moves),
         })

@@ -43,6 +43,10 @@ snapshots. The cost is that we have to test it as hard as its users would.
   target with a `fault`. If the previous process may still serve the target,
   registration waits until its lease ends. A replacement is accepted after the
   target has left its chain and was removed.
+- **Broken connections.** A heartbeat also lists chain members that the sender
+  cannot reach. The leader picks one of the two targets and asks its server in
+  the reply to stop it and report it offline. This never picks the last serving
+  target. See [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Disabling.** A disabled node gets no further lease and goes offline when
   its last one ends. A disabled target stops counting once its node reports
   that it stopped.

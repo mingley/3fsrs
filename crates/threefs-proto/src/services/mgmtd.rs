@@ -79,14 +79,35 @@ message! {
     }
 }
 message! {
-    Heartbeat { cluster: u64, node: NodeId, incarnation: u64, targets: Vec<TargetReport> }
+    /// `target` works, but has not reached `peer` in the same chain for a while,
+    /// and the chain has to wait for both.
+    Unreachable { target: TargetId, peer: TargetId, chain: ChainId, chain_version: ChainVersion }
+}
+message! {
+    /// Stop serving this target and report it as offline, because it and
+    /// another member cannot reach each other. Void in any other chain version.
+    LeaveChain { target: TargetId, chain: ChainId, chain_version: ChainVersion }
+}
+message! {
+    Heartbeat {
+        cluster: u64,
+        node: NodeId,
+        incarnation: u64,
+        targets: Vec<TargetReport>,
+        unreachable: Vec<Unreachable>,
+    }
 }
 message! {
     /// The node may serve for `lease_micros` on its own clock, counted from
     /// before it sent the heartbeat. `VersionMismatch` instead of a reply
     /// means that another incarnation took over, so stop serving at once.
     /// `config_version` is the current one for storage nodes, zero if none.
-    HeartbeatReply { version: RoutingInfoVersion, lease_micros: u64, config_version: u64 }
+    HeartbeatReply {
+        version: RoutingInfoVersion,
+        lease_micros: u64,
+        config_version: u64,
+        leave: Vec<LeaveChain>,
+    }
 }
 
 message! {

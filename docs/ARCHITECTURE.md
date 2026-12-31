@@ -420,8 +420,9 @@ cached costs a full image read.
 
 ### Damaged extents
 
-A stored image is damaged if it fails its checksum or does not parse. An I/O
-error is not damage and is reported as it is. A listing shows a damaged key as
+A stored image is damaged if it fails its checksum or does not parse. The
+engine reports an I/O error as it is, and the server above it treats a failed
+read as damage, too (see "Failing disks"). A listing shows a damaged key as
 `Damaged` with the version from the engine's metadata and goes on. Every other
 operation that needs the image fails with `ChecksumMismatch`. Only verified
 images enter the hot cache.
@@ -644,10 +645,23 @@ own peer port for the adopted version and one key of each target. A target that
 fails this for 10 s in one chain version stops, reports itself offline under
 that version, and stays out until a restart. The last serving member stays. If
 several fail together, the managers accept one report per chain version, so one
-remains. This does not notice a broken network between two servers that both
-reach the managers. That takes a decision by the managers: a member reports the
-peer it cannot reach, the leader stops renewing the lease of that peer's node,
-and takes it offline once the lease has run out.
+remains.
+
+**Broken connections between servers.** Two servers may reach the managers and
+themselves but not each other, and neither can tell who is at fault. So each
+member also asks the others in its chain. If one gives no answer for 15 s, half
+as long again as the limit above, the member
+[complains](../crates/threefs-mgmtd/src/complaints.rs) with every heartbeat. The
+leader waits 5 s for the other members to complain too and picks the target
+with the most broken connections. Among equals it takes one that still catches
+up, then the one blamed more often, then the later one in the chain. The reply
+to the next heartbeat asks its server to give that target up, which it does in
+the same way as above: stop, then report under exactly this chain version. The
+leader does not withhold the lease, because a lease covers all targets of a
+node. A server that ignores the request keeps blocking its chain, but no
+mistake here can break a lease or cost data. The target stays out until a
+restart. If the connection is still broken then, it may block writes again for
+the same 20 s before it leaves.
 
 **Clients.** The [`StorageClient`](../crates/threefs-storage/src/client.rs)
 sends mutations to the head and spreads reads over the serving replicas. After

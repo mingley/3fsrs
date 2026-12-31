@@ -114,6 +114,7 @@ async fn load(
                             node: NodeId(node),
                             incarnation: first.incarnation,
                             targets: Vec::new(),
+                            unreachable: Vec::new(),
                         };
                         client.call(&beat, BUDGET).await?;
                     }
