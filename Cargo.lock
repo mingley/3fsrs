@@ -373,6 +373,7 @@ dependencies = [
  "threefs-core",
  "threefs-mgmtd",
  "threefs-net",
+ "threefs-proto",
  "threefs-storage",
  "tokio",
 ]
