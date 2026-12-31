@@ -224,7 +224,7 @@ impl TcpTransport {
             let stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(addr))
                 .await
                 .map_err(|_| expired())??;
-            stream.set_nodelay(true)?;
+            send_at_once(&stream)?;
             streams.push((Stream::Plain(stream), Peer::Trusted));
         }
         Ok(Self::from_streams(local, peer, streams))
@@ -248,7 +248,7 @@ impl TcpTransport {
         for _ in 0..connections {
             let connect = async {
                 let stream = TcpStream::connect(addr).await?;
-                stream.set_nodelay(true)?;
+                send_at_once(&stream)?;
                 security.call(stream, role, named.then_some(peer)).await
             };
             streams.push(
@@ -512,8 +512,8 @@ impl TcpServer {
                     "unexpected loopback peer",
                 ));
             }
-            client.set_nodelay(true)?;
-            server.set_nodelay(true)?;
+            send_at_once(&client)?;
+            send_at_once(&server)?;
             clients.push((Stream::Plain(client), Peer::Trusted));
             accepted.push(server);
         }
@@ -617,6 +617,15 @@ impl Drop for TcpServer {
 /// Strangers can occupy a connection for this long.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Do not wait for more data before sending a packet. macOS reports an invalid
+/// argument if the other side has closed the connection by now. That must not
+/// look like a fault of the caller, who would then not try another server.
+fn send_at_once(stream: &TcpStream) -> Result<()> {
+    stream.set_nodelay(true).map_err(|error| {
+        ThreeFsError::new(StatusCode::Unavailable, format!("connection lost: {error}"))
+    })
+}
+
 async fn admit<F, Fut>(
     stream: TcpStream,
     security: Security,
@@ -627,7 +636,7 @@ where
     F: Fn(Option<Identity>, MessagePacket) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
 {
-    stream.set_nodelay(true)?;
+    send_at_once(&stream)?;
     let (stream, peer) = timeout(HANDSHAKE_TIMEOUT, security.answer(stream))
         .await
         .map_err(|_| expired())??;
