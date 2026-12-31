@@ -37,7 +37,10 @@ pub(crate) enum Op {
         old: Vec<u8>,
         len: u64,
         synced: u64,
+        reserved: u64,
     },
+    /// Durable zeros now fill the log up to this length.
+    LogReserve(u64),
     DirSync,
 }
 
@@ -73,8 +76,20 @@ impl Trace {
         (self.tick(), fs::read(log).unwrap())
     }
 
-    pub(crate) fn swap_end(&self, (begin, old): (usize, Vec<u8>), len: u64, synced: u64) {
-        self.push(begin, Op::LogSwap { old, len, synced });
+    pub(crate) fn swap_end(
+        &self,
+        (begin, old): (usize, Vec<u8>),
+        len: u64,
+        synced: u64,
+        reserved: u64,
+    ) {
+        let op = Op::LogSwap {
+            old,
+            len,
+            synced,
+            reserved,
+        };
+        self.push(begin, op);
     }
 
     pub(crate) fn log_write(&self, len: u64) -> usize {
@@ -243,7 +258,7 @@ fn lose_power(
     root: &Path,
     base: &[u8],
     log: &[u8],
-    log_base: usize,
+    (log_base, reserved_base): (usize, usize),
     events: &[Event],
     at: usize,
     rng: &mut Rng,
@@ -270,6 +285,7 @@ fn lose_power(
     let mut lost_rename = false;
     let mut data = base.to_vec();
     let (mut synced, mut written) = (log_base, log_base);
+    let (mut reserved, mut reserving) = (reserved_base, reserved_base);
     for event in events.iter().filter(|e| e.begin <= at) {
         match &event.op {
             Op::Write(offset, bytes) => {
@@ -289,15 +305,26 @@ fn lose_power(
                 data.resize(*len as usize, 0);
             }
             // The directory still names the log from before the rename.
-            Op::LogWrite(_) | Op::LogSync(_) | Op::LogSwap { .. } if lost_rename => {}
+            Op::LogWrite(_) | Op::LogSync(_) | Op::LogReserve(_) | Op::LogSwap { .. }
+                if lost_rename => {}
             Op::LogSwap {
-                len, synced: kept, ..
+                len,
+                synced: kept,
+                reserved: zeros,
+                ..
             } => {
                 if renamed(event.end) || rng.below(2) == 0 {
                     log = logs.next().unwrap();
                     (synced, written) = (*kept as usize, *len as usize);
+                    (reserved, reserving) = (*zeros as usize, *zeros as usize);
                 } else {
                     lost_rename = true;
+                }
+            }
+            Op::LogReserve(len) => {
+                reserving = *len as usize;
+                if event.end <= at {
+                    reserved = reserving;
                 }
             }
             Op::LogWrite(len) => written = written.max(*len as usize),
@@ -305,7 +332,12 @@ fn lose_power(
             _ => {}
         }
     }
-    let mut log = log[..synced + rng.below(written - synced + 1)].to_vec();
+    let mut kept = synced + rng.below(written - synced + 1);
+    if reserved > synced && kept < written {
+        // Overwriting durable zeros. A disk writes whole sectors.
+        kept = synced.max(kept / BLOCK * BLOCK);
+    }
+    let mut log = log[..kept].to_vec();
     // The new length can reach the disk before the bytes do, for example when
     // another file's sync commits the same journal transaction.
     if rng.below(2) == 0 {
@@ -317,6 +349,8 @@ fn lose_power(
             lost.fill(0);
         }
     }
+    let zeros = reserved + rng.below(reserving - reserved + 1);
+    log.resize(log.len().max(zeros), 0);
     fs::create_dir(root).unwrap();
     fs::write(root.join("extents.bin"), data).unwrap();
     if rng.below(2) == 0 {
@@ -391,7 +425,13 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         let trace = Arc::new(Trace::default());
         trace.tick();
         db.storage.file.disk.trace.set(trace.clone()).unwrap();
-        db.metadata.writer.lock().unwrap().trace = Some(trace.clone());
+        let reserved_base = {
+            let mut wal = db.metadata.writer.lock().unwrap();
+            wal.trace = Some(trace.clone());
+            wal.reserves = seed % 4 != 0;
+            wal.reserved as usize
+        };
+        let log_base = (log_base, reserved_base);
         if seed % 3 == 1 {
             let nth = 1 + rng.below(60) as u32;
             db.storage.file.disk.fail_sync.store(nth, Ordering::SeqCst);

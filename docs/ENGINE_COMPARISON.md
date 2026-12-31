@@ -127,6 +127,40 @@ set. With 200,000 live keys p99 was about 20% higher in both pairs, which is at
 the edge of the noise, and the slowest write took longer. Two runs cannot settle
 either.
 
+## Reserved log space
+
+Appending to a file makes each sync commit a new length and new blocks to the
+filesystem's journal. The engine now writes 64 KiB to 1 MiB of zeros ahead of the
+log, syncs them once and then overwrites them. Medians of four alternating rounds
+of 300 or 400 ms per phase, with ranges in parentheses. "Before" already compacts
+its log. Same machine as above.
+
+| Operation | Value | Threads | Before, ops/s | Reserved, ops/s | Ratio | p99 before, us | p99 reserved, us |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `put` | 4 KiB | 1 | 6,061 (5,972–6,362) | 9,392 (8,376–11,475) | 1.55 | 471 | 295 |
+| `put` | 4 KiB | 4 | 10,393 (9,716–13,479) | 15,541 (11,393–16,884) | 1.50 | 1,484 | 898 |
+| `put` | 4 KiB | 16 | 26,456 (20,887–26,932) | 29,757 (28,539–31,832) | 1.12 | 1,601 | 1,870 |
+| `put` | 4 KiB | 64 | 46,004 (41,563–47,208) | 52,735 (49,927–58,482) | 1.15 | 2,764 | 3,065 |
+| `put` | 16 KiB | 1 | 5,732 (4,825–7,961) | 7,957 (6,857–9,319) | 1.39 | 495 | 422 |
+| `put` | 16 KiB | 16 | 21,336 (18,848–25,337) | 26,658 (22,946–28,284) | 1.25 | 1,849 | 1,260 |
+| `put` | 16 KiB | 64 | 33,040 (27,472–35,910) | 36,590 (32,032–40,436) | 1.11 | 3,952 | 3,776 |
+| `put` | 64 KiB | 1 | 5,967 (4,848–6,416) | 6,610 (6,201–7,074) | 1.11 | 461 | 415 |
+| `put` | 64 KiB | 16 | 12,912 (11,399–15,239) | 14,154 (14,031–15,691) | 1.10 | 2,785 | 2,510 |
+| `put` | 64 KiB | 64 | 18,438 (17,665–19,696) | 20,542 (20,425–20,784) | 1.11 | 5,940 | 4,972 |
+| `stage_commit` | 4 KiB | 1 | 3,848 (3,592–3,904) | 6,124 (5,417–7,517) | 1.59 | 692 | 400 |
+| `stage_commit` | 4 KiB | 4 | 7,419 (5,896–7,626) | 10,629 (8,950–11,176) | 1.43 | 1,485 | 1,068 |
+| `stage_commit` | 4 KiB | 16 | 16,944 (14,836–18,756) | 23,139 (21,194–24,264) | 1.37 | 2,278 | 1,749 |
+| `stage_commit` | 4 KiB | 64 | 32,414 (27,275–34,700) | 40,256 (38,819–40,728) | 1.24 | 3,908 | 3,410 |
+| `stage_commit` | 16 KiB | 1 | 3,584 (3,336–4,246) | 5,790 (5,359–7,011) | 1.62 | 645 | 477 |
+| `stage_commit` | 16 KiB | 16 | 16,478 (13,887–17,266) | 18,560 (16,173–20,190) | 1.13 | 2,184 | 2,892 |
+| `stage_commit` | 16 KiB | 64 | 26,516 (22,222–27,474) | 31,118 (29,324–34,476) | 1.17 | 4,377 | 3,790 |
+| `stage_commit` | 64 KiB | 1 | 3,177 (2,598–4,838) | 4,766 (4,443–6,393) | 1.50 | 1,034 | 691 |
+| `stage_commit` | 64 KiB | 16 | 11,820 (9,471–12,809) | 11,900 (11,216–12,663) | 1.01 | 2,482 | 3,695 |
+| `stage_commit` | 64 KiB | 64 | 16,514 (16,093–18,016) | 18,510 (17,490–19,386) | 1.12 | 6,239 | 5,516 |
+
+The median rate rose in every row, though many ranges overlap. Some p99 values
+rose as well. An idle store now keeps up to 1 MiB of zeros in its log.
+
 ## Three replicas over loopback TCP
 
 `chain_load` on the same machine, medians of five alternating one-second runs.

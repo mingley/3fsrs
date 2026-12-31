@@ -12,6 +12,13 @@
 //! Other complete corrupt records fail closed. Detecting the loss of an entire
 //! valid suffix would require an independent durable high-water mark.
 //!
+//! Appends go into space that already holds durable zeros. A sync of a file
+//! that grew also commits its new length and blocks to the filesystem's
+//! journal. Overwriting in place needs only the data. Recovery takes trailing
+//! zeros for space without a record. An append of at most a page is assumed to
+//! reach the page cache whole and the disk as a run of whole sectors. Any other
+//! damage in front of the zeros fails closed.
+//!
 //! A compacted log starts with a longer header. It states how many bytes were
 //! durable before the log took its name, so only bytes after those can be a
 //! torn append. See `checkpoint` for how such a log is built.
@@ -37,6 +44,9 @@ const PAGE: u64 = 4096; // assumed to persist or vanish as a unit, up to a torn 
 const META_LEN: usize = 17; // chunk version, group, slot, length, data CRC
 
 const MAX_RECORD: u64 = (RECORD_HEADER + u16::MAX as usize + META_LEN) as u64;
+
+/// Zeros to write ahead: as much as the log already holds, within limits.
+const RESERVE: std::ops::RangeInclusive<u64> = (64 << 10)..=(1 << 20);
 
 const PUT: u8 = 1;
 const STAGE: u8 = 2;
@@ -256,11 +266,24 @@ fn unwritten(file: &File, offset: u64, len: u64) -> Result<bool> {
     ))
 }
 
+/// Fill from `end` to a page boundary past it and return the new length. The
+/// caller must sync before relying on it.
+pub(crate) fn write_zeros(file: &File, end: u64) -> Result<u64> {
+    let ahead = end.clamp(*RESERVE.start(), *RESERVE.end());
+    let to = (end + ahead).next_multiple_of(PAGE);
+    file.write_all_at(&vec![0; (to - end) as usize], end)?;
+    Ok(to)
+}
+
 #[derive(Debug)]
 pub(crate) struct Wal {
     // Shared with a rewrite, which reads behind the append position.
     pub(crate) file: Arc<File>,
     pub(crate) offset: u64,
+    // Durable zeros fill the file from the last record up to here.
+    pub(crate) reserved: u64,
+    // Most unit tests compare whole files and so opt out.
+    pub(crate) reserves: bool,
     frame: Vec<u8>,
     pub(crate) poisoned: bool,
     #[cfg(test)]
@@ -320,6 +343,8 @@ impl Wal {
         Ok(Self {
             file: Arc::new(file),
             offset,
+            reserved: offset,
+            reserves: !cfg!(test),
             frame: Vec::new(),
             poisoned: false,
             #[cfg(test)]
@@ -407,6 +432,7 @@ impl Wal {
             record.encode(self.offset + self.frame.len() as u64, &mut self.frame)?;
         }
         self.poisoned = true;
+        self.reserve()?;
         let mut written = 0;
         while written < self.frame.len() {
             let begin = self.offset + written as u64;
@@ -417,6 +443,30 @@ impl Wal {
         }
         self.offset += self.frame.len() as u64;
         self.poisoned = false;
+        Ok(())
+    }
+
+    /// Make room for the frame unless there is enough.
+    fn reserve(&mut self) -> Result<()> {
+        let end = self.offset + self.frame.len() as u64;
+        if !self.reserves || end <= self.reserved {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let begin = self.trace.as_ref().map(|t| t.tick());
+        // Zeros past the frame, and zeros for its own bytes before them.
+        let from = self.reserved.max(self.offset);
+        self.file
+            .write_all_at(&vec![0; (end - from) as usize], from)?;
+        let reserved = write_zeros(&self.file, end)?;
+        #[cfg(test)]
+        crate::crash_tests::cut("wal_reserving");
+        self.file.sync_data()?;
+        #[cfg(test)]
+        if let (Some(trace), Some(begin)) = (&self.trace, begin) {
+            trace.push(begin, crate::power_tests::Op::LogReserve(reserved));
+        }
+        self.reserved = reserved;
         Ok(())
     }
 
@@ -624,6 +674,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reserved_space_is_reused_and_does_not_hide_damage() {
+        let dir = LogDir::new();
+        let (mut wal, _) = dir.open().unwrap();
+        wal.reserves = true;
+        let record = Record::Put(sample());
+        let len = |log: &LogDir| fs::metadata(log.path()).unwrap().len();
+        wal.append([&record]).unwrap();
+        let first = len(&dir);
+        assert_eq!(first, wal.reserved);
+        assert!(first % PAGE == 0 && first > *RESERVE.start());
+        wal.append([&record]).unwrap();
+        assert_eq!(len(&dir), first);
+        let mut count = 2;
+        while wal.reserved == first {
+            wal.append(&vec![record.clone(); 80]).unwrap();
+            count += 80;
+        }
+        assert!(len(&dir) > first);
+        let used = wal.offset as usize;
+        drop(wal);
+        let bytes = fs::read(dir.path()).unwrap();
+        assert!(bytes[used..].iter().all(|&b| b == 0));
+
+        // The last record is followed by zeros, yet damage to it still counts.
+        let last = used - (RECORD_HEADER + 4 + META_LEN);
+        for byte in last..used {
+            let mut changed = bytes.clone();
+            changed[byte] ^= 0x80;
+            fs::write(dir.path(), &changed).unwrap();
+            assert_eq!(dir.open().unwrap_err().code(), StatusCode::ChecksumMismatch);
+            assert_eq!(fs::read(dir.path()).unwrap(), changed);
+        }
+        fs::write(dir.path(), &bytes).unwrap();
+        assert_eq!(dir.open().unwrap().1.len(), count);
+        assert_eq!(len(&dir), used as u64);
     }
 
     #[test]

@@ -201,7 +201,7 @@ impl Metadata {
         self.ensure_healthy()?;
         wal.ensure_healthy()?;
         tail.copy(copied..wal.offset, &mut next, &self.stop)?;
-        next.finish(self.config)?;
+        next.finish(self.config, wal.reserves)?;
         #[cfg(test)]
         crate::crash_tests::cut("rewrite_synced");
         // From here on, an error leaves it unknown which log a crash would
@@ -212,6 +212,7 @@ impl Metadata {
         })?;
         wal.file = Arc::new(next.file);
         wal.offset = next.len;
+        wal.reserved = next.reserved;
         wal.poisoned = false;
         self.index.write().unwrap().applied = wal.offset;
         Ok(())
@@ -227,7 +228,7 @@ impl Metadata {
         fs::rename(self.root.join(NEXT_LOG), self.root.join(LOG))?;
         #[cfg(test)]
         if let (Some(trace), Some(begin)) = (&wal.trace, begin) {
-            trace.swap_end(begin, next.len, next.synced);
+            trace.swap_end(begin, next.len, next.synced, next.reserved);
         }
         #[cfg(test)]
         crate::crash_tests::cut("rewrite_renamed");
@@ -340,6 +341,8 @@ struct NextLog {
     file: File,
     len: u64,
     synced: u64,
+    // Length including the zeros after the last record.
+    reserved: u64,
     buffer: Vec<u8>,
 }
 
@@ -357,6 +360,7 @@ impl NextLog {
             file,
             len: COMPACTED_HEADER as u64,
             synced: 0,
+            reserved: 0,
             buffer: Vec::new(),
         })
     }
@@ -416,9 +420,14 @@ impl NextLog {
     }
 
     /// Seal everything written so far as durable content.
-    fn finish(&mut self, config: EngineConfig) -> Result<()> {
+    fn finish(&mut self, config: EngineConfig, reserve: bool) -> Result<()> {
         let header = wal::compacted_header(config.slot_size, config.groups, self.len);
         self.file.write_all_at(&header, 0)?;
+        self.reserved = if reserve {
+            wal::write_zeros(&self.file, self.len)?
+        } else {
+            self.len
+        };
         self.sync()
     }
 }

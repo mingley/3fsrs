@@ -36,7 +36,9 @@ fn key() -> ChunkId {
 }
 
 fn open(root: &Path) -> ChunkEngine {
-    ChunkEngine::open_with_config(root, CONFIG).unwrap()
+    let db = ChunkEngine::open_with_config(root, CONFIG).unwrap();
+    db.metadata.writer.lock().unwrap().reserves = true;
+    db
 }
 
 // Run only in the subprocess. Set the hook *after* replay so an early exit
@@ -45,6 +47,9 @@ fn run_child(op: &str) -> ! {
     let point = env::var("THREEFS_CRASH_POINT").unwrap();
     let root = env::var_os("THREEFS_CRASH_ROOT").unwrap();
     let db = open(Path::new(&root));
+    // Within reserved space the kernel copies an append whole. A short write
+    // is possible only where it extends the file, as when the disk fills up.
+    db.metadata.writer.lock().unwrap().reserves = point != "wal_partial";
     EXIT_AT.set(point.clone()).unwrap();
     match op {
         "put" => {
@@ -72,6 +77,8 @@ fn run_child(op: &str) -> ! {
 fn prepare(root: &Path, op: &str) {
     fs::create_dir(root).unwrap();
     let db = open(root);
+    // Leave the log full, so that the operation under test reserves more.
+    db.metadata.writer.lock().unwrap().reserves = op == "rewrite";
     if op == "compact" {
         // One live chunk in the second group and just one possible destination.
         for i in 0..=u8::MAX {
@@ -118,7 +125,10 @@ fn check_replay(root: &Path, op: &str, point: &str) {
     if op == "rewrite" {
         let renamed = matches!(point, "rewrite_renamed" | "rewrite_durable");
         assert_eq!(root.join(NEXT_LOG).exists(), !renamed);
-        assert_eq!(fs::metadata(root.join(LOG)).unwrap().len() < 100, renamed);
+        let log = fs::read(root.join(LOG)).unwrap();
+        let used = log.iter().rposition(|&b| b != 0).unwrap() + 1;
+        assert_eq!(used < log.len(), renamed, "space for later appends");
+        assert_eq!(used < 100, renamed);
     }
     let db = open(root);
     assert!(!root.join(NEXT_LOG).exists());
@@ -197,7 +207,13 @@ fn recovered_state_at_each_cut() {
     let exe = env::current_exe().unwrap();
     let scratch = Scratch::new("crash");
     let data = ["allocated", "data_written", "data_synced"];
-    let metadata = ["wal_partial", "wal_written", "wal_synced", "published"];
+    let metadata = [
+        "wal_reserving",
+        "wal_partial",
+        "wal_written",
+        "wal_synced",
+        "published",
+    ];
     let truncation = ["truncated", "truncate_synced"];
     let rewrite = [
         "rewrite_partial",
