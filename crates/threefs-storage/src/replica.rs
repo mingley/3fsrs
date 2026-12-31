@@ -350,9 +350,7 @@ impl Replica {
             Request::Forward(_) => {
                 return Err(mismatch("forwarding requires a configured successor"));
             }
-            Request::Stage(_) | Request::Install(_) | Request::Commit(_) | Request::Restore(_)
-                if self.tail =>
-            {
+            Request::Stage(_) | Request::Install(_) | Request::Commit(_) if self.tail => {
                 return Err(mismatch("tail requires a publish request"));
             }
             Request::Publish(_) if !self.tail => {
@@ -636,8 +634,8 @@ impl Replica {
                     "record changed during scrub",
                 ));
             }
-            let image = self.cache.verify(&chunk)?;
-            Ok(image.digest())
+            let image = intact(self.cache.verify(&chunk))?;
+            Ok(image.map_or(Summary::DAMAGED, |image| image.digest()))
         })?;
         Ok(Summary {
             id: meta.id,
@@ -950,6 +948,10 @@ impl Replica {
             && incoming == previous
         {
             identical(&existing, &image)?;
+            if install && intact(load(&existing))?.is_none() {
+                // The sender has seen that this copy is damaged.
+                self.engine.commit_from(id, image.version, &image.bytes)?;
+            }
             return Ok(Reply::Ack);
         }
         // Repair may skip a prefix of committed versions. Ordinary updates
@@ -1723,13 +1725,11 @@ mod tests {
                 data: Some(Bytes::from_static(b"w")),
             }])
         );
-        for request in [
-            Request::Scrub { start: None },
-            batch,
-            Request::Read,
-            Request::Verify,
-            Request::Inspect,
-        ] {
+        let Reply::Manifest(page) = run(&r, Request::Scrub { start: None })? else {
+            panic!("not a manifest");
+        };
+        assert_eq!(page.rows[0].digest, Summary::DAMAGED);
+        for request in [batch, Request::Read, Request::Verify, Request::Inspect] {
             assert_eq!(
                 run(&r, request).unwrap_err().code(),
                 StatusCode::ChecksumMismatch

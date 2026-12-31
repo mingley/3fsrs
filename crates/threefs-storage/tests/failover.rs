@@ -1,6 +1,6 @@
 //! Clients keep reading and writing while a seed decides which servers crash,
-//! return, lose contact with the authority or change places. Clients often
-//! act on outdated routes and ask replicas that were replaced long ago.
+//! return, lose contact with the authority or change places, and which disks
+//! are full, reject writes or lose chunks. Clients often act on outdated routes and ask replicas that were replaced long ago.
 //!
 //! Every write is retried under one identity until its outcome is known. The
 //! replies then give the writes of a key a total order, which makes checking
@@ -152,10 +152,37 @@ fn expected(code: StatusCode) -> bool {
     matches!(
         code,
         StatusCode::Unavailable
+            | StatusCode::NoSpace
             | StatusCode::NotAdmitted
             | StatusCode::VersionMismatch
             | StatusCode::TimedOut
+            // Injected. Nobody but the replica at hand is asked for the chunk.
+            | StatusCode::ChecksumMismatch
     )
+}
+
+/// Make a disk misbehave, or a full one recover. Returns whether it needs a
+/// restart to be readable again.
+#[cfg(feature = "fault-injection")]
+async fn disturb(server: &StorageServer<Manager>, disk: TargetId, rng: &mut Rng) -> bool {
+    use threefs_storage::WriteFault;
+    match rng.below(8) {
+        0 | 1 => server.fail_writes(disk, Some(WriteFault::Full)).is_err(),
+        2 | 3 => server.fail_writes(disk, None).is_err(),
+        4 => server
+            .fail_writes(disk, Some(WriteFault::ReadOnly))
+            .is_err(),
+        _ => {
+            let key = ChunkId::new([rng.below(KEYS) as u8]);
+            // It may have no version of it yet.
+            server.fail_reads(disk, &key).await.is_ok()
+        }
+    }
+}
+
+#[cfg(not(feature = "fault-injection"))]
+async fn disturb(_: &StorageServer<Manager>, _: TargetId, _: &mut Rng) -> bool {
+    false
 }
 
 async fn writer(shared: Arc<Shared>, client: u128, mut rng: Rng) {
@@ -183,7 +210,12 @@ async fn writer(shared: Arc<Shared>, client: u128, mut rng: Rng) {
                     Err(error) => {
                         let code = error.code();
                         assert!(expected(code), "write failed: {error}");
-                        let refused = code == StatusCode::NotAdmitted;
+                        let refused = matches!(
+                            code,
+                            StatusCode::NotAdmitted
+                                | StatusCode::NoSpace
+                                | StatusCode::ChecksumMismatch
+                        );
                         harmless &= refused || code == StatusCode::VersionMismatch;
                         if harmless && refused && rng.below(2) == 0 {
                             // Give up. If it had any effect, a read of this
@@ -264,6 +296,7 @@ async fn run(seed: u64) -> Result<()> {
     let mut versions = std::collections::BTreeSet::new();
     let mut hung = 0;
     let mut held = BTreeMap::new();
+    let mut disturbed = 0;
     for _ in 0..60 {
         let node = 1 + rng.below(3) as u32;
         let up = c.servers.contains_key(&node);
@@ -292,6 +325,12 @@ async fn run(seed: u64) -> Result<()> {
             }
             _ => {}
         }
+        for (&node, server) in &c.servers {
+            if rng.below(12) == 0 {
+                let disk = TargetId(node.into());
+                disturbed += usize::from(disturb(server, disk, &mut rng).await);
+            }
+        }
         // Servers renew at different times, or miss their turn.
         c.clock.pass(rng.below(LEASE as usize / 3) as u64);
         for _ in 0..rng.below(4) {
@@ -302,6 +341,11 @@ async fn run(seed: u64) -> Result<()> {
                 let _ = server.check_disks().await;
                 // Those that fell behind for long enough give up as well.
                 let _ = server.check_replication().await;
+                if rng.below(3) == 0 {
+                    let _ = server.scrub(1 << 20).await;
+                }
+                let _ = server.check_chunks().await;
+                let _ = server.check_space().await;
                 if rng.below(4) > 0 {
                     let _ = server.advance().await;
                 }
@@ -320,13 +364,15 @@ async fn run(seed: u64) -> Result<()> {
     }
     c.expire().await;
     for node in 1..=3 {
-        // A server with a failed disk serves only after a restart.
+        // A server with a failed disk serves only after a restart, and
+        // injected faults end with one.
         let failed = |server: &StorageServer<Manager>| {
             let trouble = server.status().remove(0).trouble;
             trouble.is_some_and(|error| error.message().starts_with("target failed"))
         };
         let hangs = held.remove(&node).is_some();
-        if c.servers.get(&node).is_some_and(|s| hangs || failed(s)) {
+        let faulty = cfg!(feature = "fault-injection") || hangs;
+        if c.servers.get(&node).is_some_and(|s| faulty || failed(s)) {
             c.kill(node);
         }
         if !c.servers.contains_key(&node) {
@@ -351,7 +397,7 @@ async fn run(seed: u64) -> Result<()> {
     let reads = std::mem::take(&mut *shared.reads.lock().unwrap());
     let known = std::mem::take(&mut *shared.versions.lock().unwrap());
     println!(
-        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}",
+        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}, unreadable {disturbed}",
         versions.len(),
         writes.iter().map(Vec::len).sum::<usize>(),
         shared.abandoned.load(Ordering::SeqCst),

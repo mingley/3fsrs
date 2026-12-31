@@ -34,6 +34,10 @@ const MAX_SUSPECTS: usize = 1024;
 struct State {
     /// Reading them failed, but nobody has looked why.
     suspects: BTreeSet<ChunkId>,
+    /// Damaged, and the last attempt to restore them failed.
+    open: BTreeSet<ChunkId>,
+    /// Where the scrub continues.
+    cursor: Option<ChunkId>,
     /// When a chunk was last seen damaged.
     damaged: BTreeMap<ChunkId, u64>,
     counters: ChunkCounters,
@@ -50,14 +54,30 @@ pub(crate) struct Ledger {
 impl Ledger {
     pub fn suspect(&self, id: &ChunkId) {
         let mut state = self.state.lock().unwrap();
-        if state.suspects.len() < MAX_SUSPECTS && state.suspects.insert(id.clone()) {
+        let known = state.open.contains(id) || state.suspects.len() >= MAX_SUSPECTS;
+        if !known && state.suspects.insert(id.clone()) {
             self.wake.notify_one();
         }
     }
 
-    /// Look at it again later.
+    /// The attempt to restore it failed.
     pub fn postpone(&self, id: ChunkId) {
-        self.state.lock().unwrap().suspects.insert(id);
+        self.state.lock().unwrap().open.insert(id);
+    }
+
+    pub fn repaired(&self) {
+        self.state.lock().unwrap().counters.repaired += 1;
+    }
+
+    pub fn scrubbed_to(&self) -> Option<ChunkId> {
+        self.state.lock().unwrap().cursor.clone()
+    }
+
+    pub fn scrubbed(&self, chunks: u64, next: Option<ChunkId>) {
+        let mut state = self.state.lock().unwrap();
+        state.counters.scrubbed += chunks;
+        state.counters.passes += u64::from(next.is_none());
+        state.cursor = next;
     }
 
     /// Learn from a request that this disk could not serve.
@@ -78,8 +98,14 @@ impl Ledger {
         }
     }
 
-    pub fn take_suspects(&self) -> BTreeSet<ChunkId> {
-        std::mem::take(&mut self.state.lock().unwrap().suspects)
+    /// Chunks to repair. `all` includes those that it failed for before.
+    pub fn take_suspects(&self, all: bool) -> BTreeSet<ChunkId> {
+        let mut state = self.state.lock().unwrap();
+        let mut taken = std::mem::take(&mut state.suspects);
+        if all {
+            taken.append(&mut state.open);
+        }
+        taken
     }
 
     /// The disk really has no good copy of its version of this chunk.
@@ -94,7 +120,11 @@ impl Ledger {
     }
 
     pub fn counters(&self) -> ChunkCounters {
-        self.state.lock().unwrap().counters
+        let state = self.state.lock().unwrap();
+        ChunkCounters {
+            open: state.open.len() as u64,
+            ..state.counters
+        }
     }
 
     /// Why this disk should leave its chain.

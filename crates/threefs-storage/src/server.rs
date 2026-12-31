@@ -27,13 +27,14 @@ use threefs_proto::services::{
 };
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::epoch::{Epoch, not_admitted, unavailable};
 use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::reach::Reach;
+use crate::repair::Step;
 use crate::room;
 use crate::target::Target;
 use crate::wire::{Reply, Request};
@@ -53,7 +54,10 @@ fn max_relays(limits: ServerLimits) -> usize {
 const RETRY: Duration = Duration::from_millis(5);
 /// Between two looks at damaged chunks, and at those that need another one.
 const CHUNK_PAUSE: Duration = Duration::from_millis(50);
-const CHUNK_RETRY: Duration = Duration::from_secs(1);
+const CHUNK_RETRY: Duration = Duration::from_secs(10);
+/// Bytes to read at a time, and the shortest time from one scrub to the next.
+const SCRUB_STEP: u64 = 1 << 20;
+const SCRUB_PERIOD: Duration = Duration::from_secs(24 * 3600);
 const MAX_RETRY: Duration = Duration::from_secs(1);
 
 /// The formatted directory of one target.
@@ -84,6 +88,10 @@ pub struct StorageConfig {
     /// A disk operation that takes longer means that the disk is lost. The
     /// same limit applies to a target that does not answer its peers.
     pub disk_timeout: Duration,
+    /// Bytes per second that each target reads in the background to look for
+    /// damaged chunks, about once a day. Zero turns it off. Damage that a
+    /// request runs into is repaired in any case.
+    pub scrub: u64,
     /// Send heartbeats and follow routing changes in the background. Without
     /// it the caller drives [`StorageServer::heartbeat`] and
     /// [`StorageServer::advance`], for instance with a simulated clock.
@@ -97,6 +105,13 @@ pub struct StorageConfig {
 pub struct ChunkCounters {
     /// Found with bytes that are wrong or cannot be read.
     pub damaged: u64,
+    /// Restored from another replica. A client may also have replaced some.
+    pub repaired: u64,
+    /// Damaged at the moment, and could not be restored yet.
+    pub open: u64,
+    /// Read to look for damage, and how often that covered all chunks.
+    pub scrubbed: u64,
+    pub passes: u64,
 }
 
 /// What a hosted target is doing.
@@ -514,9 +529,9 @@ impl<M: Membership> Node<M> {
         }
     }
 
-    /// Look at chunks that could not be read, and give up the disk if it is
+    /// Restore chunks that could not be read, and give up the disk if it is
     /// getting worse. See `ledger.rs`.
-    async fn check_chunks(&self, host: &Host) -> Result<()> {
+    async fn check_chunks(&self, host: &Host, all: bool) -> Result<()> {
         let Some(target) = host.target.lock().unwrap().clone() else {
             return Ok(());
         };
@@ -524,8 +539,8 @@ impl<M: Membership> Node<M> {
         let epoch = host.current.lock().unwrap().clone();
         let mut result = Ok(());
         if let Some(epoch) = epoch.filter(|epoch| epoch.joined() && epoch.check().is_ok()) {
-            for id in ledger.take_suspects() {
-                if let Err(error) = epoch.examine(&id).await {
+            for id in ledger.take_suspects(all) {
+                if let Err(error) = epoch.repair(&id).await {
                     ledger.postpone(id);
                     result = Err(error);
                 }
@@ -537,6 +552,15 @@ impl<M: Membership> Node<M> {
             return self.leave(host, &target, (chain, version), &reason).await;
         }
         result
+    }
+
+    /// `None` if the target takes part in no chain at the moment.
+    async fn scrub(&self, host: &Host, bytes: u64) -> Result<Option<Step>> {
+        let epoch = host.current.lock().unwrap().clone();
+        match epoch.filter(|epoch| epoch.joined() && epoch.check().is_ok()) {
+            Some(epoch) => epoch.scrub(bytes).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// What a neighbour needs from a target of this server, by the same way.
@@ -1131,16 +1155,30 @@ impl<M: Membership> StorageServer<M> {
         result
     }
 
-    /// Look at every chunk that a request could not read. A target whose disk
+    /// Restore every chunk that a request or a scrub could not read from
+    /// another replica. A target whose disk
     /// damages many of them, or does not accept writes, is given up, unless it
     /// is the last serving member of its chain. The background tasks do this by
     /// themselves.
     pub async fn check_chunks(&self) -> Result<()> {
         let mut result = Ok(());
         for host in &self.node.hosts {
-            result = result.and(self.node.check_chunks(host).await);
+            result = result.and(self.node.check_chunks(host, true).await);
         }
         result
+    }
+
+    /// Read about this many bytes of chunks on each target to look for damage.
+    /// The next call continues there. Returns whether all targets are through.
+    /// [`Self::check_chunks`] then restores what it found. The background tasks
+    /// do this at the rate of [`StorageConfig::scrub`].
+    pub async fn scrub(&self, bytes: u64) -> Result<bool> {
+        let mut done = true;
+        for host in &self.node.hosts {
+            let step = self.node.scrub(host, bytes).await?;
+            done &= step.is_none_or(|step| step.done);
+        }
+        Ok(done)
     }
 
     /// Ask the members of each chain that starts here how much space they have
@@ -1345,11 +1383,32 @@ async fn watch_chunks<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
     let Some(ledger) = target.map(|target| Arc::clone(&target.ledger)) else {
         return;
     };
+    let rate = node.config.scrub;
+    let mut began = Instant::now();
+    let (mut next, mut retry) = (began, began);
     loop {
         // An error repeats until the managers know.
-        let _ = node.check_chunks(&host).await;
+        let all = Instant::now() >= retry;
+        let _ = node.check_chunks(&host, all).await;
+        if all {
+            retry = Instant::now() + CHUNK_RETRY;
+        }
+        if rate > 0 && Instant::now() >= next {
+            next = Instant::now();
+            match node.scrub(&host, SCRUB_STEP).await {
+                Ok(Some(step)) => {
+                    next += Duration::from_micros(step.bytes.saturating_mul(1_000_000) / rate);
+                    if step.done {
+                        next = next.max(began + SCRUB_PERIOD);
+                        began = next;
+                    }
+                }
+                _ => next += MAX_RETRY,
+            }
+        }
         sleep(CHUNK_PAUSE).await;
-        let _ = timeout(CHUNK_RETRY, ledger.wake.notified()).await;
+        let until = if rate > 0 { retry.min(next) } else { retry };
+        let _ = timeout_at(until, ledger.wake.notified()).await;
     }
 }
 

@@ -22,6 +22,7 @@ mod membership;
 mod qos;
 mod reach;
 mod reconfigure;
+mod repair;
 mod replica;
 mod room;
 mod route;

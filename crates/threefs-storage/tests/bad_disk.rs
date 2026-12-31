@@ -118,7 +118,8 @@ async fn the_last_disk_stays_whatever_it_does() -> Result<()> {
         code(c.write(1, "good", 2, "two").await),
         StatusCode::Unavailable
     );
-    c.servers[&1].check_chunks().await?;
+    let failed = c.servers[&1].check_chunks().await;
+    assert_eq!(code(failed), StatusCode::ChecksumMismatch);
     c.settle().await;
     c.check("good", Some("one")).await;
     Ok(())

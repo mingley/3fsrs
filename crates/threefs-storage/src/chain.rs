@@ -552,6 +552,9 @@ impl<T: Transport> Chain<T> {
         {
             return Err(conflict("scrub cursor changed during maintenance"));
         }
+        if page.rows.iter().any(|row| row.digest == Summary::DAMAGED) {
+            return Err(value::damaged());
+        }
         Ok(page)
     }
 

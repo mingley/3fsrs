@@ -316,10 +316,19 @@ impl Epoch {
         flags: FeatureFlags,
     ) -> Result<ChunkVer> {
         self.check()?;
-        let result = self
-            .coordinator
-            .update_if(id, request, guard, op, flags)
-            .await;
+        let attempt = || {
+            let op = op.clone();
+            self.coordinator.update_if(id, request, guard, op, flags)
+        };
+        let mut result = attempt().await;
+        // The head could not read the image that this write builds on. That is
+        // found out before anything is staged. An image that was damaged and
+        // had no write on top of it until now also proves that.
+        if matches!(&result, Err(error) if error.code() == StatusCode::ChecksumMismatch)
+            && matches!(self.repair(id).await, Ok(true))
+        {
+            result = attempt().await;
+        }
         // A failed guard and a full chain are noticed at the head before
         // anything is staged.
         if result.as_ref().is_err_and(|e| {
@@ -334,8 +343,9 @@ impl Epoch {
             StatusCode::VersionMismatch => {
                 ThreeFsError::new(StatusCode::InvalidArgument, error.message())
             }
-            // A member refused its part, but others may have done theirs.
-            StatusCode::TransactionConflict | StatusCode::NotAdmitted => {
+            // A member refused its part, but others may have done theirs. Or
+            // its disk failed, and the chain will soon go on without it.
+            StatusCode::TransactionConflict | StatusCode::NotAdmitted | StatusCode::Internal => {
                 unavailable(error.message())
             }
             _ => error,
@@ -428,20 +438,7 @@ impl Epoch {
         }
     }
 
-    /// Find out what is wrong with a chunk that could not be read here.
-    pub async fn examine(&self, id: &ChunkId) -> Result<()> {
-        let target = &self.core.target;
-        match self.ask(self.core.node, id, Request::Assess).await? {
-            Reply::Damaged { .. } | Reply::DamagedIntent { .. } => {
-                target.ledger.damaged(id, target.health.watched());
-            }
-            // Another version has replaced it.
-            _ => {}
-        }
-        Ok(())
-    }
-
-    async fn ask(&self, at: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {
+    pub async fn ask(&self, at: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {
         let packet = request.packet(self.core.chain, self.version(), id, 1)?;
         let reply = if at == self.core.node {
             self.core.handle(packet).await?

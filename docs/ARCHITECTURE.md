@@ -451,8 +451,16 @@ images enter the hot cache.
   ordinary write replaces the damaged image and keeps the receipts. A replayed
   write that it already holds is compared by length and CRC32C if its bytes are
   gone. This finishes the write but does not repair that copy.
-- **Catching up.** A damaged extent on either side fails the copy to a
-  returning replica until the key is replaced.
+- **Catching up.** The manifest of a returning replica marks its damaged images,
+  and it receives those again. If the serving side is damaged, it is repaired
+  first, if need be from the returning replica. A key that is damaged on both
+  sides fails the copy until it is replaced or removed.
+- **Repair.** [A networked server](../crates/threefs-storage/src/repair.rs)
+  restores a damaged committed version from any other member that has the same
+  version intact. The engine compares length and CRC32C with what it once wrote,
+  writes a new extent and moves the chunk there, so the version stays the same. A
+  key with a write in progress is left to that write. A partial write to a key
+  that is damaged at the head repairs it first.
 
 ### Admission and timeouts
 
@@ -604,7 +612,10 @@ the disk back. Until the limit passes, a stuck disk blocks writes to its chain.
 **Failing disks.** Not every error costs the whole disk
 ([rules](../crates/threefs-storage/src/ledger.rs)). A chunk whose bytes cannot be
 read is treated like one with a wrong checksum, namely as damaged at this
-replica, and clients read it from another one. A disk with 16 different damaged
+replica. Clients read it from another one, and within moments this server
+restores it from there. It also reads all chunks once a day, or at `--scrub-mib`
+MiB/s if that takes longer, to find damage while there are other copies. This
+does not bypass the page cache. A disk with 16 different damaged
 chunks within an hour leaves its chain. So does one that rejects a write, for
 instance with `EIO` or because its file system became read-only. `ENOSPC` and
 `EDQUOT` for chunk data only refuse the write. In the metadata log they fail the

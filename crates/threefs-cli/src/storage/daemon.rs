@@ -23,6 +23,8 @@ use super::{invalid, number};
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longer than any healthy disk takes, even for a sync under load.
 const DISK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Leaves almost all of any disk to requests.
+const SCRUB_MIB: u64 = 10;
 /// How often to look for changes worth a line on standard error.
 const WATCH: Duration = Duration::from_millis(500);
 
@@ -32,7 +34,8 @@ Networked storage servers, one process per host:
        threefs storage format DIR CLUSTER TARGET [--slot-kib N] [--gib N]
        threefs storage run MANAGERS CLUSTER NODE TARGET=DIR [TARGET=DIR ...]
            [--client ADDR] [--peer ADDR] [--advertise CLIENT,PEER]
-           [--connections N] [--peer-connections N] [--allow-remote]
+           [--connections N] [--peer-connections N] [--scrub-mib N]
+           [--allow-remote]
 
 Format an empty directory once for each target. TARGET is a number that is
 unique in the cluster, and CLUSTER is the number the managers were formatted
@@ -59,7 +62,11 @@ A disk that fails a sync, or takes more than 10 s for any operation, leaves
 its chain at once. So does one that rejects a write for any reason but a lack of
 space, or damages 16 chunks within an hour, and a target that gives other servers no answer for that
 long, unless it is the last one of its chain. The other targets keep serving.
-Restart the server to use that target again.";
+Restart the server to use that target again.
+
+Every target is read once a day, or at --scrub-mib MiB/s (default 10, 0 for
+never) if that takes longer. A damaged chunk is restored from another replica.
+Standard error tells how many there were.";
 
 struct Options {
     managers: Vec<String>,
@@ -152,6 +159,7 @@ fn parse(args: &[String], security: Security) -> Result<Options> {
         targets: Vec::new(),
         peer_timeout: PEER_TIMEOUT,
         disk_timeout: DISK_TIMEOUT,
+        scrub: SCRUB_MIB << 20,
         background: true,
         security,
     };
@@ -178,6 +186,9 @@ fn parse(args: &[String], security: Security) -> Result<Options> {
                     .split_once(',')
                     .ok_or_else(|| invalid("expected --advertise CLIENT,PEER"))?;
                 config.advertise = Some((address(client)?, address(peer)?));
+            }
+            "--scrub-mib" => {
+                config.scrub = u64::from(number::<u32>(value, arg)?) << 20;
             }
             "--connections" => config.client_limits = limits(value)?,
             "--peer-connections" => config.peer_limits = limits(value)?,
@@ -240,8 +251,15 @@ fn describe(status: &TargetStatus) -> String {
     if status.full {
         line.push_str(", refuses new data because a replica is full");
     }
-    if status.chunks.damaged > 0 {
-        line.push_str(&format!(", {} chunks were damaged", status.chunks.damaged));
+    let chunks = &status.chunks;
+    if chunks.damaged > 0 {
+        line.push_str(&format!(
+            ", {} damaged chunks, {} restored, {} open",
+            chunks.damaged, chunks.repaired, chunks.open
+        ));
+    }
+    if chunks.passes > 0 {
+        line.push_str(&format!(", scrubbed {} times", chunks.passes));
     }
     if let Some(trouble) = &status.trouble {
         line.push_str(&format!(" ({trouble})"));
@@ -354,6 +372,8 @@ mod tests {
         assert_eq!(config.targets[1].id, TargetId(6));
         assert_eq!(config.targets[1].path, Path::new("/disk/six"));
         assert!(config.client.ip().is_loopback() && config.peer.ip().is_loopback());
+        assert_eq!(config.scrub, 10 << 20);
+        assert_eq!(parsed(&format!("{base} --scrub-mib 0"))?.scrub, 0);
 
         let public = "--client 10.0.0.1:1 --peer 10.1.0.1:2";
         assert!(parsed(&format!("{base} {public}")).is_err());
@@ -372,6 +392,7 @@ mod tests {
             "a:1 77 3 5=/disk --client",
             "a:1 77 3 5=/disk --client host:1",
             "a:1 77 3 5=/disk --gib 16",
+            "a:1 77 3 5=/disk --scrub-mib -1",
             "a:1 77 3 5=/disk --unknown 1",
         ] {
             let error = parsed(bad).err().map(|error| error.code());

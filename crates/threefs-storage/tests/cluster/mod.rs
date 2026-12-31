@@ -327,6 +327,7 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
         }],
         peer_timeout: Duration::from_millis(PEER_TIMEOUT.load(Ordering::SeqCst)),
         disk_timeout: Duration::from_millis(DISK_TIMEOUT.load(Ordering::SeqCst)),
+        scrub: 0,
         background,
         security: Default::default(),
     }

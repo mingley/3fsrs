@@ -451,16 +451,141 @@ async fn a_client_finds_and_replaces_a_damaged_chunk() -> Result<()> {
     assert_eq!(intact.summary, ChunkSummary::Data(3));
     let put = || ChunkChange::Put("new".into());
     let version = found.version;
-    for guard in [ChunkGuard::Any, ChunkGuard::Version(version)] {
-        let exact = guard != ChunkGuard::Any;
-        let result = update(address(&c, 1), c.at(), "key", 2, guard, put()).await;
-        if exact {
-            assert_eq!(result?, 2);
-        } else {
-            assert_eq!(code(result), StatusCode::ChecksumMismatch);
-        }
-    }
+    let guard = ChunkGuard::Version(version);
+    let new = update(address(&c, 1), c.at(), "key", 2, guard, put()).await;
+    assert_eq!(new?, 2);
     c.check("key", Some("new")).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scrub_restores_a_damaged_chunk_on_any_replica() -> Result<()> {
+    for node in 1..=3 {
+        let mut c = Cluster::new(&format!("damage-scrub{node}"), 3).await?;
+        for key in ["a", "key", "z"] {
+            c.write(1, key, 1, "old").await?;
+        }
+        rot_offline(&mut c, node).await?;
+        c.start(node).await?;
+        c.settle().await;
+        let server = &c.servers[&node];
+        let mut steps = 1;
+        while !server.scrub(1).await? {
+            steps += 1;
+        }
+        assert_eq!(steps, 3);
+        assert_eq!(
+            code(c.read(node, "key").await),
+            StatusCode::ChecksumMismatch
+        );
+        server.check_chunks().await?;
+        c.check("key", Some("old")).await;
+        let chunks = server.status()[0].chunks;
+        assert_eq!((chunks.damaged, chunks.repaired, chunks.open), (1, 1, 0));
+        assert_eq!((chunks.scrubbed, chunks.passes), (3, 1));
+
+        // It survives a restart, and nothing is left to repair.
+        c.kill(node);
+        c.start(node).await?;
+        c.settle().await;
+        assert!(c.servers[&node].scrub(u64::MAX).await?);
+        c.servers[&node].check_chunks().await?;
+        assert_eq!(c.servers[&node].status()[0].chunks.damaged, 0);
+        c.write(1, "key", 2, "new").await?;
+        c.check("key", Some("new")).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_server_scrubs_and_repairs_by_itself() -> Result<()> {
+    let mut c = Cluster::new("damage-loop", 3).await?;
+    c.write(1, "key", 1, "old").await?;
+    c.write(1, "z", 1, "old").await?;
+    rot_offline(&mut c, 2).await?;
+    let mut config = cluster::config(&c.root, 2, true);
+    config.scrub = 1 << 30;
+    c.start_with(config).await?;
+    let repaired = |c: &Cluster| c.servers[&2].status()[0].chunks.repaired;
+    for _ in 0..1000 {
+        if repaired(&c) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(repaired(&c), 1);
+    c.settle().await;
+    c.check("key", Some("old")).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_read_is_enough_for_a_repair() -> Result<()> {
+    let mut c = Cluster::new("damage-read", 3).await?;
+    c.write(1, "key", 1, "old").await?;
+    c.write(1, "z", 1, "old").await?;
+    rot_offline(&mut c, 2).await?;
+    c.start(2).await?;
+    c.settle().await;
+    assert_eq!(code(c.read(2, "key").await), StatusCode::ChecksumMismatch);
+    c.servers[&2].check_chunks().await?;
+    c.check("key", Some("old")).await;
+
+    // A write that needs the old bytes repairs the head first.
+    rot_offline(&mut c, 1).await?;
+    c.start(1).await?;
+    c.settle().await;
+    let head = c.servers[&1].addresses().0;
+    let partial = ChunkChange::Write(1, "X".into());
+    let version = update(head, c.at(), "key", 2, ChunkGuard::Any, partial).await?;
+    assert_eq!(version, 2);
+    c.check("key", Some("oXd")).await;
+    assert_eq!(c.servers[&1].status()[0].chunks.repaired, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damage_on_either_side_does_not_keep_a_replica_from_catching_up() -> Result<()> {
+    for serving in [false, true] {
+        let mut c = Cluster::new(&format!("damage-sync{serving}"), 2).await?;
+        c.write(1, "key", 1, "old").await?;
+        c.write(1, "z", 1, "old").await?;
+        rot_offline(&mut c, 2 - u32::from(serving)).await?;
+        if serving {
+            // The other copy is intact but outdated as a whole.
+            c.start(1).await?;
+            c.settle().await;
+            c.kill(2);
+        }
+        c.expire().await;
+        c.settle().await;
+        assert_eq!(c.serving(), [1]);
+        c.write(1, "z", 2, "new").await?;
+        c.start(2).await?;
+        c.settle().await;
+        assert_eq!(c.serving(), [1, 2]);
+        c.check("key", Some("old")).await;
+        c.check("z", Some("new")).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damage_without_another_copy_stays_visible() -> Result<()> {
+    let mut c = Cluster::new("damage-lost", 1).await?;
+    c.write(1, "key", 1, "old").await?;
+    c.write(1, "z", 1, "old").await?;
+    rot_offline(&mut c, 1).await?;
+    c.start(1).await?;
+    c.settle().await;
+    for _ in 0..2 {
+        assert_eq!(code(c.read(1, "key").await), StatusCode::ChecksumMismatch);
+        let failed = c.servers[&1].check_chunks().await;
+        assert_eq!(code(failed), StatusCode::ChecksumMismatch);
+        let chunks = c.servers[&1].status()[0].chunks;
+        assert_eq!((chunks.damaged, chunks.repaired, chunks.open), (1, 0, 1));
+    }
+    c.check("z", Some("old")).await;
     Ok(())
 }
 

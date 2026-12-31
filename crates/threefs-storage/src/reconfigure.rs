@@ -44,6 +44,8 @@ use crate::epoch::{Epoch, unavailable};
 use crate::replica::{commit_image, same_bytes};
 use crate::wire::{Image, MAX_PAGE, Reply, Request, Stamp, Summary};
 
+type Loaded = (Option<([u8; 32], Image)>, Option<ChunkVer>);
+
 fn diverged(id: &ChunkId, reason: &str) -> ThreeFsError {
     ThreeFsError::new(
         StatusCode::ChecksumMismatch,
@@ -53,7 +55,7 @@ fn diverged(id: &ChunkId, reason: &str) -> ThreeFsError {
 
 /// Run disk work on the engine away from the async workers. The caller owns
 /// the target's transition lock, so no newer chain version is active yet.
-async fn on_disk<T: Send + 'static>(
+pub(crate) async fn on_disk<T: Send + 'static>(
     epoch: &Epoch,
     work: impl FnOnce(&ChunkEngine) -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -324,19 +326,16 @@ impl Epoch {
         let gates = self.core.copies.as_ref().expect("feeding replica");
         let _key = gates.lock(id).await;
         self.check()?;
-        let key = id.clone();
-        let (committed, pending) = on_disk(self, move |engine| {
-            let committed = match engine.get(&key) {
-                Ok(chunk) => {
-                    let image = load(&chunk)?;
-                    Some((image.digest(), image))
-                }
-                Err(error) if error.code() == StatusCode::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            Ok((committed, engine.pending(&key).map(|c| c.meta().version)))
-        })
-        .await?;
+        let mut mine = self.load(id).await;
+        if mine
+            .as_ref()
+            .is_err_and(|error| error.code() == StatusCode::ChecksumMismatch)
+        {
+            // Another replica may have it, even the one that catches up.
+            self.repair(id).await?;
+            mine = self.load(id).await;
+        }
+        let (committed, pending) = mine?;
         // A key without a committed version only has a write in progress. It
         // reaches the successor when the head completes it.
         let Some((digest, image)) = committed else {
@@ -345,10 +344,15 @@ impl Epoch {
         let mut known = row.map(|row| (row.version, row.digest));
         if pending.is_some() || known.is_some_and(|(version, _)| version > image.version) {
             // An interrupted write may have reached the successor already.
-            let theirs = self.inspect(to, id).await?.committed;
-            known = theirs.map(|image| (image.version, image.digest()));
+            let theirs = self.holding(to, id).await?;
+            let intact = theirs.intact.committed;
+            let digest = intact.map_or(Summary::DAMAGED, |image| image.digest());
+            known = theirs.committed.map(|version| (version, digest));
         }
         match known {
+            Some((version, Summary::DAMAGED)) if version == image.version => {
+                self.send_copy(to, id, image).await
+            }
             Some((version, theirs)) if version == image.version => {
                 if theirs != digest {
                     return Err(diverged(id, "different data at the successor"));
@@ -361,16 +365,35 @@ impl Epoch {
                 }
                 Ok(())
             }
-            _ => {
-                let install =
-                    Request::Install(image).packet(self.core.chain, self.version(), id, 1)?;
-                let reply = self.core.links.send(to, install).await?;
-                match Reply::decode(&reply)? {
-                    Reply::Ack => Ok(()),
-                    _ => Err(unavailable("invalid copy acknowledgement")),
-                }
-            }
+            _ => self.send_copy(to, id, image).await,
         }
+    }
+
+    async fn send_copy(&self, to: NodeId, id: &ChunkId, image: Image) -> Result<()> {
+        let install = Request::Install(image).packet(self.core.chain, self.version(), id, 1)?;
+        let reply = self.core.links.send(to, install).await?;
+        match Reply::decode(&reply)? {
+            Reply::Ack => Ok(()),
+            _ => Err(unavailable("invalid copy acknowledgement")),
+        }
+    }
+
+    /// The committed image of a key with its digest, and the version of a
+    /// write in progress.
+    async fn load(&self, id: &ChunkId) -> Result<Loaded> {
+        let id = id.clone();
+        on_disk(self, move |engine| {
+            let committed = match engine.get(&id) {
+                Ok(chunk) => {
+                    let image = load(&chunk)?;
+                    Some((image.digest(), image))
+                }
+                Err(error) if error.code() == StatusCode::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            Ok((committed, engine.pending(&id).map(|c| c.meta().version)))
+        })
+        .await
     }
 }
 

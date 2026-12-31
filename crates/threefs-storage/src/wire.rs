@@ -5,7 +5,8 @@
 //! shares its immutable frame allocation. The outer RPC supplies both CRCs.
 //! Read replies carry a one-byte tag. Bit 1 marks a dirty replica, bit 0
 //! indicates a committed version. Only a clean hit includes image bytes.
-//! Scrub pages return sorted IDs, u32 versions and 32-byte SHA-256 hashes.
+//! Scrub pages return sorted IDs, u32 versions and 32-byte SHA-256 hashes. A
+//! hash of zeros stands for a damaged image.
 //! The next ID is the first unreturned key and is inclusive on resume.
 
 mod listing;
@@ -144,6 +145,11 @@ pub struct Summary {
 pub struct Manifest {
     pub rows: VecDeque<Summary>,
     pub next: Option<ChunkId>,
+}
+
+impl Summary {
+    /// Instead of a digest, if the replica cannot read its copy.
+    pub const DAMAGED: [u8; 32] = [0; 32];
 }
 
 impl Manifest {
