@@ -161,6 +161,43 @@ its log. Same machine as above.
 The median rate rose in every row, though many ranges overlap. Some p99 values
 rose as well. An idle store now keeps up to 1 MiB of zeros in its log.
 
+## Tried and not adopted: values in the log
+
+A write syncs its value and then its log record. A prototype appended the value
+to the log as well, with a single sync, and wrote the extent without waiting for
+it. Another thread zeroed log space 64 MiB at a time and synced the extents after
+every 64 MiB of log. Medians of three alternating rounds of one second per phase,
+against the engine with reserved log space:
+
+| Operation | Value | Threads | Engine, ops/s | In log, ops/s | Ratio | p99 engine, us | p99 in log, us | Max engine, us | Max in log, us |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `put` | 4 KiB | 1 | 8,708 | 14,327 | 1.65 | 287 | 202 | 4,544 | 4,962 |
+| `put` | 4 KiB | 4 | 15,927 | 24,273 | 1.52 | 738 | 472 | 3,024 | 7,836 |
+| `put` | 4 KiB | 16 | 28,704 | 49,951 | 1.74 | 1,550 | 4,237 | 3,797 | 13,670 |
+| `put` | 4 KiB | 64 | 51,413 | 61,528 | 1.20 | 2,678 | 8,563 | 6,595 | 25,453 |
+| `put` | 16 KiB | 1 | 8,182 | 11,366 | 1.39 | 462 | 394 | 2,908 | 5,844 |
+| `put` | 16 KiB | 16 | 24,288 | 20,265 | 0.83 | 1,575 | 6,650 | 4,056 | 16,675 |
+| `put` | 16 KiB | 64 | 37,463 | 24,219 | 0.65 | 3,294 | 28,615 | 6,013 | 31,028 |
+| `stage_commit` | 4 KiB | 1 | 5,781 | 7,823 | 1.35 | 398 | 325 | 2,562 | 5,604 |
+| `stage_commit` | 4 KiB | 4 | 10,449 | 10,893 | 1.04 | 1,064 | 1,024 | 4,425 | 11,358 |
+| `stage_commit` | 4 KiB | 16 | 23,366 | 29,014 | 1.24 | 1,528 | 1,447 | 5,414 | 17,518 |
+| `stage_commit` | 4 KiB | 64 | 39,288 | 42,657 | 1.09 | 3,359 | 11,983 | 7,862 | 25,673 |
+| `stage_commit` | 16 KiB | 1 | 4,902 | 5,895 | 1.20 | 567 | 715 | 4,771 | 14,070 |
+| `stage_commit` | 16 KiB | 16 | 18,772 | 16,845 | 0.90 | 2,216 | 11,625 | 4,406 | 18,544 |
+| `stage_commit` | 16 KiB | 64 | 27,902 | 18,332 | 0.66 | 4,736 | 29,178 | 10,653 | 33,142 |
+
+At 4 KiB the rate rises, but from 16 threads the p99 of a put triples. At 16 KiB
+and 16 threads or more it is slower as well. Every value reaches the disk twice,
+plus once more as zeros, and those writes delay the syncs. At 64 KiB the
+prototype lost at 16 and 64 threads even with all of its space zeroed before the
+timed phases. Without zeroed space it was no faster than the engine at 4 KiB.
+
+The prototype also left out recovery. A batch of values spans many pages under
+one sync, so a power cut can leave holes that the current log format cannot tell
+from damage. The remaining case for it is 4 KiB values with at most four writers,
+where p99 also improved. Reusing old log space instead of zeroing more, which
+this did not test, might reduce the stalls.
+
 ## Three replicas over loopback TCP
 
 `chain_load` on the same machine, medians of five alternating one-second runs.
