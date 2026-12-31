@@ -44,6 +44,12 @@ BlobKV timestamps come from clients. Clock skew between clients can therefore
 order concurrent writes against real time, as it can upstream. Tombstones stay
 until `purge_tombstones` is called with a retention period.
 
+On a running cluster the commands keep the records of BlobKV keys on the chains
+of the first version of chain table 1. Adding chains later therefore loses no
+key. New values use all chains of the current version, but records do not move
+to the new ones. A cached blob whose chain choice changes is a miss, and is
+written again.
+
 ## Not implemented
 
 - Access timestamps, writing new blobs directly as stripes, and migration

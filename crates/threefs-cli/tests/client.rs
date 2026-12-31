@@ -47,8 +47,8 @@ fn cli(certificate: Option<&str>, args: &[&str], input: &[u8]) -> Output {
 }
 
 impl Site {
-    fn new(certified: bool) -> Self {
-        let name = format!("client-{certified}-{}", std::process::id());
+    fn new(name: &str, certified: bool) -> Self {
+        let name = format!("client-{name}-{}", std::process::id());
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&root).unwrap();
         let probes: Vec<_> = (0..8)
@@ -92,27 +92,25 @@ impl Site {
         );
         site.serve("manager-1", &["mgmtd", "run", &manager, &managers]);
         for id in 1..=3 {
-            let target = site.dir(&format!("target{id}"));
             let id_text = id.to_string();
-            site.eventually(None, &["storage", "format", &target, "77", &id_text], b"");
-            let target = format!("{id}={target}");
+            let targets = [id, id + 3].map(|target| {
+                let dir = site.dir(&format!("target{target}"));
+                let format = ["storage", "format", &dir, "77", &target.to_string()];
+                site.eventually(None, &format, b"");
+                format!("{target}={dir}")
+            });
             let (client, peer) = (&addrs[2 * id - 1], &addrs[2 * id]);
             let place = ["--client", client, "--peer", peer];
-            let run = ["storage", "run", &managers, "77", &id_text, &target];
-            site.serve(&format!("storage-{id}"), &[&run[..], &place].concat());
+            let run = ["storage", "run", &managers, "77", &id_text];
+            site.serve(
+                &format!("storage-{id}"),
+                &[&run[..], &[&targets[0], &targets[1]], &place].concat(),
+            );
         }
         let admin = site.certificate("admin-1");
-        let send = ["mgmtd", "send", &managers];
-        site.eventually(
-            admin.as_deref(),
-            &send,
-            br#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#,
-        );
-        site.eventually(
-            admin.as_deref(),
-            &send,
-            br#"{"SetTable":{"id":1,"chains":[1]}}"#,
-        );
+        site.manage(r#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#);
+        site.manage(r#"{"SetChain":{"id":2,"targets":[4,5,6]}}"#);
+        site.manage(r#"{"SetTable":{"id":1,"chains":[1]}}"#);
         let metadata = format!("1={}", addrs[7]);
         site.eventually(
             admin.as_deref(),
@@ -138,6 +136,12 @@ impl Site {
             ],
         );
         site
+    }
+
+    fn manage(&self, change: &str) {
+        let admin = self.certificate("admin-1");
+        let send = ["mgmtd", "send", &self.managers];
+        self.eventually(admin.as_deref(), &send, change.as_bytes());
     }
 
     fn dir(&self, name: &str) -> String {
@@ -206,6 +210,40 @@ impl Site {
 }
 
 #[test]
+fn tables_keep_their_keys_when_the_cluster_grows() {
+    let site = Site::new("grown", false);
+    let cluster = format!("cluster:{}", site.managers);
+    let run = |op: &str, rest: &[&str], input: &[u8]| {
+        let args = [&["blobkv", op, &cluster, "t"], rest].concat();
+        let output = cli(None, &args, input);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output.stdout
+    };
+    // Too large to live in the record of the key.
+    let value = |n: u8| vec![n; 10_000];
+    let keys: Vec<_> = (0..12).map(|n| (n, format!("key-{n}"))).collect();
+    let check = |keys: &[(u8, String)]| {
+        for (n, key) in keys {
+            assert_eq!(run("get", &[key], b""), value(*n), "{key}");
+        }
+    };
+    let (old, new) = keys.split_at(8);
+    for (n, key) in old {
+        run("put", &[key], &value(*n));
+    }
+    site.manage(r#"{"SetTable":{"id":1,"chains":[1,2]}}"#);
+    check(old);
+    for (n, key) in new {
+        run("put", &[key], &value(*n));
+    }
+    let report = String::from_utf8(run("maintain", &[], b"")).unwrap();
+    assert!(report.contains("chain 1:") && report.contains("chain 2:"));
+    check(&keys);
+    let listed = run("ls", &[], b"");
+    assert_eq!(listed.iter().filter(|&&byte| byte == b'\n').count(), 12);
+}
+
+#[test]
 fn client_commands_outlive_a_storage_server() {
     outlive_a_storage_server(false);
 }
@@ -216,7 +254,7 @@ fn client_commands_with_certificates_outlive_a_storage_server() {
 }
 
 fn outlive_a_storage_server(certified: bool) {
-    let mut site = Site::new(certified);
+    let mut site = Site::new(if certified { "secure" } else { "plain" }, certified);
     let certificate = site.certificate("client-1");
     let cluster = format!("cluster:{}", site.managers);
     let run = |args: &[&str], input: &[u8]| -> Vec<u8> {

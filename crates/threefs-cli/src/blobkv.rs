@@ -34,7 +34,7 @@ pub fn open<S: ChunkStore>(space: Space<S>, table: &str) -> Result<BlobKvClient<
         return Err(invalid(USAGE));
     }
     id[..name.len()].copy_from_slice(name);
-    let config = BlobKvConfig::new(id, space.chains.clone(), space.chains);
+    let config = BlobKvConfig::new(id, space.key_chains, space.chains);
     BlobKvClient::new(space.store, space.client, config)
 }
 
@@ -68,7 +68,10 @@ async fn work<S: ChunkStore>(
     key: Bytes,
     out: &mut impl Write,
 ) -> Result<()> {
-    let chains = space.chains.clone();
+    let chains = match op {
+        "maintain" => space.all_chains.clone(),
+        _ => space.key_chains.clone(),
+    };
     let kv = open(space, table)?;
     match op {
         "put" => {

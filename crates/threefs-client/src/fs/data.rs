@@ -62,12 +62,18 @@ impl ChainTables {
     /// The chains of the newest known version of a table.
     #[must_use]
     pub fn newest(&self, id: ChainTableId) -> Option<Vec<ChainId>> {
+        self.history(id).pop()
+    }
+
+    /// The chains of every known version of a table, from the oldest.
+    #[must_use]
+    pub fn history(&self, id: ChainTableId) -> Vec<Vec<ChainId>> {
         let tables = self.0.tables.read().expect("chain table lock");
         let all = (id, ChainTableVersion(0))..=(id, ChainTableVersion(u32::MAX));
         tables
             .range(all)
-            .next_back()
             .map(|(_, chains)| chains.clone())
+            .collect()
     }
 
     /// Every chain in the newest known version of any table.

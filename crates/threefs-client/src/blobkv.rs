@@ -37,8 +37,10 @@ const ATTEMPTS: usize = 16;
 pub struct BlobKvConfig {
     /// Isolates the keys of one table. Never reuse it for another purpose.
     pub table: [u8; 16],
-    /// Placement of records. May only grow by copying the table elsewhere,
-    /// because the record of an existing key would no longer be found.
+    /// Placement of records. Never change it, because the record of an
+    /// existing key would no longer be found, and maintenance would take its
+    /// data for garbage. In a cluster, use the first version of a chain table,
+    /// see [`ChainTables::history`](crate::fs::ChainTables::history).
     pub key_chains: Vec<ChainId>,
     /// Placement of new chunks. May change freely, but maintenance has to
     /// visit every chain that ever held data.

@@ -45,6 +45,7 @@ pub struct Cluster {
     managers: Arc<ManagerClient>,
     security: Security,
     routes: Arc<ManagedMembership>,
+    retry_for: Duration,
     store: Arc<NetworkStore<ManagedMembership>>,
     tables: ChainTables,
 }
@@ -108,6 +109,7 @@ impl Cluster {
             managers,
             security,
             routes,
+            retry_for: config.retry_for,
             store: Arc::new(store),
             tables,
         })
@@ -129,6 +131,13 @@ impl Cluster {
 
     pub fn store(&self) -> &Arc<NetworkStore<ManagedMembership>> {
         &self.store
+    }
+
+    /// The same storage for reads that do not count as use of the data, see
+    /// [`NetworkStore::in_background`].
+    pub fn background_store(&self) -> Arc<NetworkStore<ManagedMembership>> {
+        let client = Arc::clone(self.storage());
+        Arc::new(NetworkStore::in_background(client, self.retry_for))
     }
 
     pub fn tables(&self) -> &ChainTables {

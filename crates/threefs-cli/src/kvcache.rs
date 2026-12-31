@@ -77,7 +77,14 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 let space = Space::local(local::chains(dir).await?);
                 work(space, op, table, key, out).await
             }
-            Place::Cluster(cluster) => work(Space::cluster(&cluster)?, op, table, key, out).await,
+            Place::Cluster(cluster) => {
+                let mut space = Space::cluster(&cluster)?;
+                // Looking at a table must not make its blobs seem used.
+                if matches!(op, "ls" | "collect" | "stat") {
+                    space.store = cluster.background_store();
+                }
+                work(space, op, table, key, out).await
+            }
         }
     })
 }
@@ -89,7 +96,10 @@ async fn work<S: ChunkStore>(
     key: Option<BlobKey>,
     out: &mut impl Write,
 ) -> Result<()> {
-    let chains = space.chains.clone();
+    let chains = match op {
+        "collect" => space.all_chains.clone(),
+        _ => space.chains.clone(),
+    };
     let cache = open(space, table)?;
     let Some(key) = key else {
         let mut failures = Vec::new();

@@ -1,6 +1,7 @@
 //! What the client commands work on: a complete cluster of one process in one
 //! directory, or a running cluster behind its managers.
 
+use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -50,7 +51,13 @@ pub async fn place(name: &str) -> Result<Place<'_>> {
 /// Storage for cached blobs and tables.
 pub struct Space<S> {
     pub store: S,
+    /// For new data.
     pub chains: Vec<ChainId>,
+    /// For the records of BlobKV keys. It never changes, since they could not
+    /// be found otherwise.
+    pub key_chains: Vec<ChainId>,
+    /// Every chain that may hold data.
+    pub all_chains: Vec<ChainId>,
     pub client: ClientId,
 }
 
@@ -59,6 +66,8 @@ impl Space<Chains> {
         Self {
             store,
             chains: chain_ids(),
+            key_chains: chain_ids(),
+            all_chains: chain_ids(),
             client: client_id(),
         }
     }
@@ -70,9 +79,13 @@ impl Space<Remote> {
     pub fn cluster(cluster: &Cluster) -> Result<Self> {
         // Random, because any number of processes can use a cluster.
         let half = || u128::from(RandomState::new().build_hasher().finish());
+        let history = cluster.tables().history(TABLE);
+        let all: BTreeSet<_> = history.iter().flatten().copied().collect();
         Ok(Self {
             store: Arc::clone(cluster.store()),
             chains: cluster.chains(TABLE)?,
+            key_chains: history.into_iter().next().unwrap_or_default(),
+            all_chains: all.into_iter().collect(),
             client: ClientId(half() << 64 | half()),
         })
     }
