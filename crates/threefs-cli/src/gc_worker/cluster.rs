@@ -114,24 +114,6 @@ fn existing(routing: &RoutingInfo, chains: impl Iterator<Item = ChainId>) -> Vec
     chains.into_iter().filter(exists).collect()
 }
 
-/// The record of a BlobKV key is looked up on the chain that the key list
-/// names. Under another list the records would seem to be gone, and all their
-/// data dead.
-fn check_key_chains(routing: &RoutingInfo) -> Result<()> {
-    let table = routing.tables.get(&TABLE);
-    let moved = table.is_some_and(|table| {
-        let mut earlier = table.previous.values();
-        earlier.any(|chains| *chains != table.chains)
-    });
-    if moved {
-        return Err(ThreeFsError::new(
-            StatusCode::PreconditionFailed,
-            "nothing removed: chain table 1 has changed, and BlobKV cannot find older keys then",
-        ));
-    }
-    Ok(())
-}
-
 struct Collector {
     cluster: Cluster,
     work: Work,
@@ -178,9 +160,9 @@ impl Collector {
                 Report::Files(it.run().await)
             }
             Work::Blobs { table, rules } => {
-                check_key_chains(&routing)?;
                 let space = Space::cluster(&self.cluster)?;
-                let keys = space.chains.clone();
+                // Fixed since the table was created, unlike where new data goes.
+                let keys = space.key_chains.clone();
                 let client = Arc::new(blobkv::open(space, table)?);
                 let it = BlobCollector::new(client, chains, keys, *rules, CONCURRENCY)?;
                 Report::Blobs(it.run().await)
@@ -290,10 +272,6 @@ mod tests {
             .insert(threefs_core::CrEcMappingId(1), mapping);
         assert_eq!(file_chains(&routing), ids(&[1, 2, 3, 5]));
         assert_eq!(cached_chains(&routing), ids(&[1, 2, 3]));
-        let error = check_key_chains(&routing).unwrap_err();
-        assert_eq!(error.code(), StatusCode::PreconditionFailed);
-        routing.tables.insert(id(1), table(&[1, 2], &[1, 2]));
-        check_key_chains(&routing).unwrap();
         assert!(cached_chains(&RoutingInfo::default()).is_empty());
     }
 }

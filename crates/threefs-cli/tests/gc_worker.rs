@@ -299,7 +299,7 @@ fn the_collector_follows_reads_on_a_cluster_and_survives_a_lost_server() {
     ];
     drop(servers.remove(2));
     let cache = site.serve("worker-1", &args);
-    // Listing the blobs would count as using them.
+    // Reads by a client would keep it.
     eventually("the last blob is idle", || {
         let lines = cache.lines.lock().unwrap();
         lines.iter().any(|line| line.contains(" expired=1 "))

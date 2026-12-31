@@ -29,9 +29,9 @@ pass prints a full report. Run one process per table and kind. Each pass asks th
 managers for the current chains and covers those of every earlier version of the
 chain table, because old data stays where it was written.
 
-- **BlobKV after a change of chain table 1:** the collector refuses to work.
-  BlobKV looks up a key on the chain that the current list names. Under another
-  list it would not find older keys, and their data would look dead.
+- **BlobKV after a change of chain table 1:** the records of keys stay on the
+  chains of its first version, and that is where the collector looks them up.
+  Chunks are looked for on the chains of every version.
 - **`files` on a cluster:** an inode has to be missing for a day, and the worker
   remembers that only while it runs. A single pass therefore reports and removes
   nothing, unless it gets `--wait=0`.
@@ -73,7 +73,8 @@ and is lost in a restart.
 
 Only versioned reads count, which is how cached blobs are read, and only without
 the `BACKGROUND` flag. Looking up a blob or listing a table through an ordinary
-client counts as use, because both read the head of the blob. The collector asks
+client counts as use, because both read the head of the blob. `threefs kvcache ls`,
+`stat` and `collect` read in the background and do not count. The collector asks
 every serving replica with `list_accesses`, at the chain version of one routing
 snapshot. If the chain changed meanwhile, the page fails and the next pass
 repeats it.
