@@ -1,7 +1,7 @@
 //! Which chains to convert and where their fragments go, from the routing
 //! table that the management daemon publishes.
 
-use threefs_core::{ChainId, PublicTargetState, Result, StatusCode, ThreeFsError};
+use threefs_core::{ChainId, CrEcMappingId, PublicTargetState, Result, StatusCode, ThreeFsError};
 use threefs_mgmtd::{Codec, CrEcMappingInfo, RoutingInfo};
 
 use crate::{EncodingArgs, Group, Layout, MatrixKind};
@@ -22,6 +22,19 @@ pub fn serving(routing: &RoutingInfo, chain: ChainId) -> bool {
             })
         })
     })
+}
+
+/// The groups of every usable mapping, and what is wrong with the others.
+#[must_use]
+pub fn all_groups(routing: &RoutingInfo) -> (Vec<Group>, Vec<(CrEcMappingId, ThreeFsError)>) {
+    let (mut found, mut broken) = (Vec::new(), Vec::new());
+    for (&id, mapping) in &routing.mappings {
+        match groups(routing, mapping) {
+            Ok(groups) => found.extend(groups),
+            Err(error) => broken.push((id, error)),
+        }
+    }
+    (found, broken)
 }
 
 /// The chain groups of one mapping. Group i of the replicated table uses group
@@ -73,7 +86,7 @@ pub fn groups(routing: &RoutingInfo, mapping: &CrEcMappingInfo) -> Result<Vec<Gr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use threefs_core::{ChainTableId, CrEcMappingId, LocalTargetState, NodeId, TargetId};
+    use threefs_core::{ChainTableId, LocalTargetState, NodeId, TargetId};
     use threefs_mgmtd::{Command, EncodingArgs as Args};
 
     /// Chains 1..=4 in groups of two. Chains 11..=16 hold 2+1 fragments.
@@ -132,6 +145,11 @@ mod tests {
         moved.ec_version.0 += 1;
         let mut words = good;
         words.encoding.word_size = 16;
+        let mut mixed = routing.clone();
+        mixed.mappings.insert(CrEcMappingId(9), wide.clone());
+        let (usable, broken) = all_groups(&mixed);
+        assert_eq!((usable.len(), broken.len()), (2, 1));
+        assert_eq!(broken[0].0, CrEcMappingId(9));
         for mapping in [wide, moved, words] {
             assert!(groups(&routing, &mapping).is_err());
         }

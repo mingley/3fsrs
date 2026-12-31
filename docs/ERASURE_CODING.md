@@ -9,6 +9,11 @@ and `RemoteChains` to networked storage servers. The latter follows routing. It
 repeats an update only if no server can have received or accepted it.
 **Not a daemon yet:** `threefs ec-worker` still reports that it is unimplemented.
 
+`Scheduled` runs the worker for good: by default it converts every ten minutes,
+repairs every hour and reads every fragment once a week. It renews its groups from
+the mappings before each pass, and keeps the last ones if the managers do not
+answer. The weekly check starts counting again when the process restarts.
+
 ## Stripes
 
 A key stays on its replicated chain for good. Its value is either data or, once
