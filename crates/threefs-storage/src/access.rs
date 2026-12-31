@@ -138,6 +138,8 @@ mod tests {
 
     #[test]
     fn a_full_log_forgets_the_oldest_reads_and_admits_it() {
+        // The mutexes of other systems need more than the 4 bytes of a futex.
+        #[cfg(target_os = "linux")]
         assert_eq!(size_of::<Mutex<Bucket>>(), 128);
         let log = AccessLog::with_buckets(4, 100);
         assert_eq!(

@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rustix::thread::{CpuSet, sched_setaffinity};
 use threefs_core::{ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, Result, Uid};
 use threefs_meta::{
     Arbiter, FixedChains, LocalArbiter, MetaServer, MetaStore, NoStorage, Replica, ReplicaNetwork,
@@ -29,14 +28,22 @@ use tokio::runtime::{Builder, Runtime};
 const DIRECTORIES: u64 = 64;
 const FILES: u64 = 100;
 
+/// Only Linux can pin a thread. Elsewhere the servers share all processors.
+fn pin(processors: std::ops::Range<usize>) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut set = rustix::thread::CpuSet::new();
+        processors.for_each(|at| set.set(at));
+        rustix::thread::sched_setaffinity(None, &set).unwrap();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = processors;
+}
+
 fn pinned(processors: std::ops::Range<usize>, threads: usize) -> Runtime {
     Builder::new_multi_thread()
         .worker_threads(threads)
-        .on_thread_start(move || {
-            let mut set = CpuSet::new();
-            processors.clone().for_each(|at| set.set(at));
-            sched_setaffinity(None, &set).unwrap();
-        })
+        .on_thread_start(move || pin(processors.clone()))
         .enable_all()
         .build()
         .unwrap()
