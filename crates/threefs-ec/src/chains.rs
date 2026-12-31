@@ -55,16 +55,15 @@ pub trait Chains: Send + Sync {
     /// it avoids starting work that cannot finish.
     fn available(&self, chain: ChainId) -> bool;
 
-    fn read(&self, chain: ChainId, id: &ChunkId) -> impl Future<Output = Result<Versioned>> + Send;
-
-    /// Part of a data value. `None` if the key is absent.
-    fn read_range(
+    /// The key's version with up to `len` bytes of its data from `offset`,
+    /// short at the end of the value. A descriptor is always returned whole.
+    fn read(
         &self,
         chain: ChainId,
         id: &ChunkId,
         offset: u32,
         len: u32,
-    ) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+    ) -> impl Future<Output = Result<Versioned>> + Send;
 
     fn update(
         &self,

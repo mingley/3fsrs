@@ -1,42 +1,66 @@
 //! Run borrowed futures side by side within one task.
 
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::pin::Pin;
-use std::task::Poll;
+use std::task::{Context, Poll};
 
 /// Outputs in input order. At most `limit` futures are in progress at once.
 /// Every wake polls all of them, which suits the few dozen RPCs of a stripe.
-pub async fn join<F: Future>(limit: usize, futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
-    let mut waiting = futures.into_iter().enumerate();
-    let mut running: Vec<(usize, Pin<Box<F>>)> = Vec::new();
-    let mut done: Vec<Option<F::Output>> = Vec::new();
-    poll_fn(|cx| {
-        loop {
-            while running.len() < limit.max(1)
-                && let Some((index, future)) = waiting.next()
-            {
-                done.push(None);
-                running.push((index, Box::pin(future)));
-            }
-            let before = running.len();
-            running.retain_mut(|(index, future)| match future.as_mut().poll(cx) {
-                Poll::Ready(output) => {
-                    done[*index] = Some(output);
-                    false
+///
+/// The iterator is consumed right away. Holding it across an await would stop
+/// callers from being spawned on other threads.
+pub fn join<F: Future>(limit: usize, futures: impl IntoIterator<Item = F>) -> Join<F> {
+    let slots: Vec<_> = futures
+        .into_iter()
+        .map(|future| Slot::Waiting(Box::pin(future)))
+        .collect();
+    Join {
+        limit: limit.max(1),
+        slots,
+    }
+}
+
+enum Slot<F: Future> {
+    Waiting(Pin<Box<F>>),
+    Done(Option<F::Output>),
+}
+
+pub struct Join<F: Future> {
+    limit: usize,
+    slots: Vec<Slot<F>>,
+}
+
+// The futures are boxed and outputs are only moved, so nothing here is pinned.
+impl<F: Future> Unpin for Join<F> {}
+
+impl<F: Future> Future for Join<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Futures start in order and one that finishes makes room for the next
+        // in the same sweep, so the first `limit` unfinished ones are running.
+        let limit = self.limit;
+        let mut pending = 0;
+        for slot in &mut self.slots {
+            if let Slot::Waiting(future) = slot {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(output) => *slot = Slot::Done(Some(output)),
+                    Poll::Pending => pending += 1,
                 }
-                Poll::Pending => true,
-            });
-            if running.is_empty() && before == 0 {
-                return Poll::Ready(());
             }
-            // Finished futures free slots, and new ones need a first poll.
-            if running.len() == before {
-                return Poll::Pending;
+            if pending == limit {
+                break;
             }
         }
-    })
-    .await;
-    done.into_iter().flatten().collect()
+        if pending > 0 {
+            return Poll::Pending;
+        }
+        let outputs = self.slots.iter_mut().filter_map(|slot| match slot {
+            Slot::Done(output) => output.take(),
+            Slot::Waiting(_) => None,
+        });
+        Poll::Ready(outputs.collect())
+    }
 }
 
 #[cfg(test)]

@@ -79,6 +79,65 @@ Limits: tombstones of removed fragments stay in the chunk store, and a chain wit
 1 MiB slots gives each fragment a whole slot, so fragment chains need smaller
 slots before striping saves space on disk.
 
+## Experiment: stripe new data directly
+
+DeepSeek 3FS replicates everything first and converts it to erasure coding once it
+is cold. That is right for data that will be overwritten or deleted soon. A large
+file written once pays for three copies and then for the stripe as well.
+`EcStore::write_striped` skips the copies: it stores the fragments and then a small
+descriptor on the replicated chain, with the same conditional commit.
+
+**Result: it holds here, and stays.** For 960 KiB chunks a direct write sends half as
+many bytes to disk as replication and about a third of what replicating and later
+converting costs. It is faster than replication in every case, clearly with 4+2 and
+within the noise with 8+3 and eight writers. Reads are not slower, even degraded.
+
+`cargo run --release --locked -p threefs-ec --example ec_write -- 5`, medians of five
+rounds with ranges in parentheses. Each case stores 160 new chunks durably.
+
+| Code | Writers | Method | MB/s | p50, ms | p99, ms | Disk bytes per user byte |
+|---|---:|---|---:|---:|---:|---:|
+| 4+2 | 1 | replicate | 126 (108–151) | 7.5 | 11.4 | 3.03 |
+| 4+2 | 1 | convert | 51 (47–60) | 18.9 | 26.3 | 4.66 |
+| 4+2 | 1 | direct | 163 (143–196) | 5.8 | 9.8 | 1.58 |
+| 4+2 | 8 | replicate | 339 (285–376) | 21.0 | 42.1 | 3.03 |
+| 4+2 | 8 | convert | 189 (156–207) | 40.8 | 67.0 | 5.39 |
+| 4+2 | 8 | direct | 471 (436–498) | 15.1 | 28.0 | 1.58 |
+| 8+3 | 1 | replicate | 128 (120–139) | 7.2 | 12.2 | 3.03 |
+| 8+3 | 1 | convert | 52 (41–57) | 18.3 | 37.2 | 4.58 |
+| 8+3 | 1 | direct | 158 (135–189) | 5.9 | 10.2 | 1.50 |
+| 8+3 | 8 | replicate | 384 (351–404) | 19.8 | 32.2 | 3.03 |
+| 8+3 | 8 | convert | 172 (166–184) | 45.1 | 62.9 | 5.27 |
+| 8+3 | 8 | direct | 418 (344–508) | 18.2 | 28.5 | 1.49 |
+
+Latency of reads from the 8+3 stripes, p50 / p99 in ms, with a warm page cache:
+
+| Read | Readers | Replicated | Striped, healthy | 1 chain lost | 2 chains lost |
+|---|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 0.48 / 1.15 | 0.14 / 0.38 | 0.15 / 0.48 | 0.16 / 0.59 |
+| 4 KiB | 8 | 1.02 / 4.00 | 0.22 / 0.58 | 0.32 / 0.96 | 0.40 / 1.49 |
+| 960 KiB | 1 | 1.10 / 2.19 | 0.85 / 1.60 | 1.03 / 1.61 | 1.10 / 1.86 |
+| 960 KiB | 8 | 2.98 / 8.16 | 2.64 / 4.57 | 2.61 / 5.50 | 2.54 / 5.11 |
+
+What limits these numbers:
+
+* All chunk stores share one virtual disk and four vCPUs, and the network is
+  loopback. Halving the bytes helps such a disk directly. On separate disks and
+  hosts the byte counts carry over, but the speed ratios need a new measurement.
+* `convert` runs in the writer's path to measure the total work. A background
+  worker would hide its latency from the writer, not its cost. It includes one
+  extra small update for each chunk that a real `Seal` will not need.
+* A lost chain fails at once. A chain that hangs costs its timeout first, since
+  reads are not hedged.
+* Small reads of a replicated 960 KiB chunk are slower because the chunk store
+  reads and checks the whole chunk, while a fragment is 120 KiB. That is a property
+  of the present chunk store, not of replication.
+
+Direct striping does not suit small or partial writes: a partial write of a stripe
+first turns the chunk back into copies. Whether the file client should choose it, for
+example for large sequential files, is a separate change. A fault test interrupts a
+direct write at every operation and finds the old value or the new one, whole.
+
 ## The codec
 
 A value is cut into `k` equal data fragments, zero-filled at the end, and `m`

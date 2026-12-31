@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
-use bytes::Bytes;
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_ec::{Chains, Change, Row, RowState, State, Versioned};
 
@@ -147,28 +146,15 @@ impl Chains for &Cluster {
         self.edit(|inner| !inner.down.contains(&chain))
     }
 
-    async fn read(&self, chain: ChainId, id: &ChunkId) -> Result<Versioned> {
-        self.operate(chain, |inner| Cluster::get(inner, chain, id))
-            .await
-    }
-
-    async fn read_range(
-        &self,
-        chain: ChainId,
-        id: &ChunkId,
-        offset: u32,
-        len: u32,
-    ) -> Result<Option<Bytes>> {
+    async fn read(&self, chain: ChainId, id: &ChunkId, offset: u32, len: u32) -> Result<Versioned> {
         self.operate(chain, |inner| {
-            Ok(match Cluster::get(inner, chain, id)?.state {
-                State::Absent => None,
-                State::Data(data) => {
-                    let start = data.len().min(offset as usize);
-                    let end = data.len().min(start + len as usize);
-                    Some(data.slice(start..end))
-                }
-                State::Sealed(_) => panic!("read a descriptor as data"),
-            })
+            let mut found = Cluster::get(inner, chain, id)?;
+            if let State::Data(data) = &mut found.state {
+                let start = data.len().min(offset as usize);
+                let end = data.len().min(start.saturating_add(len as usize));
+                *data = data.slice(start..end);
+            }
+            Ok(found)
         })
         .await
     }

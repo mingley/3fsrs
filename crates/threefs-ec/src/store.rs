@@ -133,7 +133,7 @@ impl<C: Chains> EcStore<C> {
         if let Versioned {
             state: State::Sealed(current),
             ..
-        } = self.chains.read(source, id).await?
+        } = self.chains.read(source, id, 0, 0).await?
             && Descriptor::decode(&current)? == stripe
         {
             return Ok(Sealed::Yes);
@@ -169,7 +169,7 @@ impl<C: Chains> EcStore<C> {
         if !superseded(&error) {
             return Err(error);
         }
-        let found = self.chains.read(chain, key).await?;
+        let found = self.chains.read(chain, key, 0, u32::MAX).await?;
         match found.state {
             State::Absent => put(found.version).await.map(|_| ()),
             State::Data(old) if old == bytes => Ok(()),
@@ -181,7 +181,7 @@ impl<C: Chains> EcStore<C> {
     }
 
     pub(crate) async fn remove_fragment(&self, chain: ChainId, key: &ChunkId) -> Result<()> {
-        let found = self.chains.read(chain, key).await?;
+        let found = self.chains.read(chain, key, 0, 0).await?;
         if found.state != State::Absent {
             let removed = self
                 .chains
@@ -193,18 +193,7 @@ impl<C: Chains> EcStore<C> {
 
     /// The whole value.
     pub async fn read(&self, source: ChainId, id: &ChunkId) -> Result<Value> {
-        self.attempt(source, id, async |found: &Versioned| {
-            let State::Sealed(bytes) = &found.state else {
-                return Ok(match &found.state {
-                    State::Data(data) => Some(data.clone()),
-                    _ => None,
-                });
-            };
-            let stripe = Descriptor::decode(bytes)?;
-            let whole = 0..stripe.len;
-            self.collect(source, id, &stripe, whole).await.map(Some)
-        })
-        .await
+        self.read_range(source, id, 0, u32::MAX).await
     }
 
     /// Up to `len` bytes from `offset`, short at the end of the value.
@@ -215,52 +204,44 @@ impl<C: Chains> EcStore<C> {
         offset: u32,
         len: u32,
     ) -> Result<Value> {
-        self.attempt(source, id, async |found: &Versioned| {
-            let clip = |total: u32| {
-                let start = offset.min(total);
-                start..offset.saturating_add(len).min(total)
-            };
-            match &found.state {
-                State::Absent => Ok(None),
-                State::Data(data) => {
-                    let range = clip(data.len() as u32);
-                    let range = range.start as usize..range.end as usize;
-                    Ok(Some(data.slice(range)))
-                }
-                State::Sealed(bytes) => {
-                    let stripe = Descriptor::decode(bytes)?;
-                    let range = clip(stripe.len);
-                    self.collect(source, id, &stripe, range).await.map(Some)
-                }
-            }
-        })
-        .await
-    }
-
-    /// Fragments disappear once their key moves on. A failure counts only if
-    /// the key still says the same.
-    async fn attempt(
-        &self,
-        source: ChainId,
-        id: &ChunkId,
-        fetch: impl AsyncFn(&Versioned) -> Result<Option<Bytes>>,
-    ) -> Result<Value> {
-        let mut found = self.chains.read(source, id).await?;
+        let mut found = self.chains.read(source, id, offset, len).await?;
         for _ in 0..READ_ATTEMPTS {
-            let error = match fetch(&found).await {
+            let error = match self.open(source, id, &found, offset, len).await {
                 Ok(data) => {
                     let version = found.version;
                     return Ok(Value { version, data });
                 }
                 Err(error) => error,
             };
-            let now = self.chains.read(source, id).await?;
+            // Fragments disappear once their key moves on. A failure counts
+            // only if the key still says the same.
+            let now = self.chains.read(source, id, offset, len).await?;
             if now == found {
                 return Err(error);
             }
             found = now;
         }
         Err(unavailable("value kept changing during the read"))
+    }
+
+    async fn open(
+        &self,
+        source: ChainId,
+        id: &ChunkId,
+        found: &Versioned,
+        offset: u32,
+        len: u32,
+    ) -> Result<Option<Bytes>> {
+        match &found.state {
+            State::Absent => Ok(None),
+            State::Data(data) => Ok(Some(data.clone())),
+            State::Sealed(bytes) => {
+                let stripe = Descriptor::decode(bytes)?;
+                let end = offset.saturating_add(len).min(stripe.len);
+                let range = offset.min(end)..end;
+                self.collect(source, id, &stripe, range).await.map(Some)
+            }
+        }
     }
 
     async fn collect(
@@ -302,12 +283,16 @@ impl<C: Chains> EcStore<C> {
     ) -> Result<Bytes> {
         let placed = stripe.fragments[index];
         let (key, len) = (name.fragment(index), range.end - range.start);
-        let bytes = self
+        let found = self
             .chains
-            .read_range(placed.chain, &key, range.start, len)
-            .await?
-            .filter(|bytes| bytes.len() == len as usize)
-            .ok_or_else(|| unavailable("missing fragment"))?;
+            .read(placed.chain, &key, range.start, len)
+            .await?;
+        let State::Data(bytes) = found.state else {
+            return Err(unavailable("missing fragment"));
+        };
+        if bytes.len() != len as usize {
+            return Err(unavailable("truncated fragment"));
+        }
         check(stripe, index, &bytes)?;
         Ok(bytes)
     }
@@ -410,7 +395,7 @@ impl<C: Chains> EcStore<C> {
     /// fragments are left for the worker.
     pub async fn replicate(&self, source: ChainId, id: &ChunkId) -> Result<ChunkVer> {
         for _ in 0..READ_ATTEMPTS {
-            let found = self.chains.read(source, id).await?;
+            let found = self.chains.read(source, id, 0, 0).await?;
             if !matches!(found.state, State::Sealed(_)) {
                 return Ok(found.version);
             }

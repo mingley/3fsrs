@@ -353,8 +353,11 @@ name = "threefs-ec"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "threefs-chunk",
  "threefs-core",
  "threefs-mgmtd",
+ "threefs-net",
+ "threefs-storage",
  "tokio",
 ]
 

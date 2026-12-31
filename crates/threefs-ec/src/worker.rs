@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 
-use crate::chains::{Chains, Change, Row, RowState, State, Versioned};
+use crate::chains::{Chains, Change, Row, RowState, State};
 use crate::join::join;
 use crate::store::{EcStore, Sealed};
 use crate::stripe::{Descriptor, Layout, StripeName};
@@ -227,7 +227,7 @@ impl<C: Chains> EcWorker<C> {
     ) -> Report {
         let mut report = Report::default();
         let work = async {
-            let found = self.store.chains().read(source, id).await?;
+            let found = self.store.chains().read(source, id, 0, u32::MAX).await?;
             let State::Data(data) = found.state else {
                 return Ok(None);
             };
@@ -349,7 +349,7 @@ impl<C: Chains> EcWorker<C> {
         let mut report = Report::default();
         let mut waiting = HashMap::new();
         let result = async {
-            let key = self.store.chains().read(source, &id).await?;
+            let key = self.store.chains().read(source, &id, 0, 0).await?;
             let live = match &key.state {
                 State::Sealed(bytes) => Some(Descriptor::decode(bytes)?),
                 _ => None,
@@ -379,7 +379,7 @@ impl<C: Chains> EcWorker<C> {
                             "fragments are newer than their key",
                         ));
                     }
-                    match self.fence(source, &id, &key).await {
+                    match self.fence(source, &id, name.base).await {
                         Err(error) if error.code() == StatusCode::VersionMismatch => {
                             waiting.insert(name, since);
                             continue;
@@ -416,15 +416,22 @@ impl<C: Chains> EcWorker<C> {
         (report, waiting)
     }
 
-    /// Advance the key's version without changing its value.
-    async fn fence(&self, source: ChainId, id: &ChunkId, key: &Versioned) -> Result<()> {
-        let change = match key.state.clone() {
+    /// Advance the key past version `base` without changing its value.
+    async fn fence(&self, source: ChainId, id: &ChunkId, base: ChunkVer) -> Result<()> {
+        let chains = self.store.chains();
+        let key = chains.read(source, id, 0, u32::MAX).await?;
+        if key.version != base {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "the key moved on by itself",
+            ));
+        }
+        let change = match key.state {
             State::Absent => Change::Remove,
             State::Data(data) => Change::Put(data),
             State::Sealed(descriptor) => Change::Seal(descriptor),
         };
-        let fenced = self.store.chains().update(source, id, key.version, change);
-        fenced.await.map(|_| ())
+        chains.update(source, id, base, change).await.map(|_| ())
     }
 
     /// Restore a live stripe to full strength.
@@ -452,12 +459,18 @@ impl<C: Chains> EcWorker<C> {
                 if !chains.available(placed.chain) {
                     return Health::Unreachable;
                 }
-                match chains.read_range(placed.chain, &key, 0, len).await {
-                    Ok(None) => Health::Missing,
-                    Ok(Some(bytes)) if !verify || threefs_core::crc32c(&bytes) == placed.crc32c => {
+                match chains
+                    .read(placed.chain, &key, 0, len)
+                    .await
+                    .map(|found| found.state)
+                {
+                    Ok(State::Absent) => Health::Missing,
+                    Ok(State::Data(bytes))
+                        if !verify || threefs_core::crc32c(&bytes) == placed.crc32c =>
+                    {
                         Health::Good
                     }
-                    Ok(Some(_)) => Health::Damaged,
+                    Ok(_) => Health::Damaged,
                     Err(error) if error.code() == StatusCode::ChecksumMismatch => Health::Damaged,
                     Err(_) => Health::Unreachable,
                 }

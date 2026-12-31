@@ -117,6 +117,21 @@ fn assert_tidy(cluster: &Cluster) {
     });
 }
 
+/// A daemon must be able to spawn all of this on a multi-threaded runtime.
+#[test]
+fn every_future_can_move_between_threads() {
+    fn movable(_: impl Send) {}
+    let cluster = Cluster::default();
+    let (key, layout) = (id("key"), layout());
+    let mut worker = worker(&cluster);
+    movable(worker.convert(COLD));
+    movable(worker.maintain(COLD, true));
+    let store = worker.store();
+    movable(store.read(SOURCE, &key));
+    movable(store.replicate(SOURCE, &key));
+    movable(store.write_striped(SOURCE, &key, ChunkVer(0), &Bytes::new(), &layout, 0));
+}
+
 #[tokio::test]
 async fn cold_keys_become_stripes_and_every_range_still_reads_the_same() {
     let cluster = Cluster::default();
@@ -137,7 +152,11 @@ async fn cold_keys_become_stripes_and_every_range_still_reads_the_same() {
     assert_eq!(worker.convert(COLD * 2 - early / 2).await.converted, 0);
     assert_eq!(worker.convert(COLD * 2).await.converted, 1);
 
-    let state = (&cluster).read(SOURCE, &cold).await.unwrap().state;
+    let state = (&cluster)
+        .read(SOURCE, &cold, 0, u32::MAX)
+        .await
+        .unwrap()
+        .state;
     let State::Sealed(descriptor) = state else {
         panic!("not sealed: {state:?}")
     };
@@ -395,7 +414,7 @@ async fn a_cancelled_writer_can_never_seal_its_stripe() {
         if let Some(state) = &base {
             cluster.edit(|inner| inner.set(SOURCE, &key, state.clone()));
         }
-        let before = (&cluster).read(SOURCE, &key).await.unwrap();
+        let before = (&cluster).read(SOURCE, &key, 0, u32::MAX).await.unwrap();
         let (store, layout) = (EcStore::new(&cluster), layout());
         let write = || store.write_striped(SOURCE, &key, before.version, &store_data, &layout, 77);
         cluster.arm(TOTAL, Fault::LoseRequest);
@@ -415,10 +434,41 @@ async fn a_cancelled_writer_can_never_seal_its_stripe() {
             Change::Seal(Bytes::from_static(b"late")),
         );
         assert_eq!(late.await.unwrap_err().code(), StatusCode::VersionMismatch);
-        let after = (&cluster).read(SOURCE, &key).await.unwrap();
+        let after = (&cluster).read(SOURCE, &key, 0, u32::MAX).await.unwrap();
         assert_eq!(after.state, before.state);
         assert_eq!(write().await.unwrap(), Sealed::Superseded);
         assert_tidy(&cluster);
+    }
+}
+
+#[tokio::test]
+async fn a_direct_write_is_all_or_nothing_despite_a_fault_at_every_operation() {
+    let (old, new) = (value(1, 80), value(2, 100));
+    for fault in FAULTS {
+        for at in 0.. {
+            let cluster = Cluster::default();
+            let key = id("key");
+            put(&cluster, &key, &old);
+            let (store, layout) = (EcStore::new(&cluster), layout());
+            cluster.arm(at, fault);
+            let write = store.write_striped(SOURCE, &key, ChunkVer(1), &new, &layout, 4);
+            let result = write.await;
+            let reached = cluster.revive();
+            assert_full_strength(&cluster);
+            let got = read(&cluster, &key).await;
+            if result.is_ok() {
+                assert_eq!(got.as_ref(), Some(&new), "{fault:?} at {at}");
+            } else {
+                assert!(got.as_ref() == Some(&old) || got.as_ref() == Some(&new));
+            }
+            assert_eq!(maintain(&cluster).await.failed, 0);
+            assert_tidy(&cluster);
+            assert_eq!(read(&cluster, &key).await, got);
+            if !reached {
+                assert_eq!(at, TOTAL + 1);
+                break;
+            }
+        }
     }
 }
 
