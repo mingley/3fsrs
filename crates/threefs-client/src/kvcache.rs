@@ -122,7 +122,7 @@ impl Listed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<T> {
     pub items: Vec<T>,
-    /// Chunks that are damaged. They are missing from `items`.
+    /// Chunks that could not be read. They are missing from `items`.
     pub failures: Vec<(ChunkId, ThreeFsError)>,
     /// Pass back to continue. `None` once the chain is exhausted.
     pub next: Option<ChunkId>,
@@ -154,14 +154,6 @@ pub struct KvCacheClient<S> {
     table: Table,
     config: KvCacheConfig,
     stamps: Stamper,
-}
-
-/// Whether an error concerns one chunk and not the chain as a whole.
-fn is_local(error: &ThreeFsError) -> bool {
-    !matches!(
-        error.code(),
-        StatusCode::Unavailable | StatusCode::TimedOut | StatusCode::VersionMismatch
-    )
 }
 
 fn contended() -> ThreeFsError {
@@ -575,8 +567,8 @@ impl<S: ChunkStore> KvCacheClient<S> {
     }
 
     /// Blobs of this table whose head lives on `chain`, in key order. A page
-    /// may be empty while `next` is set. Not a snapshot across calls. Damaged
-    /// chunks are reported and do not end the listing.
+    /// may be empty while `next` is set. Not a snapshot across calls. Chunks
+    /// that cannot be read are reported and do not end the listing.
     pub async fn list(
         &self,
         chain: ChainId,
@@ -600,15 +592,21 @@ impl<S: ChunkStore> KvCacheClient<S> {
         let mut items = Vec::with_capacity(ids.len());
         let mut failures = Vec::new();
         let answers = fetch(&self.store, self.config.concurrency, &reads).await;
-        for ((id, read), mut answer) in ids.iter().zip(reads).zip(answers) {
-            // One damaged chunk fails every read that shared its call.
-            if answer.as_ref().is_err_and(is_local) {
-                answer = fetch(&self.store, 1, &[read]).await.remove(0);
-            }
+        // One bad chunk fails every read that shared its call.
+        let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(ids.len());
+        for (read, answer) in reads.into_iter().zip(answers) {
+            tasks.push(Box::pin(async move {
+                match answer {
+                    Err(_) => fetch(&self.store, 1, &[read]).await.remove(0),
+                    answer => answer,
+                }
+            }));
+        }
+        let answers = join_all(self.config.concurrency, tasks).await;
+        for (id, answer) in ids.iter().zip(answers) {
             match answer.and_then(|answer| self.listed(chain, id, answer)) {
                 Ok(blob) => items.extend(blob),
-                Err(error) if is_local(&error) => failures.push((id.clone(), error)),
-                Err(error) => return Err(error),
+                Err(error) => failures.push((id.clone(), error)),
             }
         }
         Ok(Page {
@@ -703,8 +701,7 @@ impl<S: ChunkStore> KvCacheClient<S> {
         for (id, outcome) in outcomes.into_iter().flatten() {
             match outcome {
                 Ok(gone) => removed += usize::from(gone),
-                Err(error) if is_local(&error) => failures.push((id, error)),
-                Err(error) => return Err(error),
+                Err(error) => failures.push((id, error)),
             }
         }
         failures.sort_by(|(a, _), (b, _)| a.cmp(b));

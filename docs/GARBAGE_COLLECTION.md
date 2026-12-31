@@ -35,7 +35,8 @@ threefs gc-worker blobs DIR TABLE
 - Only keys of the three kinds above are listed. A striped value is evicted by
   removing its key on the replicated chain. Its fragments are left to the
   [erasure-coding worker](ERASURE_CODING.md).
-- One damaged blob is reported and does not stop the rest of its chain.
+- A blob that cannot be read is reported and does not stop the rest of its
+  chain. It stays, because its age is unknown.
 
 ## Eviction of cached blobs
 
@@ -100,6 +101,7 @@ limit.
   Nothing goes early, and nothing is left behind.
 - A late write to a deleted file, with the real metadata service.
 - All three collectors at once on one durable chain of three replicas.
+- Striped blobs on durable chains. The fragments go once their keys are evicted.
 
 Eleven deliberate defects, such as asking only one replica, ignoring a restart or
 removing without a version, each made at least one of these tests fail.

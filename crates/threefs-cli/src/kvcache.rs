@@ -92,7 +92,7 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             return match failures.first() {
                 Some((_, error)) => Err(ThreeFsError::new(
                     error.code(),
-                    format!("{} damaged chunks, first: {error}", failures.len()),
+                    format!("{} unreadable chunks, first: {error}", failures.len()),
                 )),
                 None => Ok(()),
             };

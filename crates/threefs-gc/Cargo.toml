@@ -19,6 +19,7 @@ threefs-storage.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+threefs-ec.workspace = true
 threefs-meta.workspace = true
 
 [lints]

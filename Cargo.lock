@@ -414,6 +414,7 @@ dependencies = [
  "futures-util",
  "threefs-client",
  "threefs-core",
+ "threefs-ec",
  "threefs-meta",
  "threefs-proto",
  "threefs-storage",

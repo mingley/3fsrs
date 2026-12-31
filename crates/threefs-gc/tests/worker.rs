@@ -17,6 +17,7 @@ use threefs_client::{
     ReplicatedStore, Spread, WallClock,
 };
 use threefs_core::{ChainId, ClientId, InodeId, Result, StatusCode};
+use threefs_ec::{ChainSet, Config, EcStore, EcWorker, EncodingArgs, Group, Layout, MatrixKind};
 use threefs_gc::{
     BlobCollector, BlobRules, CacheCollector, CacheRules, FileCollector, FileRules, GcWorker,
     Inodes, Job, NotTracked, Recency, Summary,
@@ -110,6 +111,93 @@ fn rejects_rules_that_make_no_sense() {
         assert_eq!(error.unwrap().code(), StatusCode::InvalidArgument);
     }
     assert!(GcWorker::start(Vec::new()).is_err());
+}
+
+/// Striped blobs are evicted through their keys. The erasure-coding worker then
+/// frees the fragments. A blob that lost too many of them holds up nothing.
+#[test]
+fn striped_blobs_are_evicted_and_a_lost_one_is_passed_over() {
+    let name = format!("gc-striped-{}", std::process::id());
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    run(async {
+        let ids = [1, 11, 12, 13].map(ChainId);
+        let mut chains = Vec::new();
+        for id in ids {
+            let chain = LocalChain::open(&dir.join(id.get().to_string())).await;
+            chains.push((id, Arc::new(chain.unwrap())));
+        }
+        let mut set = ChainSet::default();
+        for (id, chain) in &chains {
+            let peers = chain.route().peers.to_vec();
+            set.insert(*id, chain.chain(), peers).unwrap();
+        }
+        let store = ReplicatedStore::new(chains.iter().cloned(), Duration::from_millis(50));
+        let store = Arc::new(store);
+        let encoding = EncodingArgs {
+            matrix: MatrixKind::Cauchy,
+            data_fragments: 2,
+            parity_fragments: 1,
+        };
+        let group = Group {
+            sources: vec![ids[0]],
+            layout: Layout::new(encoding, ids[1..].to_vec()).unwrap(),
+        };
+        let config = Config {
+            min_len: 1,
+            cold_after: Duration::ZERO,
+            orphan_after: Duration::ZERO,
+            ..Config::default()
+        };
+        let mut coder = EcWorker::new(EcStore::new(set), vec![group], config);
+
+        let (time, clock) = manual_clock();
+        let placement = Placement::new(vec![ids[0]], 1, Spread::Key).unwrap();
+        let config = KvCacheConfig {
+            clock: clock.clone(),
+            ..KvCacheConfig::new("t", placement)
+        };
+        let cache = Arc::new(KvCacheClient::new(store.clone(), ClientId(2), config).unwrap());
+        let write = |i| WriteBlob::new(BlobKey::root(key(i)), pattern(100_000, i.into()));
+        let writes: Vec<_> = (0..8).map(write).collect();
+        assert!(cache.write(&writes).await.iter().all(Result::is_ok));
+        let mut converted = 0;
+        for second in 0..3 {
+            let report = coder.convert(Duration::from_secs(second)).await;
+            converted += report.converted;
+        }
+        assert_eq!(converted, 8);
+        time.fetch_add(HOUR, Ordering::Relaxed);
+        assert!(cache.write(&[write(9)]).await[0].is_ok());
+
+        // Fragments sort like their blobs, so the first two belong to blob 0.
+        for id in &ids[1..3] {
+            let first = store.list(*id, Vec::new(), None, 1).await.unwrap();
+            store.discard(*id, first[0].clone()).await.unwrap();
+        }
+        let rules = CacheRules {
+            recency: Recency::Created,
+            max_age: Some(Duration::from_secs(1800)),
+            ..CacheRules::default()
+        };
+        let it = CacheCollector::new(cache, NotTracked, vec![ids[0]], rules, 2, clock).unwrap();
+        let report = it.run().await;
+        assert_eq!(
+            (report.expired, report.failures.count),
+            (7, 1),
+            "{report:?}"
+        );
+        assert_eq!(report.stats.blobs, 1);
+        for second in 10..13 {
+            let report = coder.maintain(Duration::from_secs(second), false).await;
+            assert_eq!((report.failed, report.unrecoverable), (1, 1), "{report:?}");
+        }
+        for (id, left) in ids.into_iter().zip([2, 0, 0, 1]) {
+            let found = store.list(id, Vec::new(), None, 99).await.unwrap();
+            assert_eq!(found.len(), left, "chain {id:?}");
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Only inode 1 exists.
