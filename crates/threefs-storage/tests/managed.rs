@@ -11,15 +11,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cluster::{CHAIN, CLUSTER, config, copy_dir, read, scratch, write};
-use threefs_core::{NodeId, Result, StatusCode, TargetId, ThreeFsError};
+use cluster::{CHAIN, CLUSTER, config, copy_dir, read, scratch};
+use threefs_core::{ChainVersion, ChunkId, NodeId, Result, StatusCode, TargetId, ThreeFsError};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member, Timing};
 use threefs_mgmtd::{
     Command, ManagerClient, ManagerServer, Replica, ReplicaConfig, ServerOptions, SteadyClock,
     initial_snapshot,
 };
-use threefs_proto::services::ChainEpoch;
-use threefs_storage::{ChainRoute, ManagedMembership, RouteSource, StorageServer, format_target};
+use threefs_proto::services::{ChainEpoch, WriteChunk};
+use threefs_storage::{
+    ChainRoute, ClientConfig, ManagedMembership, RouteSource, StorageClient, StorageServer,
+    format_target,
+};
 use tokio::time::{Instant, sleep};
 
 const BUDGET: Duration = Duration::from_secs(30);
@@ -42,7 +45,8 @@ fn not_yet(reason: impl Into<String>) -> ThreeFsError {
 struct Site {
     root: PathBuf,
     client: Arc<ManagerClient>,
-    routes: ManagedMembership,
+    routes: Arc<ManagedMembership>,
+    storage: StorageClient<ManagedMembership>,
     servers: BTreeMap<u32, StorageServer<ManagedMembership>>,
     _manager: ManagerServer,
 }
@@ -83,9 +87,11 @@ impl Site {
             CLUSTER,
             vec![listen.to_string()],
         )?);
+        let routes = Arc::new(ManagedMembership::new(Arc::clone(&client)));
         let mut site = Self {
             root,
-            routes: ManagedMembership::new(Arc::clone(&client)),
+            storage: StorageClient::new(Arc::clone(&routes), ClientConfig::default())?,
+            routes,
             client,
             servers: BTreeMap::new(),
             _manager: manager,
@@ -127,13 +133,19 @@ impl Site {
         route.cloned().ok_or_else(|| not_yet("no chain"))
     }
 
-    async fn write(&self, sequence: u64, data: &str) {
-        eventually(async || {
-            let route = self.route().await?;
-            let head = route.serving().next().ok_or_else(|| not_yet("no head"))?;
-            write(head.client, at(&route), "k", sequence, data).await
-        })
-        .await;
+    async fn write(&self, data: &'static str) -> Result<()> {
+        let request = WriteChunk {
+            at: ChainEpoch {
+                chain: CHAIN,
+                version: ChainVersion(0),
+            },
+            chunk: ChunkId::new("k"),
+            tag: self.storage.lane()?.tag(),
+            flags: 0,
+            offset: 0,
+            data: data.into(),
+        };
+        self.storage.call(request, BUDGET).await.map(drop)
     }
 
     /// Exactly these nodes serve, in this order, and all return the value.
@@ -169,12 +181,12 @@ fn node_port(node: u32) -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn servers_follow_the_managers_through_failover_and_return() -> Result<()> {
     let mut site = Site::new("managed", 3).await?;
-    site.write(1, "one").await;
+    site.write("one").await?;
     site.check(&[1, 2, 3], "one").await;
 
     // A crash. The managers wait for the lease before the chain continues.
     drop(site.servers.remove(&1));
-    site.write(2, "two").await;
+    site.write("two").await?;
     site.check(&[2, 3], "two").await;
     site.start(1).await;
     site.check(&[2, 3, 1], "two").await;
@@ -182,12 +194,12 @@ async fn servers_follow_the_managers_through_failover_and_return() -> Result<()>
     // A shutdown hands over at once.
     site.servers.remove(&2).unwrap().shutdown().await?;
     assert_eq!(site.route().await?.serving().count(), 2);
-    site.write(3, "six").await;
+    site.write("six").await?;
     site.check(&[3, 1], "six").await;
 
     // The last replica to serve holds data that no other disk has.
     site.servers.remove(&1).unwrap().shutdown().await?;
-    site.write(4, "ten").await;
+    site.write("ten").await?;
     let old = site.root.join("old");
     site.servers.remove(&3).unwrap().shutdown().await?;
     copy_dir(&site.path(3), &old);
@@ -200,7 +212,7 @@ async fn servers_follow_the_managers_through_failover_and_return() -> Result<()>
     assert_eq!(site.route().await?.serving().count(), 0);
     copy_dir(&old, &site.path(3));
     site.start(3).await;
-    site.write(5, "end").await;
+    site.write("end").await?;
     eventually(async || match site.route().await?.serving().count() {
         3 => Ok(()),
         n => Err(not_yet(format!("{n} serve"))),
