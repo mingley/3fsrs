@@ -24,6 +24,7 @@ mod replica;
 mod route;
 mod server;
 mod session;
+mod space;
 mod target;
 mod value;
 mod wire;

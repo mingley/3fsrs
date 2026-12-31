@@ -57,10 +57,10 @@ pub trait Coordinators: Send + Sync {
         query: &ListQuery,
     ) -> impl Future<Output = Result<ListPage>> + Send;
 
-    /// Without a retry receipt.
     /// Room of the fullest replica.
     fn space(&self, chain: ChainId) -> impl Future<Output = Result<ChainSpace>> + Send;
 
+    /// Without a retry receipt.
     fn update(
         &self,
         chain: ChainId,
@@ -92,7 +92,7 @@ impl Replicas for LocalChain {
     }
 
     fn space(&self) -> Result<ChainSpace> {
-        Ok(self.space())
+        self.space()
     }
 }
 

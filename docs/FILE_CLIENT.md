@@ -74,7 +74,8 @@ that write the same bytes at the same time.
 
 - `df` counts the slots of storage targets, one copy of each chain in the chain
   tables. A chunk takes a whole slot, so files with smaller chunks fit less than
-  it says. It does not see a disk that is smaller than the targets on it.
+  it says. Targets on one file system share the space that is left there. The
+  metadata service remembers the answer for five seconds.
 - No speed over a network was measured.
 - Access times are not updated by reads.
 - A cancelled `open` with write access, or one whose outcome stays unknown for

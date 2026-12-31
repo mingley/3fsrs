@@ -34,7 +34,7 @@ use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::reach::Reach;
-use crate::target::{Target, space};
+use crate::target::Target;
 use crate::wire::{Reply, Request};
 use crate::{
     Content, EntryState, Guard, ListQuery, MAX_LIST_ROWS, Mutation, ReadRange, RequestId, value,
@@ -827,7 +827,16 @@ impl<M: Membership> StorageService for Client<M> {
 
     async fn query_space(&self, request: QuerySpace) -> Result<ChainSpace> {
         let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
-        Ok(space(&epoch.core.target.engine))
+        let target = Arc::clone(&epoch.core.target);
+        let sharing = self.0.hosts.iter().filter(|host| {
+            let other = host.target.lock().unwrap();
+            other
+                .as_ref()
+                .is_some_and(|other| other.device == target.device)
+        });
+        let sharing = sharing.count();
+        let health = Arc::clone(&target.health);
+        health.run(move || target.space(sharing)).await
     }
 }
 

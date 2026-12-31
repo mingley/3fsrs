@@ -14,7 +14,7 @@ use threefs_net::TcpMesh;
 use threefs_proto::services::ChainSpace;
 
 use crate::session::{Disks, Session};
-use crate::target::space;
+use crate::space::space;
 use crate::{Chain, LocalRoute};
 
 const PEERS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
@@ -128,12 +128,22 @@ impl LocalChain {
         &self.session.chain
     }
 
-    /// Room of the fullest replica.
-    pub fn space(&self) -> ChainSpace {
-        let spaces = self.disks.values().map(|disk| space(disk));
-        spaces
-            .min_by_key(|space| space.slots.saturating_sub(space.used))
-            .expect("three replicas")
+    /// Room of the fullest replica. All three share one file system, and other
+    /// chains there are not taken into account.
+    pub fn space(&self) -> Result<ChainSpace> {
+        let mut least: Option<ChainSpace> = None;
+        for (node, disk) in &self.disks {
+            let dir = self.root.join(node.get().to_string());
+            let space = space(disk, &dir, self.disks.len())?;
+            let free = |space: &ChainSpace| space.slots.saturating_sub(space.used);
+            if least
+                .as_ref()
+                .is_none_or(|least| free(&space) < free(least))
+            {
+                least = Some(space);
+            }
+        }
+        Ok(least.expect("three replicas"))
     }
 
     /// Last installed routing order on this local handle.

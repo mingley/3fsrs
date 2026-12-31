@@ -16,6 +16,7 @@ default = []
 io-uring = ["threefs-chunk/io-uring"]
 
 [dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 threefs-proto.workspace = true
 threefs-net.workspace = true
 threefs-mgmtd.workspace = true
@@ -24,9 +25,6 @@ bytes.workspace = true
 tokio.workspace = true
 sha2 = "0.10"
 threefs-core.workspace = true
-
-[dev-dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [lints]
 workspace = true

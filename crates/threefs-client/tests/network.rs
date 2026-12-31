@@ -376,8 +376,6 @@ async fn clients_work_through_failing_servers() {
             let file = fs.open(&user, path(), OpenOptions::new(Access::Read)).await;
             let found = file.unwrap().read_at(0, 1 << 20).await.unwrap();
             assert_eq!(found, model, "task {task}");
-            let space = fs.stat_filesystem(&user).await.unwrap();
-            assert!(space.free_bytes < space.capacity_bytes);
             for blob in 0..blobs {
                 let read = ReadBlob {
                     key: BlobKey::root(format!("{task}-{blob}").into_bytes()),
@@ -395,18 +393,21 @@ async fn clients_work_through_failing_servers() {
         }
     };
     // Every server fails once, each time the current head.
-    let capacity = fs.stat_filesystem(&user).await.unwrap().capacity_bytes;
+    // Not through the metadata service, which remembers the last answer.
+    progress(1).await;
+    let space = store.stats(&[CHAIN]).await.unwrap();
+    assert!(space.free_bytes < space.capacity_bytes);
     for _ in 0..3 {
         progress(30).await;
         let head = c.serving()[0];
         c.kill(head);
         // Asks the dead server first, and waits for the managers to drop it.
-        let user = user.clone();
-        let fs = fs.clone();
-        let space = tokio::spawn(async move { fs.stat_filesystem(&user).await });
+        let store = store.clone();
+        let space = tokio::spawn(async move { store.stats(&[CHAIN]).await });
         assert_eq!(c.expire().await, [NodeId(head)]);
         c.settle().await;
-        assert_eq!(space.await.unwrap().unwrap().capacity_bytes, capacity);
+        let space = space.await.unwrap().unwrap();
+        assert!(space.free_bytes < space.capacity_bytes);
         progress(30).await;
         c.start(head).await.unwrap();
         c.settle().await;

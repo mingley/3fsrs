@@ -9,21 +9,22 @@
 
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
-
 use threefs_proto::services::ChainSpace;
 
 use crate::access::AccessLog;
 use crate::health::Health;
 use crate::membership::Claim;
 use crate::route::{nonce, publish, regular};
+use crate::space::space;
 use crate::wire::MAX_IMAGE;
 
 const FILE: &str = "target.identity";
@@ -196,20 +197,14 @@ pub(crate) struct Target {
     pub health: Arc<Health>,
     /// Kept across chain versions, because a target never changes its chain.
     pub accesses: AccessLog,
+    dir: PathBuf,
     path: PathBuf,
+    /// The file system of the data. Other targets may share it.
+    pub device: u64,
     /// Held while the disk is written, which may take forever.
     changing: Mutex<()>,
     /// What the disk holds. Never locked during disk access.
     record: Mutex<Record>,
-}
-
-pub(crate) fn space(engine: &ChunkEngine) -> ChainSpace {
-    let config = engine.config();
-    ChainSpace {
-        slot_bytes: config.slot_size,
-        slots: u64::from(config.groups) * CHUNKS_PER_GROUP as u64,
-        used: engine.used_slots() as u64,
-    }
 }
 
 impl Target {
@@ -235,10 +230,17 @@ impl Target {
             engine: Arc::new(engine),
             health: Arc::new(Health::new(disk_timeout)),
             accesses: AccessLog::new(),
+            dir: dir.to_owned(),
             path,
+            device: dir.metadata()?.dev(),
             changing: Mutex::default(),
             record: Mutex::new(record),
         })
+    }
+
+    /// Reads from the disk. `sharing` counts the targets on this file system.
+    pub fn space(&self, sharing: usize) -> Result<ChainSpace> {
+        space(&self.engine, &self.dir, sharing)
     }
 
     pub fn claim(&self) -> Claim {

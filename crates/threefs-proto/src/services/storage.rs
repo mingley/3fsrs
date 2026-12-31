@@ -211,7 +211,7 @@ message! {
 message! { QuerySpace { at: ChainEpoch } }
 message! {
     /// Room of this one replica. Every chunk takes a whole slot, whatever its
-    /// length. The disk itself can fill up earlier if it is smaller.
+    /// length. Slots for which the disk has no space left are not counted.
     ChainSpace { slot_bytes: u32, slots: u64, used: u64 }
 }
 
