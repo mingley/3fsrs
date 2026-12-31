@@ -50,6 +50,21 @@ pub(crate) async fn serve_watched(
     if let Some(reply) = resident(&admitted, node, &packet) {
         return reply;
     }
+    let (admitted, packet) = if Replica::tries_direct(&packet) {
+        // The watch owns admission until the read ends, even if this call is
+        // dropped, exactly as a blocking thread does.
+        let read = async move {
+            let reply = direct(&admitted, node, &packet).await;
+            (admitted, packet, reply)
+        };
+        let (admitted, packet, reply) = disk.watch(read).await?;
+        if let Some(reply) = reply {
+            return Ok(reply);
+        }
+        (admitted, packet)
+    } else {
+        (admitted, packet)
+    };
     disk.run(move || with_member(&admitted, node, |r| r.handle(packet)))
         .await
 }
@@ -60,6 +75,14 @@ fn resident(
     packet: &MessagePacket,
 ) -> Option<Result<MessagePacket>> {
     admitted.as_ref()?.get(&node)?.handle_resident(packet)
+}
+
+async fn direct(
+    admitted: &Option<Members>,
+    node: NodeId,
+    packet: &MessagePacket,
+) -> Option<MessagePacket> {
+    admitted.as_ref()?.get(&node)?.handle_direct(packet).await
 }
 
 fn with_member<T>(
@@ -81,6 +104,9 @@ pub(crate) async fn serve(
     let admitted = admit(gate).await?;
     if let Some(reply) = resident(&admitted, node, &packet) {
         return reply;
+    }
+    if let Some(reply) = direct(&admitted, node, &packet).await {
+        return Ok(reply);
     }
     blocking(admitted, node, move |r| r.handle(packet)).await
 }

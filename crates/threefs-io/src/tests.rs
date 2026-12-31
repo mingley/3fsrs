@@ -64,6 +64,34 @@ impl Drop for Fixture {
     }
 }
 
+/// Whether the page at `offset` is in the page cache.
+fn is_cached(file: &Fixture, offset: u64) -> bool {
+    crate::cache::copy(&File::open(&file.path).unwrap(), &mut [0; 4096], offset)
+}
+
+#[test]
+fn only_a_repeated_read_fills_the_page_cache() {
+    let file = Fixture::new("repeat");
+    let Some(reader) = file.reader() else { return };
+    file.evict();
+    block_on(async {
+        // Machines without `cachestat` never see a hit.
+        let mut probe = [0; 4096];
+        std::fs::File::open(&file.path)
+            .unwrap()
+            .read_exact_at(&mut probe, 1 << 20)
+            .unwrap();
+        if !is_cached(&file, 1 << 20) {
+            return;
+        }
+        for (read, cached) in [(1, false), (2, true)] {
+            let got = reader.read(8192, 5000, Arc::new(())).await.unwrap();
+            assert!(got[..] == file.data[8192..][..5000]);
+            assert_eq!(is_cached(&file, 8192), cached, "after read {read}");
+        }
+    });
+}
+
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

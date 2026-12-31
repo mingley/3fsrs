@@ -116,6 +116,28 @@ impl Health {
         Running(Arc::clone(self), id)
     }
 
+    /// Like [`Self::run`] for disk work that waits without a thread. It gets a
+    /// task of its own, so that it still counts if the caller disappears.
+    pub async fn watch<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T> {
+        let done = async {
+            let running = self.begin();
+            tokio::spawn(async move {
+                let _running = running;
+                work.await
+            })
+            .await
+            .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))
+        };
+        tokio::select! {
+            biased;
+            error = self.failed() => Err(error),
+            result = done => result,
+        }
+    }
+
     /// Run disk work on a blocking thread. If the disk fails meanwhile, the
     /// work may still finish at any time later.
     pub async fn run<T: Send + 'static>(
@@ -181,6 +203,34 @@ mod tests {
         let refused = health.run(|| -> Result<()> { panic!("disk was used again") });
         assert_eq!(refused.await, Err(error));
         release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_read_without_a_thread_is_watched_even_when_abandoned() {
+        let health = Arc::new(Health::new(LIMIT));
+        health.examine(0, Ok(()));
+        assert_eq!(health.watch(async { 5 }).await, Ok(5));
+        let (_hold, held) = tokio::sync::oneshot::channel::<()>();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let hung = health.watch(async move {
+            started.send(()).unwrap();
+            held.await
+        });
+        tokio::select! {
+            _ = hung => panic!("hung read finished"),
+            result = start => result.unwrap(),
+        }
+        let waiting = tokio::spawn({
+            let health = Arc::clone(&health);
+            async move { health.watch(std::future::pending::<()>()).await }
+        });
+        for step in 1..=5 {
+            health.examine(step * 200, Ok(()));
+        }
+        let error = waiting.await.unwrap().unwrap_err();
+        assert_eq!(health.failure(), Some(error.clone()));
+        let refused = health.watch(async { panic!("disk was used again") });
+        assert_eq!(refused.await, Err::<(), _>(error));
     }
 
     #[tokio::test]

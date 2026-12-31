@@ -34,12 +34,20 @@ pub(crate) struct Cached {
 }
 
 impl Cached {
-    fn encoded(image: &Image) -> Result<Self> {
+    pub(crate) fn encoded(image: &Image) -> Result<Self> {
         let (reply, image) = wire::read_reply(image)?;
         Ok(Self {
             image,
             reply: Some(reply),
         })
+    }
+
+    pub(crate) fn plain(image: Image) -> Self {
+        Self { image, reply: None }
+    }
+
+    pub(crate) fn into_reply(self) -> Option<RawPayload> {
+        self.reply
     }
 
     /// Whether answering a read needs neither disk access nor a large copy.
@@ -242,6 +250,12 @@ impl HotChunkCache {
         let reply = value.reply.clone().expect("encoded above");
         self.insert(chunk, Resident::Full(value));
         Ok(reply)
+    }
+
+    /// Retain an image that was read without the key lock. The caller now holds
+    /// it and has checked that `chunk` is still the committed one.
+    pub(crate) fn loaded(&self, chunk: &Arc<Chunk>, cached: Cached) {
+        self.insert(chunk, Resident::Full(cached));
     }
 
     /// Scrubbing evicts even a valid cached copy before reading disk.

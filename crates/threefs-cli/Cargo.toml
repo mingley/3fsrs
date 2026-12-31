@@ -17,6 +17,8 @@ path = "src/main.rs"
 default = []
 # `threefs fuse`, on Linux only.
 fuse = ["threefs-client/fuse"]
+# Storage reads through io_uring, on Linux only.
+io-uring = ["threefs-storage/io-uring"]
 
 [dependencies]
 bytes.workspace = true

@@ -185,8 +185,8 @@ between reads, gave the same ordering for the pool and `uring` at 4 KiB.
   gap, or show the single ring thread as the limit.
 * The disk does not support polled completions, so `IOPOLL` was not tested.
 * Direct reads never fill the page cache. A value that is read often but falls out
-  of the replica's 64 MiB cache would go to disk each time. The service needs a
-  policy for that, or a larger cache of its own, before the default changes.
+  of the replica's 64 MiB cache would go to disk each time. The benchmark leaves
+  that open. The service has a policy for it, described below.
 * Registered buffers stay pinned and count against `RLIMIT_MEMLOCK` for a user
   without `CAP_IPC_LOCK`. Containers often forbid io_uring altogether. Setup
   reports either as an error so that the caller can fall back.
@@ -202,13 +202,51 @@ buffer back. One test drops thousands of reads in flight and checks that no late
 read sees their data. The kernel owns a buffer until its completion arrives, even
 when the caller has gone.
 
-## Status in the engine
+## In the storage service
 
-`crates/threefs-io` holds this path, and `Chunk::read_direct` uses it behind the
-`io-uring` feature of `threefs-chunk`, which is off by default. It declines on
-systems without io_uring, for values above 512 KiB and on any failure, and the
-caller then uses the blocking `Chunk::read`. Each engine that uses it pins 18 MiB of
-buffers. The storage service does not call it yet, so nothing is faster yet.
+`crates/threefs-io` holds this path. The `io-uring` feature of `threefs-storage` and
+`threefs-cli` uses it for reads that miss the replica cache. It is off by default.
+Where the kernel refuses io_uring, for images above 576 KiB and after any failure,
+reads take the blocking path as before.
+
+Three replicas over loopback TCP, client in the same process. Every read misses the
+replica cache and the page cache. Medians of five alternating runs, one per build.
+CPU covers the client too.
+
+| Value | Callers | Reads/s, pool | Reads/s, io_uring | Ratio | p99 pool, us | p99 io_uring, us | CPU pool, us | CPU io_uring, us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 4,832 | 4,950 | 1.02 | 398 | 405 | 155 | 155 |
+| 4 KiB | 16 | 29,222 | 35,126 | 1.20 | 1,455 | 735 | 87 | 54 |
+| 4 KiB | 64 | 37,699 | 49,258 | 1.31 | 3,856 | 2,003 | 73 | 38 |
+| 4 KiB | 256 | 38,174 | 84,749 | 2.22 | 15,407 | 14,052 | 74 | 36 |
+| 64 KiB | 64 | 14,828 | 18,325 | 1.24 | 6,815 | 8,210 | 155 | 112 |
+| 512 KiB | 16 | 2,511 | 3,107 | 1.24 | 9,026 | 7,978 | 802 | 638 |
+
+p99 at 64 KiB got worse. That was not explained.
+
+**Repeated reads.** Direct reads alone would leave a working set on disk that is
+larger than the replica cache but fits in memory. So only the first read of an extent
+bypasses the page cache. The next one within roughly 65,000 other extents reads
+through it, still without a thread. Random keys after a cold start, two runs per build:
+
+| Value | Data per replica | First second, pool | First second, io_uring | Eighth second, pool | Eighth second, io_uring |
+|---|---:|---:|---:|---:|---:|
+| 4 KiB | 16 MiB | 173k, 157k | 210k, 211k | 260k, 260k | 255k, 262k |
+| 64 KiB | 250 MiB | 26.9k, 28.1k | 25.6k, 23.0k | 36.4k, 39.3k | 55.6k, 54.7k |
+| 512 KiB | 400 MiB | 4.6k, 4.2k | 3.4k, 3.1k | 6.7k, 6.9k | 7.6k, 6.3k |
+
+The price is a slower warm-up, by about a quarter at 512 KiB, because each value that
+is read again comes from the disk twice. Reads of hot keys did not change
+(seven alternating pairs of `chain_load` at 4 and 64 KiB).
+
+These runs used the local chain before it was merged with disk failure detection. On
+networked servers each such read also gets its own task, so that a hung disk is still
+noticed after its caller has gone. The speed of that path was not measured.
+
+A read takes effect when it finds a clean version under the key lock, and the chunk
+handle then pins those bytes, so the lock is not held during the disk read. The
+result is cached only if that version is still the committed one. Each engine that
+serves such reads pins 20 MiB of buffers.
 
 ## Reproduce
 
@@ -221,4 +259,11 @@ $bin prepare FILE 8
 $bin matrix FILE cold pool-buffered,pool-direct,uring,uring-local,hybrid 1,4,16,64,256 5 500 > cold.csv
 $bin matrix FILE warm pool-buffered,uring,hybrid 1,16,256 5 400 > warm.csv
 $bin summary cold.csv
+```
+
+For the storage service, build this with and without the feature and alternate:
+
+```sh
+cargo run --release --locked -p threefs-storage --features io-uring --example cold_reads -- cold 4096 4000 64 5
+cargo run --release --locked -p threefs-storage --features io-uring --example cold_reads -- repeat 65536 4000 64 8
 ```

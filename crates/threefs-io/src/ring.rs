@@ -16,6 +16,10 @@ use crate::reader::Pin;
 
 const WAKE: u64 = u64::MAX;
 
+/// The descriptors a read can use, by their place in `Driver::start`.
+pub const DIRECT: usize = 0;
+pub const CACHED: usize = 1;
+
 struct Op {
     request: Request,
     done: usize,
@@ -28,13 +32,13 @@ struct Ring {
     live: usize,
     wake: Option<OwnedFd>,
     // Declared last: buffers and file outlive the ring that refers to them.
-    _file: File,
+    _files: [File; 2],
     arenas: Vec<Arc<Arena>>,
 }
 
 impl Ring {
     /// `file` must be open for direct reads.
-    fn new(file: File, arenas: Vec<Arc<Arena>>) -> io::Result<Self> {
+    fn new(files: [File; 2], arenas: Vec<Arc<Arena>>) -> io::Result<Self> {
         let iovecs: Vec<_> = arenas.iter().flat_map(|a| a.iovecs()).collect();
         // One entry per buffer and one for the wakeup, so the queue never fills.
         let io = IoUring::builder()
@@ -43,13 +47,14 @@ impl Ring {
             .build(iovecs.len() as u32 + 1)?;
         // SAFETY: the arenas outlive the ring, which holds an `Arc` to each.
         unsafe { io.submitter().register_buffers(&iovecs)? };
-        io.submitter().register_files(&[file.as_raw_fd()])?;
+        io.submitter()
+            .register_files(&[files[DIRECT].as_raw_fd(), files[CACHED].as_raw_fd()])?;
         Ok(Self {
             io,
             ops: iovecs.iter().map(|_| None).collect(),
             live: 0,
             wake: None,
-            _file: file,
+            _files: files,
             arenas,
         })
     }
@@ -103,7 +108,7 @@ impl Ring {
         // Direct I/O needs whole blocks. The slot has room for the last one.
         let len = request.len.next_multiple_of(PAGE) - done;
         let entry = opcode::ReadFixed::new(
-            types::Fixed(0),
+            types::Fixed(request.source as u32),
             request.slot.as_ptr().wrapping_add(*done),
             len as u32,
             index as u16,
@@ -178,6 +183,7 @@ impl Drop for Ring {
 }
 
 struct Request {
+    source: usize,
     slot: Slot,
     offset: u64,
     len: usize,
@@ -215,7 +221,7 @@ pub struct Driver {
 impl Driver {
     /// Fails where the kernel forbids or lacks io_uring. Callers can then use
     /// the blocking pool.
-    pub fn start(file: File, arenas: Vec<Arc<Arena>>) -> io::Result<Self> {
+    pub fn start(files: [File; 2], arenas: Vec<Arc<Arena>>) -> io::Result<Self> {
         // SAFETY: takes no pointers. The result is checked before use.
         let event = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if event < 0 {
@@ -234,7 +240,7 @@ impl Driver {
         // The ring belongs to the thread that creates it.
         let thread = thread::Builder::new().name("uring".into()).spawn(move || {
             let ring = theirs.event.try_clone().and_then(|event| {
-                let mut ring = Ring::new(file, buffers)?;
+                let mut ring = Ring::new(files, buffers)?;
                 ring.wake_on(event);
                 Ok(ring)
             });
@@ -257,8 +263,16 @@ impl Driver {
     /// Fill the start of a slot from one of this driver's arenas. Dropping the
     /// future abandons the result. The ring keeps the slot and the pin until
     /// the kernel is done.
-    pub async fn read(&self, slot: Slot, offset: u64, len: usize, pin: Pin) -> io::Result<Slot> {
-        if !offset.is_multiple_of(PAGE as u64)
+    pub async fn read(
+        &self,
+        source: usize,
+        slot: Slot,
+        offset: u64,
+        len: usize,
+        pin: Pin,
+    ) -> io::Result<Slot> {
+        if source > CACHED
+            || !offset.is_multiple_of(PAGE as u64)
             || len > slot.size()
             || !self.arenas.iter().any(|arena| slot.belongs_to(arena))
         {
@@ -269,6 +283,7 @@ impl Driver {
             let mut queue = self.shared.queue.lock().unwrap();
             let queue = queue.as_mut().ok_or(ErrorKind::BrokenPipe)?;
             queue.push(Request {
+                source,
                 slot,
                 offset,
                 len,

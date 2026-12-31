@@ -312,6 +312,10 @@ impl Request {
         packet.header.method_id = INSTALL;
     }
 
+    pub fn is_read(packet: &MessagePacket) -> bool {
+        matches!(packet.header.method_id, READ | READ_BATCH)
+    }
+
     /// Requests that a hot replica can answer from memory.
     pub fn may_skip_disk(packet: &MessagePacket) -> bool {
         matches!(

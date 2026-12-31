@@ -162,13 +162,22 @@ impl Chunk {
         Ok(data)
     }
 
+    /// Whether `read_direct` can work at all for this engine. The first call sets
+    /// up the ring.
+    pub fn has_direct_reads(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        return self.file.direct().is_some();
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        false
+    }
+
     /// Read without blocking the calling task: from the page cache, or else
-    /// through io_uring without filling it. The bytes are verified.
+    /// through io_uring. Only a repeated read fills the page cache. The bytes are
+    /// verified.
     ///
     /// `None` means that the caller must use `read`, on a thread that may block.
     /// That covers systems without io_uring, large values and every failure, so
-    /// `read` stays the one place that decides what an error means. The first
-    /// call for an engine sets up the ring.
+    /// `read` stays the one place that decides what an error means.
     pub async fn read_direct(self: &Arc<Self>) -> Option<Vec<u8>> {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         {

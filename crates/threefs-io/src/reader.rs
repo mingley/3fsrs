@@ -7,19 +7,21 @@ use std::ops::{Deref, Range};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arena::{Arena, PAGE, Slot};
 use crate::cache;
-use crate::ring::Driver;
+use crate::ring::{CACHED, DIRECT, Driver};
 
 /// Keeps an extent from being reused. The read holds it until the kernel has
 /// finished, even if the caller has gone.
 pub type Pin = Arc<dyn Any + Send + Sync>;
 
-/// Longest supported read. The extra page is for extents that start inside one.
-pub const MAX_READ: usize = 512 << 10;
+/// Longest supported read: a 512 KiB value and generous room for its metadata.
+pub const MAX_READ: usize = 576 << 10;
 
-// Registered buffers stay resident, so give small reads many small ones.
+// Registered buffers stay resident, so give small reads many small ones. The
+// extra page is for extents that start inside one.
 const SMALL: (u16, usize) = (256, 2 * PAGE);
 const LARGE: (u16, usize) = (32, MAX_READ + PAGE);
 
@@ -34,6 +36,7 @@ pub fn open_direct(path: &Path) -> io::Result<File> {
 
 pub struct ExtentReader {
     buffered: File,
+    recent: Recent,
     small: Arc<Arena>,
     large: Arc<Arena>,
     driver: Driver,
@@ -52,9 +55,11 @@ impl ExtentReader {
     pub fn new(buffered: File, direct: File) -> io::Result<Self> {
         let small = Arena::new(SMALL.0, SMALL.1);
         let large = Arena::new(LARGE.0, LARGE.1);
-        let driver = Driver::start(direct, vec![small.clone(), large.clone()])?;
+        let files = [direct, buffered.try_clone()?];
+        let driver = Driver::start(files, vec![small.clone(), large.clone()])?;
         Ok(Self {
             buffered,
+            recent: Recent::default(),
             small,
             large,
             driver,
@@ -63,6 +68,9 @@ impl ExtentReader {
 
     /// Read exactly `len` bytes. They must not change while `pin` is held.
     /// Waits for a buffer when too many reads are in progress.
+    ///
+    /// The first read from disk bypasses the page cache. A repeated one fills
+    /// it, so a working set that fits in memory ends up there.
     pub async fn read(&self, offset: u64, len: usize, pin: Pin) -> io::Result<Buffer> {
         if len > MAX_READ {
             return Err(ErrorKind::Unsupported.into());
@@ -78,7 +86,15 @@ impl ExtentReader {
         let mut slot = arena.acquire().await;
         if !cache::copy(&self.buffered, &mut slot[range.clone()], offset) {
             let start = offset - lead as u64;
-            slot = self.driver.read(slot, start, range.end, pin).await?;
+            let source = if self.recent.insert(offset) {
+                CACHED
+            } else {
+                DIRECT
+            };
+            slot = self
+                .driver
+                .read(source, slot, start, range.end, pin)
+                .await?;
         }
         Ok(Buffer { slot, range })
     }
@@ -90,6 +106,25 @@ impl ExtentReader {
 
     #[cfg(test)]
     pub(crate) const BUFFERS: (usize, usize) = (SMALL.0 as usize, LARGE.0 as usize);
+}
+
+/// Which extents were read from disk lately. New ones overwrite old ones, so it
+/// forgets by itself. A wrong answer costs time, never correctness.
+struct Recent(Box<[AtomicU32]>);
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self((0..1 << 16).map(|_| AtomicU32::new(0)).collect())
+    }
+}
+
+impl Recent {
+    /// Remember this extent. True if it was remembered already.
+    fn insert(&self, offset: u64) -> bool {
+        let hash = offset.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tag = (hash >> 16) as u32 | 1;
+        self.0[(hash >> 48) as usize].swap(tag, Ordering::Relaxed) == tag
+    }
 }
 
 /// The bytes of one read. Copy out anything kept for long: these buffers are

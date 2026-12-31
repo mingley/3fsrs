@@ -2,9 +2,12 @@
 //! operations for an engine must share this instance. The coordinator holds
 //! the chain guard across RPCs, while local locks never span a network wait.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::Poll;
 
 use bytes::Bytes;
 use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, SyncPage};
@@ -13,7 +16,7 @@ use threefs_core::{
 };
 use threefs_proto::{MessagePacket, RawPayload};
 
-use crate::cache::{HotChunkCache, INLINE_BYTES, intact, load};
+use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, intact, load};
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
@@ -87,6 +90,41 @@ pub struct Replica {
     settles: AtomicBool,
     locks: KeyLocks,
     cache: HotChunkCache,
+}
+
+/// Where the image of a clean key will come from.
+enum Source {
+    Memory(Image),
+    Disk(Arc<Chunk>),
+}
+
+/// The most image bytes one batch may hold at once when it loads its keys
+/// together. Larger batches go to the blocking path, which holds one at a time.
+const BATCH_LOAD_BYTES: usize = 4 << 20;
+
+/// Drive all futures on this task and keep their order. `None` once any
+/// declines.
+async fn all<T>(futures: impl Iterator<Item = impl Future<Output = Option<T>>>) -> Option<Vec<T>> {
+    let mut running: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
+    poll_fn(|context| {
+        let mut waiting = false;
+        for (future, output) in &mut running {
+            if output.is_none() {
+                match future.as_mut().poll(context) {
+                    Poll::Ready(Some(value)) => *output = Some(value),
+                    Poll::Ready(None) => return Poll::Ready(None),
+                    Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting {
+            Poll::Pending
+        } else {
+            Poll::Ready(Some(()))
+        }
+    })
+    .await?;
+    running.into_iter().map(|(_, output)| output).collect()
 }
 
 fn mismatch(message: &'static str) -> ThreeFsError {
@@ -322,6 +360,115 @@ impl Replica {
             .transpose()?
             .flatten();
         reply.map(|reply| reply.packet(packet)).transpose()
+    }
+
+    /// Whether [`Self::handle_direct`] can answer this kind of request.
+    pub(crate) fn tries_direct(packet: &MessagePacket) -> bool {
+        cfg!(feature = "io-uring") && Request::is_read(packet)
+    }
+
+    /// Answer a read whose image is on disk without occupying a thread, or
+    /// decline with `None`. Declining is always safe. [`Self::handle`] then
+    /// repeats the request and decides what any error means.
+    ///
+    /// The read takes effect when it finds a clean version under the key lock.
+    /// The chunk handle keeps those bytes in place afterwards, so the lock is
+    /// not held during the disk read. The caller must keep this replica
+    /// admitted until the reply is made.
+    pub(crate) async fn handle_direct(&self, packet: &MessagePacket) -> Option<MessagePacket> {
+        if !Self::tries_direct(packet) {
+            return None;
+        }
+        let (chain, epoch, id, request) = Request::decode(packet).ok()?;
+        if (chain, epoch) != (self.chain, self.epoch) {
+            return None;
+        }
+        match request {
+            Request::Read => {
+                let ReadState::Visible(Some(Source::Disk(chunk))) = self.locate(&id)? else {
+                    return None;
+                };
+                let cached = Cached::encoded(&self.load(&chunk).await?).ok()?;
+                self.retain(&chunk, cached.clone());
+                Some(packet.response(cached.into_reply()?))
+            }
+            Request::ReadBatch(ranges) => {
+                let ids: BTreeSet<_> = ranges.iter().map(|range| &range.id).collect();
+                let mut states = BTreeMap::new();
+                let mut missing = Vec::new();
+                let mut bytes = 0;
+                for id in ids {
+                    let state = match self.locate(id)? {
+                        ReadState::Visible(Some(Source::Disk(chunk))) => {
+                            bytes += chunk.meta().len as usize;
+                            missing.push((id, chunk));
+                            continue;
+                        }
+                        ReadState::Visible(Some(Source::Memory(image))) => {
+                            bytes += image.bytes.len();
+                            ReadState::Visible(Some(image))
+                        }
+                        ReadState::Visible(None) => ReadState::Visible(None),
+                        ReadState::Dirty(floor) => ReadState::Dirty(floor),
+                    };
+                    states.insert(id, state);
+                }
+                if missing.is_empty() || bytes > BATCH_LOAD_BYTES {
+                    return None;
+                }
+                let images = all(missing.iter().map(|(_, chunk)| self.load(chunk))).await?;
+                for ((id, chunk), image) in missing.into_iter().zip(images) {
+                    self.retain(&chunk, Cached::plain(image.clone()));
+                    states.insert(id, ReadState::Visible(Some(image)));
+                }
+                // Each key is fetched once, for its whole group of ranges.
+                let states = RefCell::new(states);
+                let body = self
+                    .read_batch(&ranges, |id| Ok(states.borrow_mut().remove(id)))
+                    .ok()??;
+                Some(packet.response(body))
+            }
+            _ => None,
+        }
+    }
+
+    /// Decide what a read of this key returns. `None` if a writer is active.
+    fn locate(&self, id: &ChunkId) -> Option<ReadState<Source>> {
+        self.locks
+            .try_shared(id, || {
+                self.read_state(id, self.settles(), |chunk| {
+                    Ok(Some(match self.cache.hit(chunk) {
+                        Some(hit) => Source::Memory(hit.image),
+                        None => Source::Disk(Arc::clone(chunk)),
+                    }))
+                })
+            })?
+            .ok()?
+    }
+
+    /// Like [`load`], with the same checks, but declines a damaged image.
+    async fn load(&self, chunk: &Arc<Chunk>) -> Option<Image> {
+        let image = Image {
+            version: chunk.meta().version,
+            bytes: chunk.read_direct().await?.into(),
+        };
+        value::check(&image).ok()?;
+        Some(image)
+    }
+
+    /// Cache an image that was read without the lock, unless the key changed or
+    /// is busy. A scrub holds the lock exclusively, so none lands during one.
+    fn retain(&self, chunk: &Arc<Chunk>, cached: Cached) {
+        let id = &chunk.meta().id;
+        self.locks.try_shared(id, || {
+            if self
+                .engine
+                .get(id)
+                .is_ok_and(|now| Arc::ptr_eq(&now, chunk))
+            {
+                self.cache.loaded(chunk, cached);
+            }
+        });
     }
 
     fn clean_page(&self, start: Option<&ChunkId>, limit: u16) -> Result<SyncPage> {
@@ -1470,5 +1617,180 @@ mod tests {
         assert!(failed.is_err());
         assert!(locks.0.lock().unwrap().is_empty());
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    mod direct {
+        use super::*;
+        use std::task::{Context, Waker};
+
+        fn ask(request: Request, k: u8) -> MessagePacket {
+            request.packet(CHAIN, EPOCH, &ChunkId::new([k]), 9).unwrap()
+        }
+
+        fn store(r: &Replica, k: u8, image: &Image) {
+            r.handle(ask(Request::Stage(image.clone()), k)).unwrap();
+            r.handle(ask(Request::Commit(image.version), k)).unwrap();
+        }
+
+        /// Forget the bytes everywhere but on disk.
+        fn chill(r: &Replica, disk: &Disk) {
+            r.clear_cache();
+            let file = fs::File::open(disk.0.join("extents.bin")).unwrap();
+            file.sync_all().unwrap();
+            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+        }
+
+        fn available(r: &Replica, k: u8) -> bool {
+            let works = r.engine.get(&ChunkId::new([k])).unwrap().has_direct_reads();
+            if !works {
+                eprintln!("skipped, no io_uring");
+            }
+            works
+        }
+
+        fn wait<T>(future: impl Future<Output = T>) -> T {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        #[test]
+        fn answers_match_the_blocking_path_or_decline() {
+            let disk = Disk::new();
+            let r = disk.open(false);
+            let first = image(1, b"value");
+            for k in 1..=4 {
+                store(&r, k, &first);
+            }
+            // One and four: live. Two: tombstone. Three: dirty. Five: absent.
+            store(&r, 2, &update(Some(&first), crate::Mutation::Remove));
+            r.handle(ask(Request::Stage(image(2, b"next")), 3)).unwrap();
+            if !available(&r, 1) {
+                return;
+            }
+            let batch =
+                |keys: &[u8]| Request::ReadBatch(keys.iter().map(|&k| range(k, 1, 3)).collect());
+            for (request, k, answered) in [
+                (Request::Read, 1, true),
+                (Request::Read, 2, true),
+                (Request::Read, 3, false),
+                (Request::Read, 5, false),
+                (Request::Inspect, 1, false),
+                (Request::Verify, 1, false),
+                (batch(&[1]), 1, true),
+                // Out of order and repeated, over every kind of key.
+                (batch(&[4, 1, 3, 1, 5, 2]), 4, true),
+                (batch(&[3, 5]), 3, false),
+            ] {
+                let packet = ask(request.clone(), k);
+                chill(&r, &disk);
+                let direct = wait(r.handle_direct(&packet));
+                assert_eq!(direct.is_some(), answered, "{request:?} on key {k}");
+                if let Some(direct) = direct {
+                    if matches!(request, Request::Read) {
+                        assert!(r.handle_resident(&packet).is_some(), "cached for later");
+                    }
+                    r.clear_cache();
+                    let reference = r.handle(packet).unwrap();
+                    assert_eq!(direct.encode().unwrap(), reference.encode().unwrap());
+                }
+            }
+            let stale = Request::Read
+                .packet(CHAIN, ChainVersion(11), &ChunkId::new([1]), 9)
+                .unwrap();
+            assert!(wait(r.handle_direct(&stale)).is_none());
+            r.locks
+                .run(&ChunkId::new([1]), false, || {
+                    r.clear_cache();
+                    assert!(wait(r.handle_direct(&ask(Request::Read, 1))).is_none());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(r.locks.0.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_read_overtaken_by_a_commit_answers_but_is_not_cached() {
+            let disk = Disk::new();
+            let r = disk.open(false);
+            let mut current = image(1, b"value");
+            store(&r, 1, &current);
+            if !available(&r, 1) {
+                return;
+            }
+            let (packet, mut overtaken) = (ask(Request::Read, 1), 0);
+            for _ in 0..50 {
+                chill(&r, &disk);
+                let before = r.handle(packet.clone()).unwrap();
+                chill(&r, &disk);
+                let next = update(
+                    Some(&current),
+                    crate::Mutation::Write {
+                        offset: 0,
+                        data: Bytes::from_static(b"other"),
+                    },
+                );
+                let mut read = Box::pin(r.handle_direct(&packet));
+                let pending = read
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending();
+                store(&r, 1, &next);
+                if pending {
+                    overtaken += 1;
+                    let reply = wait(read).expect("the old extent is still pinned");
+                    assert_eq!(reply.encode().unwrap(), before.encode().unwrap());
+                }
+                // Whatever is cached now must be the new version.
+                let warm = r.handle(packet.clone()).unwrap();
+                r.clear_cache();
+                let cold = r.handle(packet.clone()).unwrap();
+                assert_eq!(warm.encode().unwrap(), cold.encode().unwrap());
+                assert_ne!(warm.encode().unwrap(), before.encode().unwrap());
+                current = next;
+            }
+            assert!(overtaken > 0, "every read finished at once");
+        }
+
+        #[test]
+        fn an_extent_that_holds_no_image_declines_and_is_not_cached() {
+            let disk = Disk::new();
+            let r = disk.open(false);
+            let id = ChunkId::new([1]);
+            r.engine.put(id, ChunkVer(1), b"not an image").unwrap();
+            if !available(&r, 1) {
+                return;
+            }
+            for request in [Request::Read, Request::ReadBatch(vec![range(1, 0, 4)])] {
+                let packet = ask(request, 1);
+                assert!(wait(r.handle_direct(&packet)).is_none());
+                assert!(r.handle_resident(&packet).is_none());
+                let error = r.handle(packet).unwrap_err();
+                assert_eq!(error.code(), StatusCode::ChecksumMismatch);
+            }
+        }
+
+        #[test]
+        fn a_corrupt_extent_declines_and_the_blocking_path_reports_it() {
+            let disk = Disk::new();
+            let r = disk.open(false);
+            store(&r, 1, &image(1, b"value"));
+            if !available(&r, 1) {
+                return;
+            }
+            chill(&r, &disk);
+            let file = fs::File::options()
+                .write(true)
+                .open(disk.0.join("extents.bin"))
+                .unwrap();
+            file.write_all_at(b"X", 9).unwrap();
+            chill(&r, &disk);
+            let packet = ask(Request::Read, 1);
+            assert!(wait(r.handle_direct(&packet)).is_none());
+            let error = r.handle(packet).unwrap_err();
+            assert_eq!(error.code(), StatusCode::ChecksumMismatch);
+        }
     }
 }
