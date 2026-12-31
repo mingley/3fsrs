@@ -10,7 +10,9 @@
 //! The next ID is the first unreturned key and is inclusive on resume.
 
 mod listing;
+mod patch;
 mod ranges;
+pub use patch::{Outline, Patch, PatchStep, Sums};
 pub use ranges::{BatchEncoder, ReadPart};
 
 use std::collections::VecDeque;
@@ -46,6 +48,11 @@ const ASSESS: u16 = 113;
 const RESTORE: u16 = 114;
 const PREPARE: u16 = 115;
 const CONFIRM: u16 = 116;
+const OUTLINE: u16 = 117;
+/// Steps of a patch that only concern the replica itself.
+const PATCH: u16 = 118;
+/// Those that it passes on to its successor.
+const RELAY_PATCH: u16 = 119;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -59,6 +66,13 @@ pub enum Request {
     Inspect,
     /// A write starting at offset zero can omit fully covered bytes.
     InspectWrite(u32),
+    /// Before a write of so many bytes at an offset. The reply is an outline if
+    /// this can be done with a patch, and otherwise that of `InspectWrite`.
+    Outline {
+        offset: u32,
+        len: u32,
+    },
+    Patch(PatchStep, Patch),
     Stage(Image),
     /// Acknowledge only after the successor and local commit both succeed.
     Forward(Image),
@@ -183,6 +197,11 @@ pub enum Reply {
     /// A clean, non-empty value whose entire data region will be replaced.
     /// Its original header still declares the omitted length. Never durable.
     Covered(Image),
+    Outline(Outline),
+    /// What a patch leads to.
+    Resolved(Sums),
+    /// The patch does not fit what is here, and nothing changed.
+    Unpatched,
     Manifest(Manifest),
     Ack,
     /// Sorted IDs, with the first unreturned ID as the inclusive cursor.
@@ -203,7 +222,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=CONFIRM).contains(&header.method_id)
+        || !(INSPECT..=RELAY_PATCH).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -341,7 +360,14 @@ impl Image {
 impl Request {
     /// Whether a replica with a successor answers only after that one has.
     pub fn is_forward(packet: &MessagePacket) -> bool {
-        matches!(packet.header.method_id, FORWARD | PREPARE | CONFIRM)
+        matches!(
+            packet.header.method_id,
+            FORWARD | PREPARE | CONFIRM | RELAY_PATCH
+        )
+    }
+
+    pub fn is_patch(packet: &MessagePacket) -> bool {
+        packet.header.method_id == RELAY_PATCH
     }
 
     /// A read-only query about one key, including its staged image.
@@ -363,9 +389,12 @@ impl Request {
 
     /// Send the image of a publication to a replica that is still catching up
     /// and may lack earlier versions. Both methods share one body and reply.
+    /// A patch needs its base in any case, and is refused without.
     pub fn publish_as_install(packet: &mut MessagePacket) {
-        debug_assert_eq!(packet.header.method_id, PUBLISH);
-        packet.header.method_id = INSTALL;
+        debug_assert!(matches!(packet.header.method_id, PUBLISH | PATCH));
+        if packet.header.method_id == PUBLISH {
+            packet.header.method_id = INSTALL;
+        }
     }
 
     /// Turn a stage into the restoration of the same image.
@@ -392,7 +421,7 @@ impl Request {
     pub fn adds_data(packet: &MessagePacket) -> bool {
         matches!(
             packet.header.method_id,
-            STAGE | PUBLISH | INSTALL | PREPARE | CONFIRM
+            STAGE | PUBLISH | INSTALL | PREPARE | CONFIRM | PATCH | RELAY_PATCH
         )
     }
 
@@ -400,7 +429,7 @@ impl Request {
     pub fn may_skip_disk(packet: &MessagePacket) -> bool {
         matches!(
             packet.header.method_id,
-            READ | READ_BATCH | INSPECT | INSPECT_WRITE
+            READ | READ_BATCH | INSPECT | INSPECT_WRITE | OUTLINE
         )
     }
 
@@ -470,6 +499,7 @@ impl Request {
     ) -> Result<MessagePacket> {
         let capacity = match self {
             Self::ReadBatch(rows) => ranges::request_size(id, rows)?,
+            Self::Patch(_, patch) => 11 + id.as_bytes().len() + patch.encoded_len(),
             Self::Stage(image)
             | Self::Forward(image)
             | Self::Publish(image)
@@ -501,6 +531,22 @@ impl Request {
                 INSPECT_WRITE
             }
             Self::InspectWrite(_) => return Err(invalid()),
+            Self::Outline { offset, len } => {
+                out.put_u32(*offset);
+                out.put_u32(*len);
+                OUTLINE
+            }
+            Self::Patch(step, patch) => {
+                patch.write(*step, &mut out)?;
+                match step {
+                    PatchStep::Forward => RELAY_PATCH,
+                    PatchStep::Prepare { attempt } => {
+                        trace = *attempt;
+                        RELAY_PATCH
+                    }
+                    _ => PATCH,
+                }
+            }
             Self::Verify => VERIFY,
             Self::Assess => ASSESS,
             Self::List { query, audit } => {
@@ -583,6 +629,18 @@ impl Request {
                     return Err(invalid());
                 }
                 Self::InspectWrite(len)
+            }
+            OUTLINE => Self::Outline {
+                offset: input.try_get_u32().map_err(|_| invalid())?,
+                len: input.try_get_u32().map_err(|_| invalid())?,
+            },
+            method @ (PATCH | RELAY_PATCH) => {
+                let (step, patch) = Patch::read(&mut input, packet.header.trace_id)?;
+                let relayed = matches!(step, PatchStep::Forward | PatchStep::Prepare { .. });
+                if relayed != (method == RELAY_PATCH) {
+                    return Err(invalid());
+                }
+                Self::Patch(step, patch)
             }
             VERIFY => Self::Verify,
             ASSESS => Self::Assess,
@@ -689,7 +747,18 @@ impl Reply {
                 | Request::Confirm { .. }
                 | Request::Install(_),
             ) => {}
-            (Self::Covered(prefix), Request::InspectWrite(_)) => {
+            (Self::Ack, Request::Patch(step, _)) if step != PatchStep::Resolve => out.put_u8(0),
+            (Self::Unpatched, Request::Patch(..)) => out.put_u8(1),
+            (Self::Resolved(sums), Request::Patch(PatchStep::Resolve, _)) => {
+                out.put_u8(2);
+                sums.write(&mut out)?;
+            }
+            (Self::Outline(outline), Request::Outline { .. }) => {
+                out.put_u8(8);
+                out.put_u32(outline.checksum);
+                outline.prefix.write(&mut out)?;
+            }
+            (Self::Covered(prefix), Request::InspectWrite(_) | Request::Outline { .. }) => {
                 out.put_u8(4);
                 prefix.write(&mut out)?;
             }
@@ -709,7 +778,11 @@ impl Reply {
             }
             (
                 Self::View(view),
-                Request::Inspect | Request::InspectWrite(_) | Request::Verify | Request::Assess,
+                Request::Inspect
+                | Request::InspectWrite(_)
+                | Request::Outline { .. }
+                | Request::Verify
+                | Request::Assess,
             ) => {
                 let mask =
                     u8::from(view.committed.is_some()) | (u8::from(view.pending.is_some()) << 1);
@@ -775,7 +848,13 @@ impl Reply {
                 _ => return Err(invalid()),
             },
             STAGE | FORWARD | PUBLISH | INSTALL | COMMIT | RESTORE | PREPARE | CONFIRM => Self::Ack,
-            INSPECT | INSPECT_WRITE | VERIFY | ASSESS => {
+            PATCH | RELAY_PATCH => match input.try_get_u8().map_err(|_| invalid())? {
+                0 => Self::Ack,
+                1 => Self::Unpatched,
+                2 if packet.header.method_id == PATCH => Self::Resolved(Sums::read(&mut input)?),
+                _ => return Err(invalid()),
+            },
+            INSPECT | INSPECT_WRITE | OUTLINE | VERIFY | ASSESS => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
                 match mask {
                     0..=3 => Self::View(View {
@@ -786,9 +865,13 @@ impl Reply {
                             .then(|| Image::read(&mut input))
                             .transpose()?,
                     }),
-                    4 if packet.header.method_id == INSPECT_WRITE => {
+                    4 if matches!(packet.header.method_id, INSPECT_WRITE | OUTLINE) => {
                         Self::Covered(Image::read(&mut input)?)
                     }
+                    8 if packet.header.method_id == OUTLINE => Self::Outline(Outline {
+                        checksum: input.try_get_u32().map_err(|_| invalid())?,
+                        prefix: Image::read(&mut input)?,
+                    }),
                     5 | 6 if packet.header.method_id == ASSESS => Self::Damaged {
                         version: ChunkVer(input.try_get_u32().map_err(|_| invalid())?),
                         pending: (mask == 6).then(|| Image::read(&mut input)).transpose()?,
@@ -897,6 +980,21 @@ mod tests {
                 bytes: Bytes::new(),
             }),
         });
+        let sums = Sums {
+            checksum: 5,
+            blocks: vec![(0, 6), (3, 7)],
+        };
+        let patch = |step| {
+            let patch = Patch {
+                base: ChunkVer(8),
+                base_checksum: 3,
+                version: ChunkVer(9),
+                len: 100_000,
+                sums: sums.clone(),
+                changes: vec![(4, "ab".into()), (30_000, "cde".into())],
+            };
+            Request::Patch(step, patch)
+        };
         let key = ChunkId::new([0, 0xff]);
         let scan = Request::Scan {
             start: Some(key.clone()),
@@ -977,6 +1075,24 @@ mod tests {
             (Request::Inspect, view.clone()),
             (Request::InspectWrite(4), view.clone()),
             (Request::InspectWrite(4), Reply::Covered(image.clone())),
+            (Request::Outline { offset: 9, len: 0 }, view.clone()),
+            (
+                Request::Outline { offset: 0, len: 5 },
+                Reply::Covered(image.clone()),
+            ),
+            (
+                Request::Outline { offset: 0, len: 5 },
+                Reply::Outline(Outline {
+                    prefix: image.clone(),
+                    checksum: 77,
+                }),
+            ),
+            (patch(PatchStep::Resolve), Reply::Resolved(sums.clone())),
+            (patch(PatchStep::Resolve), Reply::Unpatched),
+            (patch(PatchStep::Stage), Reply::Ack),
+            (patch(PatchStep::Publish), Reply::Unpatched),
+            (patch(PatchStep::Forward), Reply::Ack),
+            (patch(PatchStep::Prepare { attempt: 9 }), Reply::Unpatched),
             (Request::Verify, view.clone()),
             (
                 Request::Assess,

@@ -9,14 +9,17 @@
 //! outer chunk and RPC provide CRC32C protection. Readers that predate state 2
 //! reject it as corrupt.
 
+use std::ops::Range;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use threefs_core::{
     ChannelId, ChannelSeqNum, ChunkVer, ClientId, FeatureFlags, Result, StatusCode, ThreeFsError,
 };
 
+use crate::cache::INLINE_BYTES;
 use crate::list::EntryState;
-use crate::wire::{Image, MAX_IMAGE};
+use crate::wire::{Image, MAX_IMAGE, Outline, Patch, Sums};
 
 /// Reserve enough metadata space even when a full-size value gains new writers.
 pub const MAX_VALUE: usize = MAX_IMAGE - 16 * 1024;
@@ -447,17 +450,111 @@ pub(crate) fn draft(
 
 fn apply_to(
     current: u32,
-    Value { rows, data, sealed }: Value<'_>,
+    value: Value<'_>,
     prefix: BytesMut,
     request: RequestId,
     guard: Guard,
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome<Draft>> {
+    let len = value.data.map(<[u8]>::len);
+    let plan = match plan(current, &value, len, request, guard, op, flags)? {
+        Outcome::Duplicate(version) => return Ok(Outcome::Duplicate(version)),
+        Outcome::Update(plan) => plan,
+    };
+    let old = value.data.unwrap_or_default();
+    let (version, len) = (plan.version, plan.len);
+    let size = plan.head_len() + len;
+    let total = prefix.len() + 8 + size;
+    let mut out = prefix;
+    out.reserve(total - out.len());
+    out.put_u32(version.get());
+    out.put_u32(size as u32);
+    plan.put_head(value.rows, request, guard, op, &mut out);
+
+    // Build the new value once. Avoid copying any overwritten bytes.
+    match op {
+        Mutation::Write { offset, data } => {
+            let start = *offset as usize;
+            let end = start + data.len();
+            out.put_slice(&old[..start.min(old.len())]);
+            out.resize(total - len + start, 0);
+            out.put_slice(data);
+            out.put_slice(&old[end.min(old.len())..]);
+        }
+        Mutation::Put(bytes) | Mutation::Seal(bytes) => out.put_slice(bytes),
+        _ => {
+            out.put_slice(&old[..len.min(old.len())]);
+            out.resize(total, 0);
+        }
+    }
+    debug_assert_eq!(out.len(), total);
+    Ok(Outcome::Update(Draft {
+        version,
+        body: out.freeze(),
+    }))
+}
+
+/// Everything about the next image but the bytes of its value.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    version: ChunkVer,
+    state: u8,
+    /// Of the value.
+    len: usize,
+    count: usize,
+    /// The rows that the receipt of this request replaces, if it leaves one. An
+    /// empty range inserts it there.
+    replaces: Option<Range<usize>>,
+}
+
+impl Plan {
+    fn head_len(&self) -> usize {
+        HEADER_LEN + self.count * ROW_LEN
+    }
+
+    fn put_head(
+        &self,
+        rows: &[Row],
+        request: RequestId,
+        guard: Guard,
+        op: &Mutation,
+        out: &mut BytesMut,
+    ) {
+        out.put_slice(MAGIC);
+        out.put_u8(self.state);
+        out.put_u8(0);
+        out.put_u16(self.count as u16);
+        out.put_u32(self.len as u32);
+        if let Some(range) = &self.replaces {
+            out.put_slice(rows[..range.start].as_flattened());
+            out.put_u128(request.client.get());
+            out.put_u16(request.channel.get());
+            out.put_u64(request.sequence.get());
+            out.put_u32(self.version.get());
+            out.put_slice(&op.digest(guard));
+            out.put_slice(rows[range.end..].as_flattened());
+        } else {
+            out.put_slice(rows.as_flattened());
+        }
+    }
+}
+
+/// Decide about a request without looking at the bytes of the value, of which
+/// there are `old`, or `None` if there is no value.
+fn plan(
+    current: u32,
+    Value { rows, sealed, .. }: &Value<'_>,
+    old: Option<usize>,
+    request: RequestId,
+    guard: Guard,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome<Plan>> {
     let end = op.checked_end()?;
     // Decide retries before checking liveness. In particular a retried remove
     // succeeds with its original version, even after the key was recreated.
-    let replacement = if flags.contains(FeatureFlags::SKIP_DEDUPLICATION) {
+    let replaces = if flags.contains(FeatureFlags::SKIP_DEDUPLICATION) {
         None
     } else {
         Some(
@@ -483,7 +580,7 @@ fn apply_to(
 
     let holds = match guard {
         Guard::Any => true,
-        Guard::Absent => data.is_none(),
+        Guard::Absent => old.is_none(),
         Guard::Version(version) => version.get() == current,
     };
     if !holds {
@@ -494,24 +591,23 @@ fn apply_to(
     }
     let allowed = match op {
         Mutation::Put(_) | Mutation::Seal(_) => true,
-        Mutation::Remove => data.is_some() || matches!(guard, Guard::Version(_)),
-        _ if sealed => return Err(self::sealed()),
+        Mutation::Remove => old.is_some() || matches!(guard, Guard::Version(_)),
+        _ if *sealed => return Err(self::sealed()),
         Mutation::Write { .. } | Mutation::Resize(_) => true,
-        Mutation::Truncate(_) | Mutation::Extend(_) => data.is_some(),
+        Mutation::Truncate(_) | Mutation::Extend(_) => old.is_some(),
     };
     if !allowed {
         return Err(ThreeFsError::new(StatusCode::NotFound, "chunk not found"));
     }
-    let count = rows.len() + usize::from(replacement.as_ref().is_some_and(|r| r.is_empty()));
+    let count = rows.len() + usize::from(replaces.as_ref().is_some_and(|r| r.is_empty()));
     if count > MAX_RECEIPTS {
         return Err(ThreeFsError::new(
             StatusCode::Unavailable,
             "chunk receipt table full",
         ));
     }
-    let old = data.unwrap_or_default();
     let len = match op {
-        Mutation::Write { .. } | Mutation::Extend(_) => old.len().max(end),
+        Mutation::Write { .. } | Mutation::Extend(_) => old.unwrap_or(0).max(end),
         _ => end,
     };
     let state = match op {
@@ -522,49 +618,75 @@ fn apply_to(
     let version = ChunkVer(current.checked_add(1).ok_or_else(|| {
         ThreeFsError::new(StatusCode::VersionMismatch, "chunk version exhausted")
     })?);
-    let size = HEADER_LEN + count * ROW_LEN + len;
-    let total = prefix.len() + 8 + size;
-    let mut out = prefix;
-    out.reserve(total - out.len());
-    out.put_u32(version.get());
-    out.put_u32(size as u32);
-    out.put_slice(MAGIC);
-    out.put_u8(state);
-    out.put_u8(0);
-    out.put_u16(count as u16);
-    out.put_u32(len as u32);
-    if let Some(range) = replacement {
-        out.put_slice(rows[..range.start].as_flattened());
-        out.put_u128(request.client.get());
-        out.put_u16(request.channel.get());
-        out.put_u64(request.sequence.get());
-        out.put_u32(version.get());
-        out.put_slice(&op.digest(guard));
-        out.put_slice(rows[range.end..].as_flattened());
-    } else {
-        out.put_slice(rows.as_flattened());
-    }
-
-    // Build the new value once. Avoid copying any overwritten bytes.
-    match op {
-        Mutation::Write { offset, data } => {
-            let start = *offset as usize;
-            out.put_slice(&old[..start.min(old.len())]);
-            out.resize(total - len + start, 0);
-            out.put_slice(data);
-            out.put_slice(&old[end.min(old.len())..]);
-        }
-        Mutation::Put(bytes) | Mutation::Seal(bytes) => out.put_slice(bytes),
-        _ => {
-            out.put_slice(&old[..len.min(old.len())]);
-            out.resize(total, 0);
-        }
-    }
-    debug_assert_eq!(out.len(), total);
-    Ok(Outcome::Update(Draft {
+    Ok(Outcome::Update(Plan {
         version,
-        body: out.freeze(),
+        state,
+        len,
+        count,
+        replaces,
     }))
+}
+
+/// Whether [`suits_patch`] can hold for any image at all.
+pub(crate) fn may_be_patch(len: usize) -> bool {
+    (1..=MAX_VALUE / 4).contains(&len)
+}
+
+/// Whether [`suits_patch`] can hold for an image of `total` bytes. Not worth it
+/// for one that is kept in memory as a whole.
+pub(crate) fn may_suit_patch(total: u32, len: u32) -> bool {
+    total as usize > INLINE_BYTES && len > 0 && len <= total / 4
+}
+
+/// Whether a write of `len` bytes at `offset` changes little enough of a large
+/// value to do it with a patch. `prefix` is a live image without its value.
+pub(crate) fn suits_patch(prefix: &Image, offset: u32, len: u32) -> bool {
+    let total = stored_len(prefix) - prefix.bytes.len();
+    len > 0 && offset as usize <= total && len as usize <= total / 4
+}
+
+/// The same decision as [`draft`] for a write, as a change of the old image.
+/// `None` if the write moves the value, because it adds a receipt.
+pub(crate) fn draft_patch(
+    old: &Outline,
+    request: RequestId,
+    guard: Guard,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome<Option<Patch>>> {
+    let Mutation::Write { offset, data } = op else {
+        return Err(corrupt());
+    };
+    let prefix = &old.prefix;
+    let value = Value::decode(prefix, Some(MAX_VALUE))?;
+    let len = stored_len(prefix) - prefix.bytes.len();
+    let version = prefix.version;
+    let plan = match plan(version.get(), &value, Some(len), request, guard, op, flags)? {
+        Outcome::Duplicate(version) => return Ok(Outcome::Duplicate(version)),
+        Outcome::Update(plan) => plan,
+    };
+    let head = plan.head_len();
+    if head != prefix.bytes.len() || !suits_patch(prefix, *offset, data.len() as u32) {
+        return Ok(Outcome::Update(None));
+    }
+    let mut changes = Vec::with_capacity(2);
+    let mut new = BytesMut::with_capacity(head);
+    plan.put_head(value.rows, request, guard, op, &mut new);
+    let differs = |(a, b): (&u8, &u8)| a != b;
+    if let Some(first) = new.iter().zip(&prefix.bytes).position(differs) {
+        let last = new.iter().zip(&prefix.bytes).rposition(differs);
+        let part = first..last.unwrap_or(first) + 1;
+        changes.push((first as u32, new.freeze().slice(part)));
+    }
+    changes.push(((head + *offset as usize) as u32, data.clone()));
+    Ok(Outcome::Update(Some(Patch {
+        base: version,
+        base_checksum: old.checksum,
+        version: plan.version,
+        len: (head + plan.len) as u32,
+        sums: Sums::default(),
+        changes,
+    })))
 }
 
 // Models and replica fixtures compare bare images.
@@ -1218,6 +1340,75 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A patch is another way to write the same image.
+    #[test]
+    fn patches_lead_to_the_image_that_a_full_draft_builds() -> Result<()> {
+        let mut image = update(None, id(1, 1, 1), Mutation::Put(vec![1; 100_000].into()));
+        let (mut sequence, mut patches) = (1, 0);
+        let texts = [
+            Bytes::from(vec![7; 5000]),
+            Bytes::from_static(b"x"),
+            Bytes::from(vec![8; 26_000]),
+        ];
+        for n in 0..60u32 {
+            let len = image.bytes.len() as u32;
+            let offset = [0, 40_000, n * 1000, len - 74, len + 5][n as usize % 5];
+            let op = Mutation::Write {
+                offset,
+                data: texts[n as usize % 3].clone(),
+            };
+            let flags = match n % 4 {
+                0 => FeatureFlags::SKIP_DEDUPLICATION,
+                _ => FeatureFlags::DEFAULT,
+            };
+            sequence += 1;
+            // The first request of a channel adds a receipt.
+            let request = id(1, 1 + (n / 20) as u16, sequence);
+            let guard = [Guard::Any, Guard::Version(image.version)][n as usize % 2];
+            let outline = Outline {
+                prefix: covered_prefix(&image, u32::MAX)?.unwrap(),
+                checksum: 5,
+            };
+            let patch = draft_patch(&outline, request, guard, &op, flags)?;
+            let Outcome::Update(whole) = apply_guarded(Some(&image), request, guard, &op, flags)?
+            else {
+                panic!("not a repetition");
+            };
+            let Outcome::Update(patch) = patch else {
+                panic!("not a repetition");
+            };
+            if let Some(patch) = patch {
+                patches += 1;
+                assert_eq!((patch.base, patch.base_checksum), (image.version, 5));
+                assert_eq!(patch.version, whole.version);
+                let mut bytes = image.bytes.to_vec();
+                bytes.resize(patch.len as usize, 0);
+                for (at, data) in &patch.changes {
+                    bytes[*at as usize..][..data.len()].copy_from_slice(data);
+                }
+                assert_eq!(bytes, whole.bytes);
+                assert!(patch.size() < 26_100);
+            }
+            image = whole;
+            // Decisions without a new image are the same as well.
+            let outline = Outline {
+                prefix: covered_prefix(&image, u32::MAX)?.unwrap(),
+                checksum: 6,
+            };
+            for guard in [guard, Guard::Absent, Guard::Version(ChunkVer(999))] {
+                let whole = apply_guarded(Some(&image), request, guard, &op, flags);
+                match (draft_patch(&outline, request, guard, &op, flags), whole) {
+                    (Ok(Outcome::Duplicate(a)), Ok(Outcome::Duplicate(b))) => assert_eq!(a, b),
+                    (Err(a), Err(b)) => assert_eq!(a.code(), b.code()),
+                    (Ok(Outcome::Update(_)), Ok(Outcome::Update(_))) => {}
+                    (a, b) => panic!("{a:?} but {b:?}"),
+                }
+            }
+        }
+        assert!(patches > 30, "{patches}");
         Ok(())
     }
 }

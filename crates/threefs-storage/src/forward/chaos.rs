@@ -6,7 +6,7 @@
 //! seed always gives the same schedule.
 
 use super::{Load, Successor, handle};
-use crate::wire::Request;
+use crate::wire::{PatchStep, Request};
 use crate::{Chain, Content, Mutation, Replica, RequestId, value};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,8 +28,8 @@ const CHAIN: ChainId = ChainId(1);
 const EPOCH: ChainVersion = ChainVersion(9);
 const KEYS: u8 = 2;
 const CONFIG: EngineConfig = EngineConfig {
-    max_chunk: 4096,
-    regions: 3,
+    max_chunk: 128 << 10,
+    regions: 8,
 };
 
 type Reply = Pin<Box<dyn Future<Output = Result<MessagePacket>> + Send>>;
@@ -54,6 +54,9 @@ struct World {
     running: AtomicUsize,
     confirmed: AtomicUsize,
     refused: AtomicUsize,
+    /// Patches that a replica staged or published, and that it could not use.
+    patched: AtomicUsize,
+    unpatched: AtomicUsize,
 }
 
 impl Drop for World {
@@ -109,6 +112,8 @@ impl World {
             running: AtomicUsize::new(0),
             confirmed: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
+            patched: AtomicUsize::new(0),
+            unpatched: AtomicUsize::new(0),
         }))
     }
 
@@ -203,7 +208,20 @@ impl World {
             return Err(failure("local step failed"));
         }
         let early = Request::confirmed_commit(&packet)?.is_some();
+        let stages = matches!(
+            Request::decode(&packet)?.3,
+            Request::Patch(PatchStep::Stage | PatchStep::Publish, _)
+        );
         let result = replica.handle(packet);
+        if let Ok(reply) = &result
+            && stages
+        {
+            let count = match crate::wire::Reply::decode(reply)? {
+                crate::wire::Reply::Ack => &self.patched,
+                _ => &self.unpatched,
+            };
+            count.fetch_add(1, SeqCst);
+        }
         self.check();
         if early {
             let count = match &result {
@@ -383,6 +401,146 @@ async fn run(seed: u64) -> Result<[usize; 3]> {
         world.refused.load(SeqCst),
         images.values().filter(|bytes| bytes.len() > 1).count(),
     ])
+}
+
+const LARGE: usize = 100_000;
+
+/// The value in a published image.
+fn data(version: u32, bytes: &Bytes) -> Result<Vec<u8>> {
+    let image = crate::wire::Image {
+        version: ChunkVer(version),
+        bytes: bytes.clone(),
+    };
+    match value::open(&image)?.content {
+        Content::Data(data) => Ok(data.into()),
+        other => panic!("unexpected content {other:?}"),
+    }
+}
+
+fn overwrite(old: &[u8], (offset, new): &(usize, Bytes)) -> Vec<u8> {
+    let mut data = old.to_vec();
+    data.resize(data.len().max(offset + new.len()), 0);
+    data[*offset..offset + new.len()].copy_from_slice(new);
+    data
+}
+
+/// Small writes of large values under the same faults. Returns how many
+/// patches were used and refused.
+async fn run_patches(seed: u64) -> Result<[usize; 2]> {
+    let world = World::new(1000 + seed)?;
+    let peers = (0..3).map(NodeId).collect();
+    let chain = Chain::new(CHAIN, EPOCH, peers, Link(Arc::clone(&world), NodeId(9)))?;
+    let chain = Arc::new(chain.with_forwarding());
+    world.faulty.store(false, SeqCst);
+    let request = |writer: u16, sequence| RequestId {
+        client: ClientId(u128::from(writer)),
+        channel: ChannelId(writer),
+        sequence: ChannelSeqNum(sequence),
+    };
+    let first = Mutation::Put(vec![b'.'; LARGE].into());
+    for key in (0..KEYS).map(key) {
+        let flags = FeatureFlags::DEFAULT;
+        let write = chain.update(&key, request(9, 1), first.clone(), flags);
+        write.await?;
+    }
+    world.faulty.store(true, SeqCst);
+    let writes = Arc::new(Mutex::new(vec![Vec::new(); usize::from(KEYS)]));
+    let mut tasks = tokio::task::JoinSet::new();
+    for writer in 0..3u16 {
+        let (world, chain) = (Arc::clone(&world), Arc::clone(&chain));
+        let writes = Arc::clone(&writes);
+        tasks.spawn(async move {
+            for sequence in 1..=10 {
+                let lane = world.below(usize::from(KEYS));
+                let id = key(lane as u8);
+                // Often in the same block, and sometimes at the end.
+                let offset = match world.below(4) {
+                    0 => LARGE,
+                    1 => world.below(LARGE),
+                    _ => 20_000 + world.below(100),
+                };
+                let text = format!("<{writer}/{sequence}>").repeat(1 + world.below(300));
+                let write = (offset, Bytes::from(text));
+                writes.lock().unwrap()[lane].push(write.clone());
+                for _ in 0..world.below(4) + 1 {
+                    let op = Mutation::Write {
+                        offset: offset as u32,
+                        data: write.1.clone(),
+                    };
+                    let flags = FeatureFlags::DEFAULT;
+                    let result = chain.update(&id, request(writer, sequence), op, flags);
+                    let Ok(version) = result.await else {
+                        continue;
+                    };
+                    let version = version.get();
+                    let bytes = world.published.lock().unwrap()[&(id.clone(), version)].clone();
+                    let now = data(version, &bytes)?;
+                    assert_eq!(now[offset..offset + write.1.len()], write.1);
+                    break;
+                }
+            }
+            Ok::<_, ThreeFsError>(())
+        });
+    }
+    let late = Arc::clone(&world);
+    tasks.spawn(async move {
+        for _ in 0..60 {
+            for _ in 0..late.below(40) {
+                yield_now().await;
+            }
+            let again = {
+                let sent = late.sent.lock().unwrap();
+                (!sent.is_empty()).then(|| sent[late.below(sent.len())].clone())
+            };
+            if let Some((node, packet)) = again {
+                drop(late.spawn(node, packet));
+            }
+        }
+        Ok(())
+    });
+    while let Some(task) = tasks.join_next().await {
+        task.expect("task panicked")?;
+    }
+    world.faulty.store(false, SeqCst);
+    world.drain().await;
+    for key in (0..KEYS).map(key) {
+        chain.recover(&key).await?;
+    }
+    world.drain().await;
+    world.restart(1);
+    chain.verify().await?;
+    // Each version is the one before with exactly one of the writes.
+    let published = world.published.lock().unwrap();
+    for (lane, writes) in writes.lock().unwrap().iter().enumerate() {
+        let images = published
+            .iter()
+            .filter(|((id, _), _)| *id == key(lane as u8));
+        let images: Vec<_> = images.map(|((_, v), bytes)| (*v, bytes)).collect();
+        let mut used = BTreeSet::new();
+        for pair in images.windows(2) {
+            assert_eq!(pair[0].0 + 1, pair[1].0, "a version is missing");
+            let (old, new) = (data(pair[0].0, pair[0].1)?, data(pair[1].0, pair[1].1)?);
+            let mut fits = (0..writes.len()).filter(|n| !used.contains(n));
+            let write = fits.find(|&n| overwrite(&old, &writes[n]) == new);
+            used.insert(write.expect("no write explains this version"));
+        }
+    }
+    Ok([world.patched.load(SeqCst), world.unpatched.load(SeqCst)])
+}
+
+#[tokio::test]
+async fn no_schedule_makes_a_patch_change_anything_but_its_base() -> Result<()> {
+    let seeds: u64 = std::env::var("THREEFS_CHAOS_RUNS").map_or(15, |n| n.parse().unwrap());
+    let mut total = [0; 2];
+    for seed in 0..seeds {
+        println!("seed {seed}");
+        for (sum, n) in total.iter_mut().zip(run_patches(seed).await?) {
+            *sum += n;
+        }
+    }
+    println!("patched, unpatched: {total:?}");
+    assert!(total[0] as u64 > 5 * seeds && total[1] > 0, "{total:?}");
+    Ok(())
 }
 
 /// Falling back hides any mistake on the fast path, so look at the messages.

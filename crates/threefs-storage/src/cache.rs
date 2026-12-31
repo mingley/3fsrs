@@ -15,7 +15,7 @@ use threefs_proto::RawPayload;
 use crate::faults;
 use crate::list::EntryState;
 use crate::value::{self, Content};
-use crate::wire::{self, Image};
+use crate::wire::{self, Image, Patch, Sums};
 
 // At most 64 MiB of charged memory per replica. A full-size image takes a
 // small part of one shard. The charge per entry also bounds the entry count.
@@ -116,6 +116,17 @@ impl Table {
     fn span(&self, range: &Range<usize>) -> Option<Range<usize>> {
         let (start, end) = (range.start.min(self.len), range.end.min(self.len));
         (2 * (end - start) <= self.len).then(|| self.data + start..self.data + end)
+    }
+
+    /// The table and the start of the image after a patch.
+    fn patched(&self, patch: &Patch) -> Option<Self> {
+        let sums = self.sums.replace(patch.len, &patch.sums.blocks).ok()?;
+        Some(Self {
+            sums,
+            data: self.data,
+            len: patch.len as usize - self.data,
+            reads: AtomicU32::new(self.reads.load(Ordering::Relaxed)),
+        })
     }
 
     fn part(&self, chunk: &Chunk, (at, bytes): (usize, Vec<u8>)) -> Part {
@@ -258,13 +269,17 @@ impl<V> Shard<V> {
 /// `ChecksumMismatch`, and whoever sees one looks for another copy.
 pub(crate) fn fetch(chunk: &Chunk) -> Result<Vec<u8>> {
     let read = faults::read(chunk).and_then(|()| chunk.read());
-    read.map_err(|error| match error.code() {
+    read.map_err(unreadable)
+}
+
+fn unreadable(error: ThreeFsError) -> ThreeFsError {
+    match error.code() {
         StatusCode::ChecksumMismatch => error,
         _ => ThreeFsError::new(
             StatusCode::ChecksumMismatch,
             format!("unreadable chunk: {}", error.message()),
         ),
-    })
+    }
 }
 
 /// Read an image from disk. Damage is always a `ChecksumMismatch`, whether the
@@ -345,6 +360,76 @@ impl HotChunkCache {
         let evicted = shard.insert(chunk, Arc::new(table), charge, TABLE_SHARD_BYTES);
         drop(shard);
         drop(evicted);
+    }
+
+    /// The header and receipts of a large live value. `None` if it is not one,
+    /// or if finding out takes a read of the whole image.
+    pub(crate) fn outline(&self, chunk: &Arc<Chunk>) -> Option<Image> {
+        if chunk.meta().len as usize <= INLINE_BYTES {
+            return None;
+        }
+        self.covered(chunk, u32::MAX)
+    }
+
+    /// Like [`Self::outline`], from the start of the image on disk if its table is
+    /// known.
+    pub(crate) fn load_outline(&self, chunk: &Arc<Chunk>) -> Option<Image> {
+        let table = self.known_table(chunk)?;
+        faults::read(chunk).ok()?;
+        let (_, start) = chunk.read_blocks(&table.sums, 0..table.data).ok()?;
+        let prefix = Image {
+            version: chunk.meta().version,
+            bytes: Bytes::copy_from_slice(&start[..table.data]),
+        };
+        self.insert(chunk, Resident::Prefix(prefix.clone()));
+        Some(prefix)
+    }
+
+    fn known_table(&self, chunk: &Arc<Chunk>) -> Option<Arc<Table>> {
+        let mut shard = self.tables[shard_of(&chunk.meta().id)].lock().unwrap();
+        shard.touch(chunk).cloned()
+    }
+
+    /// What a patch of this chunk leads to. Reads only the blocks that change if
+    /// the table is known. Damage there is a `ChecksumMismatch`.
+    pub(crate) fn resolve(&self, chunk: &Arc<Chunk>, patch: &Patch) -> Result<Option<Sums>> {
+        let mut table = self.known_table(chunk);
+        if table.is_none() {
+            self.learn(chunk, &load(chunk)?);
+            table = self.known_table(chunk);
+        }
+        let Some(table) = table else {
+            return Ok(None);
+        };
+        let new = faults::read(chunk)
+            .and_then(|()| chunk.patched_sums(&table.sums, &patch.slices()))
+            .map_err(unreadable)?;
+        Ok(Some(Sums {
+            checksum: new.checksum(),
+            blocks: new.changes_since(&table.sums),
+        }))
+    }
+
+    /// What to keep in memory of a chunk that a patch of `old` makes.
+    pub(crate) fn patched(&self, old: &Arc<Chunk>, patch: &Patch) -> Retained {
+        let prefix = self.outline(old).map(|old| {
+            let mut bytes = Vec::from(old.bytes);
+            for (at, data) in &patch.changes {
+                let at = *at as usize;
+                // A range lies either in the header or in the value.
+                if let Some(part) = bytes.get_mut(at..at + data.len()) {
+                    part.copy_from_slice(data);
+                }
+            }
+            Resident::Prefix(Image {
+                version: patch.version,
+                bytes: bytes.into(),
+            })
+        });
+        Retained {
+            value: prefix,
+            table: self.known_table(old).and_then(|t| t.patched(patch)),
+        }
     }
 
     /// For one partial read. `None` if the chunk should be read whole.

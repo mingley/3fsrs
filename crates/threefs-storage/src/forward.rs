@@ -33,6 +33,16 @@
 //!   answers `NotFound` and changes nothing. The head then forwards the whole
 //!   image. Hops that have staged it already recognize it by its bytes.
 //!
+//! # Patches
+//!
+//! A small change of a large image travels as a patch. The head first works out
+//! the checksums of the result, so that no other hop has to read anything. All
+//! the rest is as for complete images, with a patch in the place of the image.
+//! It applies only to the version and checksum that it names, so what a hop
+//! stages is the image that its predecessor has staged. A hop without this base
+//! refuses and changes nothing. Its predecessor then reads back the image that it
+//! has just staged and forwards that.
+//!
 //! Hence what is staged at a successor is staged at its predecessor, and what
 //! is published is staged everywhere before, as without preparing. Recovery
 //! relies on both and needs no other rule.
@@ -45,7 +55,7 @@ use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::Transport;
 use threefs_proto::{MessageHeader, MessagePacket};
 
-use crate::wire::{Reply, Request};
+use crate::wire::{Image, Patch, PatchStep, Reply, Request, Sums};
 
 /// Send ahead while this node has fewer writes in progress as a head. It only
 /// saves waiting. With more writes than this the processors and the shared
@@ -117,7 +127,17 @@ impl<T: Transport> Successor<T> {
         })
     }
 
-    async fn send(&self, mut packet: MessagePacket, deadline: u64) -> Result<()> {
+    async fn send(&self, packet: MessagePacket, deadline: u64) -> Result<()> {
+        let (sent, reply) = self.call(packet, deadline).await?;
+        ack(&sent, reply)
+    }
+
+    /// Returns the header as sent, with the reply.
+    async fn call(
+        &self,
+        mut packet: MessagePacket,
+        deadline: u64,
+    ) -> Result<(MessageHeader, MessagePacket)> {
         packet.header.deadline_micros = deadline;
         packet.header.trace_micros = self.transport.now_micros();
         if packet.header.is_expired(packet.header.trace_micros) {
@@ -127,8 +147,21 @@ impl<T: Transport> Successor<T> {
             ));
         }
         let sent = packet.header;
-        ack(&sent, self.transport.call(self.peer, packet).await?)
+        Ok((sent, self.transport.call(self.peer, packet).await?))
     }
+
+    /// Whether the successor took a patch.
+    async fn send_patch(&self, packet: MessagePacket, deadline: u64) -> Result<bool> {
+        let (sent, reply) = self.call(packet, deadline).await?;
+        took(&sent, reply)
+    }
+}
+
+fn took(sent: &MessageHeader, reply: MessagePacket) -> Result<bool> {
+    if reply.header.is_response_to(sent) && Reply::decode(&reply)? == Reply::Unpatched {
+        return Ok(false);
+    }
+    ack(sent, reply).map(|()| true)
 }
 
 pub(crate) async fn handle<T: Transport, F, Fut>(
@@ -146,6 +179,9 @@ where
     };
     if !Request::is_forward(&packet) {
         return local(packet).await;
+    }
+    if Request::is_patch(&packet) {
+        return patch(next, packet, local).await;
     }
     if Request::is_early(&packet) {
         let Some(next) = next else {
@@ -202,10 +238,120 @@ where
     Reply::Ack.packet(&packet)
 }
 
+async fn patch<T: Transport, F, Fut>(
+    next: Option<&Successor<T>>,
+    packet: MessagePacket,
+    local: F,
+) -> Result<MessagePacket>
+where
+    F: Fn(MessagePacket) -> Fut,
+    Fut: Future<Output = Result<MessagePacket>>,
+{
+    let (chain, epoch, id, Request::Patch(step, mut patch)) = Request::decode(&packet)? else {
+        unreachable!("checked by the caller");
+    };
+    let deadline = next.map_or(Ok(0), |next| next.deadline(&packet.header))?;
+    let request = |request: Request| request.packet(chain, epoch, &id, packet.header.request_id);
+    let run = async |packet: MessagePacket| {
+        let sent = packet.header;
+        took(&sent, local(packet).await?)
+    };
+    if let PatchStep::Prepare { .. } = step {
+        let onward = async {
+            if let Some(next) = next {
+                // If the successor misses out, it says so when asked to confirm.
+                let _ = next.send_patch(packet.clone(), deadline).await;
+            }
+        };
+        let taken = tokio::join!(run(packet.clone()), onward).0?;
+        let reply = if taken { Reply::Ack } else { Reply::Unpatched };
+        return reply.packet(&packet);
+    }
+    if patch.sums == Sums::default() {
+        // This is the head.
+        let resolve = request(Request::Patch(PatchStep::Resolve, patch.clone()))?;
+        match Reply::decode(&local(resolve).await?)? {
+            Reply::Resolved(sums) => patch.sums = sums,
+            _ => return Reply::Unpatched.packet(&packet),
+        }
+    }
+    let step = |step| request(Request::Patch(step, patch.clone()));
+    let Some(next) = next else {
+        let taken = run(step(PatchStep::Publish)?).await?;
+        let reply = if taken { Reply::Ack } else { Reply::Unpatched };
+        return reply.packet(&packet);
+    };
+    let stage = step(PatchStep::Stage)?;
+    let flight = next.early.as_ref().map(Load::enter);
+    let mut confirmed = false;
+    if flight.as_ref().is_some_and(|f| f.1 < MAX_AHEAD) {
+        let attempt = next_attempt();
+        let ahead = step(PatchStep::Prepare { attempt })?;
+        let (staged, arrived) = tokio::try_join!(run(stage), async {
+            Ok(matches!(next.send_patch(ahead, deadline).await, Ok(true)))
+        })?;
+        if !staged {
+            return Reply::Unpatched.packet(&packet);
+        }
+        if arrived {
+            let version = patch.version;
+            let confirm = request(Request::Confirm { attempt, version })?;
+            confirmed = match next.send(confirm, deadline).await {
+                Err(error) if error.code() == StatusCode::NotFound => false,
+                result => result.map(|()| true)?,
+            };
+        }
+    } else if !run(stage).await? {
+        return Reply::Unpatched.packet(&packet);
+    }
+    if !confirmed {
+        let onward = if next.tail {
+            PatchStep::Publish
+        } else {
+            PatchStep::Forward
+        };
+        if !next.send_patch(step(onward)?, deadline).await? {
+            let whole = staged(&local, request(Request::Inspect)?, &patch).await?;
+            let whole = if next.tail {
+                Request::Publish(whole)
+            } else {
+                Request::Forward(whole)
+            };
+            next.send(request(whole)?, deadline).await?;
+        }
+    }
+    // The bytes came from here just now, so there is nothing to restore.
+    if !run(request(Request::Commit(patch.version))?).await? {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            "invalid local commit",
+        ));
+    }
+    Reply::Ack.packet(&packet)
+}
+
+/// The complete image that a patch made here.
+async fn staged<F, Fut>(local: &F, inspect: MessagePacket, patch: &Patch) -> Result<Image>
+where
+    F: Fn(MessagePacket) -> Fut,
+    Fut: Future<Output = Result<MessagePacket>>,
+{
+    match Reply::decode(&local(inspect).await?)? {
+        Reply::View(view) => view.pending.filter(|image| image.version == patch.version),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        // Another message has finished this write, or a crash has undone it.
+        ThreeFsError::new(
+            StatusCode::Unavailable,
+            "patched image is not staged any more",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Image;
     use std::future::ready;
     use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer};
     use threefs_net::{Clock, SimConfig, SimNetwork};

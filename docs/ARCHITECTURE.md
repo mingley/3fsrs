@@ -400,6 +400,14 @@ so the two additional messages would cost more than they save. A chain with a
 replica that is catching up does not send ahead. A replica holds at most 256
 such images. It drops them when a write would find the disk full.
 
+### Small writes
+
+A write of up to a quarter of a large value travels as its changed ranges. Each
+replica adds them to its copy as a layer of its own, up to 8 of them, and writes
+the chunk whole after that. A replica that does not hold the exact version a
+patch changes refuses it and gets the complete image.
+[Small writes](SMALL_WRITES.md) has the format, the checks and the measurements.
+
 ### Deferred commits after a crash
 
 A crash can leave an acknowledged write pending at the head or the middle

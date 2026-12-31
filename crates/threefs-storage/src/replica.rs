@@ -22,8 +22,8 @@ use crate::faults;
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
-    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Stamp,
-    Summary, View,
+    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, Outline, Patch, PatchStep,
+    ReadPart, Reply, Request, Stamp, Summary, View,
 };
 use crate::{
     Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
@@ -245,6 +245,43 @@ fn read_response(packet: &MessagePacket, state: ReadState<RawPayload>) -> Result
     }
 }
 
+/// What a write at this offset could replace completely.
+fn covering(offset: u32, len: u32) -> Option<u32> {
+    (offset == 0 && len > 0).then_some(len)
+}
+
+fn suitable(chunk: &Chunk, prefix: Image, offset: u32, len: u32) -> Option<Outline> {
+    value::suits_patch(&prefix, offset, len).then(|| Outline {
+        prefix,
+        checksum: chunk.meta().checksum,
+    })
+}
+
+fn engine_patch<'a>(patch: &Patch, changes: &'a [(u32, &'a [u8])]) -> threefs_chunk::Patch<'a> {
+    threefs_chunk::Patch {
+        base: patch.base,
+        base_checksum: patch.base_checksum,
+        version: patch.version,
+        len: patch.len,
+        checksum: patch.sums.checksum,
+        changes,
+    }
+}
+
+/// Whether `chunk` is what this patch made. If its bytes are damaged now, its
+/// checksum still tells, as in [`same_bytes`].
+fn patched_by(chunk: &Chunk, patch: &Patch) -> Result<bool> {
+    let meta = chunk.meta();
+    let result = (patch.version, patch.len, patch.sums.checksum);
+    if (meta.version, meta.len, meta.checksum) != result {
+        return Ok(false);
+    }
+    Ok(intact(fetch(chunk))?.is_none_or(|bytes| {
+        let mut changes = patch.changes.iter();
+        changes.all(|(at, data)| bytes[*at as usize..].starts_with(data))
+    }))
+}
+
 impl Replica {
     pub fn new(engine: Arc<ChunkEngine>, chain: ChainId, epoch: ChainVersion, tail: bool) -> Self {
         Self {
@@ -342,6 +379,28 @@ impl Replica {
             Request::InspectWrite(len) => self
                 .locks
                 .run(&id, true, || self.inspect(&id, false, Some(len)))?,
+            Request::Outline { offset, len } => self
+                .locks
+                .run(&id, true, || self.outline(&id, offset, len))?,
+            Request::Patch(PatchStep::Resolve, patch) => {
+                self.locks.run(&id, true, || self.resolve(&id, &patch))?
+            }
+            Request::Patch(PatchStep::Forward, _) => {
+                return Err(mismatch("forwarding requires a configured successor"));
+            }
+            Request::Patch(PatchStep::Stage, _) if self.tail => {
+                return Err(mismatch("tail requires a publish request"));
+            }
+            Request::Patch(PatchStep::Publish, _) if !self.tail => {
+                return Err(mismatch("only the tail may publish before commit"));
+            }
+            Request::Patch(PatchStep::Stage | PatchStep::Publish, patch) => {
+                self.locks.run(&id, false, || self.patch(&id, &patch))?
+            }
+            // Takes no key lock, like `Prepare`.
+            Request::Patch(PatchStep::Prepare { attempt }, patch) => {
+                self.prepare_patch(&id, attempt, &patch)?
+            }
             Request::Assess => self.locks.run(&id, true, || self.assess(&id))?,
             // Exclude cache fills during a scrub, including on CRC failure.
             Request::Verify => self
@@ -436,6 +495,18 @@ impl Replica {
             }
             Request::InspectWrite(len) => Some(len),
             Request::Inspect => None,
+            Request::Outline { offset, len } => {
+                let outline = self.locks.try_shared(&id, || {
+                    self.read_state(&id, false, |chunk| {
+                        let prefix = self.cache.outline(chunk);
+                        Ok(prefix.and_then(|prefix| suitable(chunk, prefix, offset, len)))
+                    })
+                });
+                if let Some(ReadState::Visible(Some(outline))) = outline.transpose()?.flatten() {
+                    return Reply::Outline(outline).packet(packet).map(Some);
+                }
+                covering(offset, len)
+            }
             _ => return Ok(None),
         };
         let reply = self
@@ -884,6 +955,114 @@ impl Replica {
             })
             .transpose()?;
         Ok(Reply::View(View { committed, pending }))
+    }
+
+    /// Whether a write can become a patch. Otherwise the reply is what a complete
+    /// image takes, so that nobody has to ask again.
+    fn outline(&self, id: &ChunkId, offset: u32, len: u32) -> Result<Reply> {
+        if self.engine.pending(id).is_none()
+            && let Some(chunk) = self.committed(id)?
+        {
+            let prefix = self.cache.outline(&chunk);
+            let prefix = prefix.or_else(|| self.cache.load_outline(&chunk));
+            let prefix = match prefix {
+                Some(prefix) => Some(prefix),
+                None if value::may_suit_patch(chunk.meta().len, len) => {
+                    self.cache.read(&chunk)?;
+                    self.cache.outline(&chunk)
+                }
+                None => None,
+            };
+            if let Some(outline) = prefix.and_then(|p| suitable(&chunk, p, offset, len)) {
+                return Ok(Reply::Outline(outline));
+            }
+        }
+        self.inspect(id, false, covering(offset, len))
+    }
+
+    /// The committed version, if it is the one that a patch changes.
+    fn base(&self, id: &ChunkId, patch: &Patch) -> Result<Option<Arc<Chunk>>> {
+        let current = self.committed(id)?;
+        Ok(current.filter(|chunk| {
+            let meta = chunk.meta();
+            (meta.version, meta.checksum) == (patch.base, patch.base_checksum)
+        }))
+    }
+
+    fn resolve(&self, id: &ChunkId, patch: &Patch) -> Result<Reply> {
+        let base = self.base(id, patch)?;
+        let Some(base) = base.filter(|_| self.engine.pending(id).is_none()) else {
+            return Ok(Reply::Unpatched);
+        };
+        // A damaged base is for the complete image, or a repair before it.
+        let sums = intact(self.cache.resolve(&base, patch))?.flatten();
+        Ok(sums.map_or(Reply::Unpatched, Reply::Resolved))
+    }
+
+    /// Stage or publish the result of a patch. Every state but that of the
+    /// patch's base is left to a comparison with the complete image, except for
+    /// a repetition.
+    fn patch(&self, id: &ChunkId, patch: &Patch) -> Result<Reply> {
+        let staged = self.engine.pending(id);
+        if let Some(staged) = &staged {
+            if patched_by(staged, patch)? {
+                return Ok(Reply::Ack);
+            }
+            if staged.meta().version != patch.base {
+                return Ok(Reply::Unpatched);
+            }
+            // As for a complete image. The head goes on only after a decision.
+            self.commit(id, patch.base)?;
+        }
+        let Some(base) = self.base(id, patch)? else {
+            let current = self.committed(id)?;
+            let repeated = current.map(|c| patched_by(&c, patch)).transpose()?;
+            return Ok(match repeated {
+                Some(true) => Reply::Ack,
+                _ => Reply::Unpatched,
+            });
+        };
+        self.early.remove(id);
+        let changes = patch.slices();
+        let enter = || {
+            faults::write(&self.engine, false)?;
+            let write = match self.tail {
+                true => ChunkEngine::put_patch,
+                false => ChunkEngine::stage_patch,
+            };
+            write(&self.engine, id.clone(), &engine_patch(patch, &changes))
+        };
+        let result = match enter() {
+            Err(e) if e.code() == StatusCode::NoSpace && self.early.clear() => enter(),
+            result => result,
+        };
+        // Writing the chunk whole again can find damage in the base.
+        let Some(chunk) = intact(result.map_err(|error| self.explain(error)))? else {
+            return Ok(Reply::Unpatched);
+        };
+        self.cache
+            .remember(&chunk, self.cache.patched(&base, patch));
+        Ok(Reply::Ack)
+    }
+
+    fn prepare_patch(&self, id: &ChunkId, attempt: u64, patch: &Patch) -> Result<Reply> {
+        let base = self.base(id, patch)?;
+        let Some(base) = base.filter(|_| self.engine.pending(id).is_none()) else {
+            return Ok(Reply::Unpatched);
+        };
+        let changes = patch.slices();
+        let data = faults::write(&self.engine, false).and_then(|()| {
+            self.engine
+                .prepare_patch(id, &engine_patch(patch, &changes))
+        });
+        let data = data.map_err(|error| self.explain(error))?;
+        let retained = self.cache.patched(&base, patch);
+        self.early.add(Arrival {
+            attempt,
+            data,
+            retained,
+        });
+        Ok(Reply::Ack)
     }
 
     // Never uses the cache, which may still hold the bytes of either image.

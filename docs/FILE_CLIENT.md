@@ -170,7 +170,7 @@ the clients on four durable chains of three replicas, all on one machine and in
 one process. It shows what the client itself costs and where changes help. It is
 not a comparison with DeepSeek's client, and says nothing about a real network.
 
-Storage replaces a whole chunk (512 KiB by default) for every update, so 64
+Storage makes one new version of a chunk (512 KiB by default) per update, so 64
 writers of neighbouring 4 KiB blocks used to wait for one another. Waiting
 writes of one open file now go out as one update where their ranges touch. A
 write that finds no other in progress is sent at once. On a 4 vCPU cloud
@@ -181,7 +181,8 @@ machine, one run of 2 seconds each:
 | One update per write | 332 | 179 ms | 345 ms |
 | Combined | 8,091 | 8 ms | 14 ms |
 
-Scattered small overwrites gain nothing from this: each still rewrites its chunk.
+Scattered small overwrites gain nothing from this. Storage keeps them as
+[patches](SMALL_WRITES.md) instead of rewriting the chunk. The table predates that.
 
 ### Many small reads
 

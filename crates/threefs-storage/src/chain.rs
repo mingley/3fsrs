@@ -14,7 +14,8 @@ use crate::gates::KeyGates;
 use crate::room::Budget;
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
 use crate::wire::{
-    self, Image, MAX_IMAGE, MAX_PAGE, Manifest, ReadPart, Reply, Request, Stamp, Summary, View,
+    self, Image, MAX_IMAGE, MAX_PAGE, Manifest, Outline, PatchStep, ReadPart, Reply, Request,
+    Stamp, Summary, View,
 };
 use crate::{ListPage, ListQuery, ReadRange, batch};
 
@@ -30,6 +31,9 @@ pub struct Chain<T> {
     peers: Vec<NodeId>,
     transport: T,
     via_head: bool,
+    /// The head handles patches. True wherever sessions have been set up to
+    /// forward, even for a single member.
+    patches: bool,
     /// The tail stages writes too, because it feeds a replica behind it.
     tail_stages: bool,
     /// A member that catches up behind the tail. It holds recent writes.
@@ -49,6 +53,16 @@ fn invalid(reason: &'static str) -> ThreeFsError {
 
 fn conflict(reason: &'static str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::TransactionConflict, reason)
+}
+
+/// Some members may have staged the write already.
+fn undecided(error: ThreeFsError) -> ThreeFsError {
+    match error.code() {
+        StatusCode::NoSpace | StatusCode::Internal | StatusCode::ChecksumMismatch => {
+            ThreeFsError::new(StatusCode::Unavailable, error.to_string())
+        }
+        _ => error,
+    }
 }
 
 fn diverged() -> ThreeFsError {
@@ -77,6 +91,7 @@ impl<T: Transport> Chain<T> {
             peers,
             transport,
             via_head: false,
+            patches: false,
             tail_stages: false,
             syncing: None,
             serial: KeyGates::default(),
@@ -91,6 +106,7 @@ impl<T: Transport> Chain<T> {
     /// replicas refuse forwarding requests instead of acknowledging a stage.
     pub(crate) fn with_forwarding(mut self) -> Self {
         self.via_head = self.peers.len() > 1;
+        self.patches = true;
         self
     }
 
@@ -99,6 +115,7 @@ impl<T: Transport> Chain<T> {
     pub(crate) fn with_syncing_successor(mut self, successor: NodeId) -> Self {
         self.syncing = Some(successor);
         self.via_head = true;
+        self.patches = true;
         self.tail_stages = true;
         self
     }
@@ -305,15 +322,41 @@ impl<T: Transport> Chain<T> {
     ) -> Result<ChunkVer> {
         let _serving = self.maintenance.read().await;
         let _key = self.serial.lock(id).await;
-        let query = op
-            .coverage()
-            .map_or(Request::Inspect, Request::InspectWrite);
+        let mut first = None;
+        if let Mutation::Write { offset, data } = &op
+            && self.patches
+            && value::may_be_patch(data.len())
+        {
+            // A small change of a large image travels alone, if possible.
+            let ask = Request::Outline {
+                offset: *offset,
+                len: data.len() as u32,
+            };
+            match self.head_state(id, ask).await? {
+                Reply::Outline(old) => {
+                    let patched = self.patch(id, &old, request, guard, &op, flags);
+                    if let Some(version) = patched.await? {
+                        return Ok(version);
+                    }
+                    // Nothing has changed, so go on with complete images.
+                }
+                reply => first = Some(reply),
+            }
+        }
         // Build the next image inside the request that will carry it.
         let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
         let overhead = prefix.len() + 8;
         let mut replaced = 0;
         let mut damaged = false;
-        let outcome = match self.head_state(id, query).await? {
+        let state = match first {
+            Some(reply) => reply,
+            None => {
+                let query = op.coverage();
+                let query = query.map_or(Request::Inspect, Request::InspectWrite);
+                self.head_state(id, query).await?
+            }
+        };
+        let outcome = match state {
             Reply::Covered(old) => {
                 replaced = value::stored_len(&old);
                 value::draft_covered(&old, prefix, request, guard, &op, flags)?
@@ -341,13 +384,7 @@ impl<T: Transport> Chain<T> {
             Outcome::Duplicate(version) => Ok(version),
             Outcome::Update(next) => {
                 let size = next.body.len() - overhead;
-                let limit = self.limit.load(Ordering::SeqCst);
-                if size > limit {
-                    return Err(ThreeFsError::new(
-                        StatusCode::InvalidArgument,
-                        format!("chunk needs {size} bytes, but slots of this chain hold {limit}"),
-                    ));
-                }
+                self.check_size(size)?;
                 if damaged {
                     // Its size is lost. It frees something.
                     replaced = size;
@@ -355,18 +392,57 @@ impl<T: Transport> Chain<T> {
                 let permit = self.room.admit(size, replaced, op == Mutation::Remove)?;
                 self.propagate(id, next.version, next.body.into(), false)
                     .await
-                    .map_err(|error| match error.code() {
-                        // Some members may have staged it.
-                        StatusCode::NoSpace
-                        | StatusCode::Internal
-                        | StatusCode::ChecksumMismatch => {
-                            ThreeFsError::new(StatusCode::Unavailable, error.to_string())
-                        }
-                        _ => error,
-                    })?;
+                    .map_err(undecided)?;
                 permit.complete();
                 Ok(next.version)
             }
+        }
+    }
+
+    fn check_size(&self, size: usize) -> Result<()> {
+        let limit = self.limit.load(Ordering::SeqCst);
+        if size > limit {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                format!("chunk needs {size} bytes, but slots of this chain hold {limit}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Try to send a write as a patch of the image that the head has. `None` if
+    /// that has changed nothing.
+    async fn patch(
+        &self,
+        id: &ChunkId,
+        old: &Outline,
+        request: RequestId,
+        guard: Guard,
+        op: &Mutation,
+        flags: FeatureFlags,
+    ) -> Result<Option<ChunkVer>> {
+        let patch = match value::draft_patch(old, request, guard, op, flags)? {
+            Outcome::Duplicate(version) => return Ok(Some(version)),
+            Outcome::Update(None) => return Ok(None),
+            Outcome::Update(Some(patch)) => patch,
+        };
+        self.check_size(patch.len as usize)?;
+        // Now and then a member writes the chunk whole instead. That gives back
+        // what the patches before took.
+        let permit = self.room.admit(patch.size(), 0, false)?;
+        let version = patch.version;
+        let forward = Request::Patch(PatchStep::Forward, patch);
+        match self
+            .rpc(self.peers[0], id, forward)
+            .await
+            .map_err(undecided)?
+        {
+            Reply::Ack => {
+                permit.complete();
+                Ok(Some(version))
+            }
+            Reply::Unpatched => Ok(None),
+            _ => Err(invalid("expected mutation acknowledgement")),
         }
     }
 
