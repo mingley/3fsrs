@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cluster::*;
-use threefs_core::{ChunkId, Result, StatusCode, TargetId};
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, TargetId};
 use threefs_mgmtd::Command;
 use threefs_net::{TcpTransport, Transport};
 use threefs_proto::services::{
-    ChainEpoch, ExtendChunk, QueryChunk, QueryEpoch, RemoveChunk, TruncateChunk, WriteChunk,
+    ChainEpoch, ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkRow, ChunkSummary,
+    ChunkVersion, ExtendChunk, ListChunks, QueryChunk, QueryEpoch, ReadVersions, RemoveChunk,
+    ReplaceChunk, TruncateChunk, WriteChunk,
 };
 use threefs_proto::{MessagePacket, ServiceId};
 use threefs_storage::{StorageServer, format_target};
@@ -138,6 +140,119 @@ async fn every_replica_serves_and_misdirected_requests_change_nothing() -> Resul
     };
     assert_eq!(call(head, &remove).await?.version.get(), 5);
     c.check("k", None).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_replacements_are_listed_with_their_versions() -> Result<()> {
+    let c = Cluster::new("guarded", 3).await?;
+    let clients = [1, 2, 3].map(|node| c.servers[&node].addresses().0);
+    let replace = |key: &str, sequence, guard, change| ReplaceChunk {
+        at: c.at(),
+        chunk: ChunkId::new(key),
+        tag: tag(1, sequence),
+        flags: 0,
+        guard,
+        change,
+    };
+    let bytes = |text: &'static str| Bytes::from_static(text.as_bytes());
+    let steps = [
+        (
+            "a",
+            1,
+            ChunkGuard::Absent,
+            ChunkChange::Put(bytes("long value")),
+        ),
+        (
+            "a",
+            2,
+            ChunkGuard::Version(ChunkVer(1)),
+            ChunkChange::Put(bytes("short")),
+        ),
+        (
+            "b",
+            1,
+            ChunkGuard::Any,
+            ChunkChange::Seal(bytes("elsewhere")),
+        ),
+        (
+            "c",
+            1,
+            ChunkGuard::Version(ChunkVer(0)),
+            ChunkChange::Remove,
+        ),
+    ];
+    for (key, sequence, guard, change) in steps {
+        let request = replace(key, sequence, guard, change);
+        for client in &clients[1..] {
+            let refused = call(*client, &request).await;
+            assert_eq!(code(refused), StatusCode::VersionMismatch);
+        }
+        // The second call finds the receipt, although the guard fails by then.
+        for _ in 0..2 {
+            assert_eq!(
+                u64::from(call(clients[0], &request).await?.version.get()),
+                sequence
+            );
+        }
+    }
+    for guard in [ChunkGuard::Absent, ChunkGuard::Version(ChunkVer(1))] {
+        let request = replace("a", 3, guard, ChunkChange::Remove);
+        let refused = call(clients[0], &request).await;
+        assert_eq!(code(refused), StatusCode::PreconditionFailed);
+    }
+
+    let range = |key: &str| ChunkRange {
+        chunk: ChunkId::new(key),
+        offset: 1,
+        len: 2,
+    };
+    let mut read = ReadVersions {
+        at: c.at(),
+        flags: 0,
+        ranges: ["a", "b", "c", "d"].map(range).into(),
+    };
+    let mut list = ListChunks {
+        at: c.at(),
+        prefix: Bytes::new(),
+        after: None,
+        limit: 10,
+        tombstones: true,
+    };
+    for (flags, client) in [0, ReadVersions::BACKGROUND, 0].into_iter().zip(clients) {
+        read.flags = flags;
+        let values = call(client, &read).await?.values;
+        let expected = [
+            (2, ChunkContent::Data(bytes("ho"))),
+            (1, ChunkContent::Sealed(bytes("elsewhere"))),
+            (1, ChunkContent::Absent),
+            (0, ChunkContent::Absent),
+        ];
+        let expected = expected.map(|(version, content)| ChunkVersion {
+            version: ChunkVer(version),
+            content,
+        });
+        assert_eq!(values, expected);
+
+        let page = call(client, &list).await?;
+        let expected = [
+            ("a", 2, ChunkSummary::Data(5)),
+            ("b", 1, ChunkSummary::Sealed(bytes("elsewhere"))),
+            ("c", 1, ChunkSummary::Removed),
+        ];
+        let expected = expected.map(|(key, version, summary)| ChunkRow {
+            chunk: ChunkId::new(key),
+            version: ChunkVer(version),
+            summary,
+        });
+        assert_eq!((page.rows, page.next), (expected.into(), None));
+    }
+    read.flags = ReadVersions::BACKGROUND | 2;
+    let refused = call(clients[1], &read).await;
+    assert_eq!(code(refused), StatusCode::InvalidArgument);
+    list.at.version = threefs_core::ChainVersion(9);
+    let refused = call(clients[1], &list).await;
+    assert_eq!(code(refused), StatusCode::VersionMismatch);
     Ok(())
 }
 

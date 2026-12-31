@@ -10,7 +10,37 @@ use threefs_core::{
 
 use super::RpcRequest;
 use super::wire::Body;
-use crate::{MessagePacket, ServiceId};
+use crate::{MessagePacket, ServiceId, invalid};
+
+// A tag byte, then the fields of that variant.
+macro_rules! choice {
+    ($(#[$doc:meta])* $name:ident {
+        $($(#[$note:meta])* $variant:ident $(($field:ident: $ty:ty))? = $tag:literal),+ $(,)?
+    }) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum $name { $($(#[$note])* $variant $(($ty))?),+ }
+
+        impl Body for $name {
+            fn write(&self, out: &mut BytesMut) -> Result<()> {
+                match self {
+                    $(Self::$variant $(($field))? => {
+                        <u8 as Body>::write(&$tag, out)?;
+                        $($field.write(out)?;)?
+                    })+
+                }
+                Ok(())
+            }
+
+            fn read(input: &mut Bytes) -> Result<Self> {
+                Ok(match u8::read(input)? {
+                    $($tag => Self::$variant $((<$ty as Body>::read(input)?))?,)+
+                    _ => return Err(invalid("unknown RPC variant")),
+                })
+            }
+        }
+    };
+}
 
 message! {
     /// The routing decision a client acts on. A server at any other version
@@ -71,6 +101,87 @@ message! {
     ChunksRead { values: Vec<Option<Bytes>> }
 }
 
+choice! {
+    /// What the chunk must be for an update to apply.
+    ChunkGuard {
+        Any = 0,
+        /// Never written, or removed.
+        Absent = 1,
+        /// Exactly this version, also that of a removed chunk. Zero means
+        /// never written.
+        Version(version: ChunkVer) = 2,
+    }
+}
+choice! {
+    /// Replaces the whole chunk.
+    ChunkChange {
+        Put(data: Bytes) = 0,
+        /// Stores an opaque descriptor in place of data. Only versioned reads
+        /// and listings return it.
+        Seal(descriptor: Bytes) = 1,
+        Remove = 2,
+    }
+}
+message! {
+    /// Fails with `PreconditionFailed`, and changes nothing, if the guard does
+    /// not hold. The guard is part of what the tag identifies.
+    ReplaceChunk {
+        at: ChainEpoch,
+        chunk: ChunkId,
+        tag: UpdateTag,
+        flags: u32,
+        guard: ChunkGuard,
+        change: ChunkChange,
+    }
+}
+message! {
+    /// Like [`ReadChunks`], for any kind of content. `flags` holds bits defined
+    /// on this type. Servers refuse a request with any other bit.
+    ReadVersions { at: ChainEpoch, flags: u32, ranges: Vec<ChunkRange> }
+}
+impl ReadVersions {
+    /// Repair, conversion, verification or collection, not use of the data by
+    /// a client. Servers do not record reads yet. Those that do must not count
+    /// this one.
+    pub const BACKGROUND: u32 = 1;
+}
+choice! {
+    ChunkContent {
+        Absent = 0,
+        Data(data: Bytes) = 1,
+        /// The whole descriptor. The requested range does not apply to it.
+        Sealed(descriptor: Bytes) = 2,
+    }
+}
+message! { ChunkVersion { version: ChunkVer, content: ChunkContent } }
+message! {
+    /// One entry per range in request order.
+    VersionsRead { values: Vec<ChunkVersion> }
+}
+message! {
+    /// Chunks with this prefix that follow `after`, in order. Each row is
+    /// current when read. A listing is not a snapshot.
+    ListChunks {
+        at: ChainEpoch,
+        prefix: Bytes,
+        after: Option<ChunkId>,
+        limit: u16,
+        tombstones: bool,
+    }
+}
+choice! {
+    ChunkSummary {
+        Removed = 0,
+        Data(len: u32) = 1,
+        Sealed(descriptor: Bytes) = 2,
+    }
+}
+message! { ChunkRow { chunk: ChunkId, version: ChunkVer, summary: ChunkSummary } }
+message! {
+    /// Can be short or empty before the end. Continue after `next` if present.
+    ChunksListed { rows: Vec<ChunkRow>, next: Option<ChunkId> }
+}
+
 service!(StorageService, Storage {
     /// Local state of one replica. A diagnostic, not a linearizable read.
     query_chunk = 12: QueryChunk -> ChunkMetadata,
@@ -81,6 +192,11 @@ service!(StorageService, Storage {
     remove_chunk = 23: RemoveChunk -> ChunkUpdated,
     /// Served by every serving replica of the chain.
     read_chunks = 24: ReadChunks -> ChunksRead,
+    /// Accepted by the head of the chain only.
+    replace_chunk = 25: ReplaceChunk -> ChunkUpdated,
+    /// Served by every serving replica of the chain, as is `list_chunks`.
+    read_versions = 26: ReadVersions -> VersionsRead,
+    list_chunks = 27: ListChunks -> ChunksListed,
 });
 
 message! { QueryEpoch { at: ChainEpoch } }

@@ -299,6 +299,82 @@ fn all_methods_round_trip_and_reject_each_truncation() {
 }
 
 #[test]
+fn guarded_replacements_versioned_reads_and_listings_round_trip() {
+    let at = ChainEpoch {
+        chain: ChainId(7),
+        version: ChainVersion(9),
+    };
+    let chunk = ChunkId::new([0, 0xff]);
+    let bytes = Bytes::from_static(b"bytes");
+    let version = ChunkVer(4);
+    for (guard, change) in [
+        (ChunkGuard::Any, ChunkChange::Put(bytes.clone())),
+        (ChunkGuard::Absent, ChunkChange::Seal(bytes.clone())),
+        (ChunkGuard::Version(version), ChunkChange::Remove),
+    ] {
+        round_trip(
+            ReplaceChunk {
+                at: at.clone(),
+                chunk: chunk.clone(),
+                tag: UpdateTag {
+                    client: ClientId(1),
+                    channel: ChannelId(2),
+                    sequence: ChannelSeqNum(3),
+                },
+                flags: 0,
+                guard,
+                change,
+            },
+            ChunkUpdated { version },
+        );
+    }
+    let range = ChunkRange {
+        chunk: chunk.clone(),
+        offset: 1,
+        len: 2,
+    };
+    let values = [
+        ChunkContent::Absent,
+        ChunkContent::Data(bytes.clone()),
+        ChunkContent::Sealed(bytes.clone()),
+    ]
+    .map(|content| ChunkVersion { version, content });
+    round_trip(
+        ReadVersions {
+            at: at.clone(),
+            flags: ReadVersions::BACKGROUND,
+            ranges: vec![range; 3],
+        },
+        VersionsRead {
+            values: values.into(),
+        },
+    );
+    let rows = [
+        ChunkSummary::Removed,
+        ChunkSummary::Data(8),
+        ChunkSummary::Sealed(bytes.clone()),
+    ]
+    .map(|summary| ChunkRow {
+        chunk: chunk.clone(),
+        version,
+        summary,
+    });
+    round_trip(
+        ListChunks {
+            at,
+            prefix: bytes,
+            after: Some(chunk.clone()),
+            limit: 3,
+            tombstones: true,
+        },
+        ChunksListed {
+            rows: rows.into(),
+            next: Some(chunk),
+        },
+    );
+}
+
+#[test]
 fn storage_client_and_peer_methods_round_trip() {
     let at = ChainEpoch {
         chain: ChainId(7),
