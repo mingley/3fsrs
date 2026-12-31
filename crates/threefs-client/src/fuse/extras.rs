@@ -440,7 +440,7 @@ mod tests {
         let fs = FsClient::new(meta.await.unwrap(), data, tables, FsConfig::default());
         let options = std::fs::File::options();
         let null = { options }.write(true).open("/dev/null").unwrap();
-        Filesystem::new(fs, MountOptions::default(), Arc::new(null), 9)
+        Filesystem::new(fs, MountOptions::default(), Arc::new(null), 9, false)
     }
 
     /// A request as the kernel sends it, from its parts.

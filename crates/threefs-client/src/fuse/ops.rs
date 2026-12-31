@@ -133,6 +133,8 @@ pub struct Filesystem<M: MetaService + Send, S: FileStore> {
     pub(super) device: Arc<std::fs::File>,
     /// Length of the path that this is mounted on.
     pub(super) path_len: usize,
+    /// Whether files that bypass the page cache can be mapped.
+    maps_direct: bool,
 }
 
 impl<M, S> Filesystem<M, S>
@@ -145,6 +147,7 @@ where
         options: MountOptions,
         device: Arc<std::fs::File>,
         path_len: usize,
+        maps_direct: bool,
     ) -> Self {
         Self {
             fs,
@@ -157,6 +160,7 @@ where
             told: Default::default(),
             device,
             path_len,
+            maps_direct,
         }
     }
 
@@ -274,7 +278,7 @@ where
                 let (_, handle) = self
                     .open(&self.user(&request), PathAt::inode(node), options)
                     .await?;
-                Ok(self.open_reply(handle, direct(flags)))
+                Ok(self.open_reply(handle, self.direct(flags)))
             }
             wire::CREATE => {
                 let flags = body.u32()?;
@@ -286,7 +290,7 @@ where
                 let path = PathAt::new(node, body.name()?);
                 let (inode, handle) = self.open(&self.user(&request), path, options).await?;
                 let mut out = BytesMut::from(&self.entry(inode).await?[..]);
-                out.extend_from_slice(&self.open_reply(handle, direct(flags)));
+                out.extend_from_slice(&self.open_reply(handle, self.direct(flags)));
                 Ok(out.freeze())
             }
             wire::READ => {
@@ -545,6 +549,25 @@ where
             writers.entry(inode.id).or_default().push(file.clone());
         }
         Ok((inode, self.insert(Handle::File(file))))
+    }
+
+    /// Whether an open file bypasses the page cache.
+    ///
+    /// Files open for writing do. The kernel puts a write into the page cache
+    /// before it sends it. When it drops the page in between, which happens as
+    /// soon as it learns of any other change to the file, then a read of
+    /// someone else can bring the old content back for good.
+    ///
+    /// Reads with `O_DIRECT` do, because the kernel would cut and pad them by
+    /// the length that it remembers.
+    pub(super) fn direct(&self, flags: u32) -> u32 {
+        let asked = flags & rustix::fs::OFlags::DIRECT.bits() != 0;
+        let direct = match flags & O_ACCMODE {
+            0 => asked,
+            1 => self.maps_direct,
+            _ => asked || self.maps_direct,
+        };
+        if direct { wire::FOPEN_DIRECT_IO } else { 0 }
     }
 
     pub(super) fn open_reply(&self, handle: u64, extra: u32) -> Bytes {
@@ -830,17 +853,6 @@ where
         listing.entries = page.entries.into_iter().map(plain).collect();
         listing.more = page.more;
         Ok(())
-    }
-}
-
-/// The kernel cuts and pads a direct read by the length that it remembers,
-/// unless it is told to pass the read on.
-fn direct(flags: u32) -> u32 {
-    let direct = flags & rustix::fs::OFlags::DIRECT.bits() != 0;
-    if direct && flags & O_ACCMODE != 1 {
-        wire::FOPEN_DIRECT_IO
-    } else {
-        0
     }
 }
 

@@ -117,6 +117,14 @@ sudo target/release/threefs fuse /var/lib/3fsrs /mnt/3fsrs
   0.25 GB/s with the kernel's 128 KiB. These are two runs each on a shared
   4-vCPU machine, with the replicas' own caches warm.
 
+Files that are open for writing bypass the page cache, on kernels that can still map
+them then (Linux 6.6 and later). Otherwise a thread could read back old data after
+its own write: the kernel fills a page, drops it when it learns of another change to
+the file, and caches what a concurrent read-ahead still found in storage. With eight
+threads writing one file under load that happened in 2 of 75 runs of a test, and in
+none of 258 since. The load test below shows no difference in speed. Older kernels
+still have the race.
+
 Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
 `cargo build` into the mount, shared `mmap` writes, and all of it again after
 `kill -9` of the process and a new mount.

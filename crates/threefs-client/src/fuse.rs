@@ -136,7 +136,7 @@ impl Mount {
             batches: None,
         };
         let device = Arc::new(device);
-        greet(&device)?;
+        let maps_direct = greet(&device)?;
         let threads = options.threads.max(1);
         let number = device_number(&mount.path);
         if let Some((major, minor)) = number {
@@ -148,6 +148,7 @@ impl Mount {
             options,
             device.clone(),
             mount.path.as_os_str().len(),
+            maps_direct,
         ));
         let runtime = tokio::runtime::Handle::current();
         for n in 0..threads {
@@ -300,7 +301,8 @@ fn notify(device: &File, code: i32, body: &[u8]) {
 }
 
 /// Agree on a protocol version. The kernel sends nothing else before.
-fn greet(device: &File) -> Result<()> {
+/// Returns whether files without page cache can be mapped.
+fn greet(device: &File) -> Result<bool> {
     let mut buffer = vec![0; MAX_TRANSFER + WRITE_OVERHEAD];
     loop {
         let len = next(device, &mut buffer)?
@@ -335,7 +337,12 @@ fn greet(device: &File) -> Result<()> {
             | wire::ASYNC_DIO
             | wire::PARALLEL_DIROPS
             | wire::MAX_PAGES
-            | wire::CACHE_SYMLINKS;
+            | wire::CACHE_SYMLINKS
+            | wire::INIT_EXT;
+        let more = match offered & wire::INIT_EXT {
+            0 => 0,
+            _ => body.u32().map_err(io::Error::from)? & wire::DIRECT_IO_ALLOW_MMAP,
+        };
         out.put_u32_ne(wire::MAJOR);
         out.put_u32_ne(wire::MINOR);
         out.put_u32_ne(readahead);
@@ -345,9 +352,11 @@ fn greet(device: &File) -> Result<()> {
         out.put_u32_ne(MAX_TRANSFER as u32);
         out.put_u32_ne(1000); // nanoseconds per timestamp step
         out.put_u16_ne((MAX_TRANSFER / 4096) as u16);
+        out.put_u16_ne(0);
+        out.put_u32_ne(more);
         out.resize(64, 0);
         respond(device, request.unique, &Ok(out.freeze()))?;
-        return Ok(());
+        return Ok(more != 0);
     }
 }
 

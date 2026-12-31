@@ -100,7 +100,14 @@ impl Cluster {
     }
 
     fn unmount(&self, mut mount: Mount) {
-        self.runtime.block_on(mount.unmount()).unwrap();
+        // Programs that other tests start hold copies of all descriptors for a
+        // moment.
+        let mut tries = 0;
+        while let Err(error) = self.runtime.block_on(mount.unmount()) {
+            tries += 1;
+            assert!(tries < 100, "{error}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
