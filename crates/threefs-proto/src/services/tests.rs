@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, LocalTargetState, NodeId,
     RoutingInfoVersion, StatusCode, TargetId,
@@ -133,14 +133,10 @@ fn all_methods_round_trip_and_reject_each_truncation() {
         },
     );
     round_trip(
-        Stat {
-            inode: InodeId(u64::MAX),
+        StatInodes {
+            inodes: vec![InodeId(u64::MAX)],
         },
-        InodeStat {
-            size: 0,
-            mode: 0o644,
-            version: 123,
-        },
+        InodeBatch { inodes: vec![None] },
     );
     round_trip(
         EcEcho {
@@ -224,9 +220,11 @@ fn opaque_fields_share_payload_and_check_version_and_size() {
 
 #[test]
 fn dispatch_returns_correlated_service_error() {
+    message! { Find { inode: InodeId } }
+    service!(FindService, Meta { find = 100: Find -> Find });
     struct Missing;
-    impl MetaService for Missing {
-        async fn stat(&self, request: Stat) -> Result<InodeStat> {
+    impl FindService for Missing {
+        async fn find(&self, request: Find) -> Result<Find> {
             Err(ThreeFsError::new(
                 StatusCode::NotFound,
                 request.inode.to_string(),
@@ -234,24 +232,23 @@ fn dispatch_returns_correlated_service_error() {
         }
     }
 
-    let request = Stat {
+    let request = Find {
         inode: InodeId(123),
     }
     .encode_request(4)
     .unwrap();
     let mut task = std::pin::pin!(Missing.dispatch(&request));
     let Poll::Ready(reply) = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
-        panic!("stat unexpectedly suspended")
+        panic!("find unexpectedly suspended")
     };
     let reply = MessagePacket::decode(reply.unwrap().encode().unwrap()).unwrap();
-    let error = Stat::decode_response(4, &reply).unwrap_err();
+    let error = Find::decode_response(4, &reply).unwrap_err();
     assert_eq!(error.code(), StatusCode::NotFound);
     assert_eq!(error.message(), "InodeId(123)");
 }
 
 mod many {
     use super::*;
-    use bytes::BytesMut;
 
     message! { Ping {} }
     message! { Add { left: u64, right: u64 } }

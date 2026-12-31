@@ -2,8 +2,8 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{
-    ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, NodeId, Result, RoutingInfoVersion,
-    StatusCode, TargetId, ThreeFsError,
+    ChainId, ChainTableId, ChainTableVersion, ChainVersion, ChunkId, ChunkVer, ClientId, Gid,
+    InodeId, NodeId, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError, Uid,
 };
 
 use crate::{MAX_PAYLOAD_LEN, invalid};
@@ -61,6 +61,7 @@ integer!(u8, put_u8, try_get_u8);
 integer!(u16, put_u16, try_get_u16);
 integer!(u32, put_u32, try_get_u32);
 integer!(u64, put_u64, try_get_u64);
+integer!(u128, put_u128, try_get_u128);
 integer!(i64, put_i64, try_get_i64);
 
 macro_rules! id {
@@ -79,12 +80,17 @@ macro_rules! id {
 
 id!(
     ChainId,
+    ChainTableId,
+    ChainTableVersion,
     ChainVersion,
     ChunkVer,
+    ClientId,
+    Gid,
     InodeId,
     NodeId,
     RoutingInfoVersion,
-    TargetId
+    TargetId,
+    Uid
 );
 
 impl Body for Bytes {

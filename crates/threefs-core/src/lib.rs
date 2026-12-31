@@ -251,6 +251,24 @@ pub enum StatusCode {
     Unavailable = 10,
     /// Underlying I/O or internal invariant failure.
     Internal = 11,
+    /// Directory still has entries (`ENOTEMPTY`).
+    NotEmpty = 12,
+    /// A path component is not a directory (`ENOTDIR`).
+    NotDirectory = 13,
+    /// The operation does not apply to a directory (`EISDIR`).
+    IsDirectory = 14,
+    /// Symbolic link resolution exceeded its limit (`ELOOP`).
+    TooManySymlinks = 15,
+    /// A name or path exceeds its limit (`ENAMETOOLONG`).
+    NameTooLong = 16,
+    /// The inode cannot take another hard link (`EMLINK`).
+    TooManyLinks = 17,
+    /// Another client holds the directory lock (`ENOLCK`).
+    LockHeld = 18,
+    /// An offset is beyond the largest addressable chunk (`EFBIG`).
+    FileTooLarge = 19,
+    /// The operation needs a regular file.
+    NotFile = 20,
 }
 
 impl From<StatusCode> for u16 {
@@ -275,6 +293,15 @@ impl TryFrom<u16> for StatusCode {
             9 => Ok(Self::TimedOut),
             10 => Ok(Self::Unavailable),
             11 => Ok(Self::Internal),
+            12 => Ok(Self::NotEmpty),
+            13 => Ok(Self::NotDirectory),
+            14 => Ok(Self::IsDirectory),
+            15 => Ok(Self::TooManySymlinks),
+            16 => Ok(Self::NameTooLong),
+            17 => Ok(Self::TooManyLinks),
+            18 => Ok(Self::LockHeld),
+            19 => Ok(Self::FileTooLarge),
+            20 => Ok(Self::NotFile),
             _ => Err(ThreeFsError::new(
                 Self::InvalidArgument,
                 format!("unknown error code {value}"),
@@ -297,6 +324,15 @@ impl fmt::Display for StatusCode {
             Self::TimedOut => "TIMED_OUT",
             Self::Unavailable => "UNAVAILABLE",
             Self::Internal => "INTERNAL",
+            Self::NotEmpty => "NOT_EMPTY",
+            Self::NotDirectory => "NOT_DIRECTORY",
+            Self::IsDirectory => "IS_DIRECTORY",
+            Self::TooManySymlinks => "TOO_MANY_SYMLINKS",
+            Self::NameTooLong => "NAME_TOO_LONG",
+            Self::TooManyLinks => "TOO_MANY_LINKS",
+            Self::LockHeld => "LOCK_HELD",
+            Self::FileTooLarge => "FILE_TOO_LARGE",
+            Self::NotFile => "NOT_FILE",
         };
         f.write_str(label)
     }
@@ -473,11 +509,11 @@ mod tests {
 
     #[test]
     fn wire_errors_round_trip_and_reject_success_or_unknown_codes() {
-        for value in 1..=11 {
+        for value in 1..=20 {
             let code = StatusCode::try_from(value).unwrap();
             assert_eq!(u16::from(code), value);
         }
-        for invalid in [0, 12, u16::MAX] {
+        for invalid in [0, 21, u16::MAX] {
             assert_eq!(
                 StatusCode::try_from(invalid).unwrap_err().code(),
                 StatusCode::InvalidArgument
