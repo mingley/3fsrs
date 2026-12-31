@@ -1,0 +1,210 @@
+//! What a storage server needs from the management service: permission to
+//! serve for a while, and the current routing. The server trusts the promises
+//! below for safety. None of them can be checked from here.
+//!
+//! 1. A lease of length L is granted when a heartbeat arrives, and the server
+//!    counts L from *before* it sent that heartbeat. The authority must not
+//!    publish a chain version that stops a serving target from serving before
+//!    L plus a margin for clock drift has passed since the last grant to its
+//!    node. A target that reported itself offline needs no wait.
+//! 2. A grant returns the routing version at the moment it was made. Routing
+//!    versions never decrease and change with every chain or address change.
+//!    A chain version increases with every change to its members or roles.
+//! 3. A replica becomes serving only when a chain is created, by returning as
+//!    the last authority of a chain, or by reporting that it is up to date
+//!    under the current chain version.
+//! 4. A target is bound to the disk that first registered it. A different
+//!    disk, or a disk that adopted an older chain version than it reported
+//!    before, may only be accepted while the target is not serving.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use threefs_core::{
+    ChainId, ChainVersion, LocalTargetState, NodeId, PublicTargetState, Result, RoutingInfoVersion,
+    StatusCode, TargetId, ThreeFsError,
+};
+use threefs_net::Clock;
+
+/// Distinguishes unrelated deployments that reuse the same small numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterId(pub [u8; 16]);
+
+/// One replica of a chain and where to reach it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub target: TargetId,
+    pub node: NodeId,
+    pub state: PublicTargetState,
+    /// Serves the typed client API.
+    pub client: SocketAddr,
+    /// Serves replication. Expose it to other storage servers only.
+    pub peer: SocketAddr,
+}
+
+/// Serving members come first in replication order, then the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainRoute {
+    pub version: ChainVersion,
+    pub members: Vec<Member>,
+}
+
+impl ChainRoute {
+    /// The replicas that serve reads. The first one coordinates writes.
+    pub fn serving(&self) -> impl DoubleEndedIterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|m| m.state == PublicTargetState::Serving)
+    }
+
+    /// The replica that receives every write but does not serve yet.
+    pub fn syncing(&self) -> Option<&Member> {
+        self.members
+            .iter()
+            .find(|m| m.state == PublicTargetState::Syncing)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let distinct = |count| count == self.members.len();
+        let serving = self.serving().count();
+        if self.version.get() == 0
+            || !distinct(
+                self.members
+                    .iter()
+                    .map(|m| m.node)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+            )
+            || !distinct(
+                self.members
+                    .iter()
+                    .map(|m| m.target)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+            )
+            || self.members[..serving]
+                .iter()
+                .any(|m| m.state != PublicTargetState::Serving)
+            || self
+                .members
+                .iter()
+                .filter(|m| m.state == PublicTargetState::Syncing)
+                .count()
+                > usize::from(serving > 0)
+        {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "unusable chain in routing snapshot",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An immutable routing decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub cluster: ClusterId,
+    pub version: RoutingInfoVersion,
+    pub chains: BTreeMap<ChainId, ChainRoute>,
+}
+
+impl Snapshot {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.chains.values().try_for_each(ChainRoute::validate)
+    }
+
+    pub(crate) fn find(&self, target: TargetId) -> Option<(ChainId, &ChainRoute, &Member)> {
+        self.chains.iter().find_map(|(&id, route)| {
+            let member = route.members.iter().find(|m| m.target == target)?;
+            Some((id, route, member))
+        })
+    }
+}
+
+/// Durable facts about one hosted target, repeated with each heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub target: TargetId,
+    /// Random identity from formatting the disk.
+    pub disk: [u8; 16],
+    /// The last chain version recorded on this disk, if any.
+    pub adopted: Option<(ChainId, ChainVersion)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub node: NodeId,
+    pub client: SocketAddr,
+    pub peer: SocketAddr,
+    pub claims: Vec<Claim>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub lease_micros: u64,
+    pub routing: RoutingInfoVersion,
+}
+
+/// The management service as seen by a storage server. An error or a lost
+/// reply is always safe. The server stops serving when its lease runs out.
+pub trait Membership: Send + Sync + 'static {
+    fn register(&self, node: Registration) -> impl Future<Output = Result<()>> + Send;
+
+    fn heartbeat(
+        &self,
+        node: NodeId,
+        claims: Vec<Claim>,
+    ) -> impl Future<Output = Result<Grant>> + Send;
+
+    fn snapshot(&self) -> impl Future<Output = Result<Arc<Snapshot>>> + Send;
+
+    /// Fails with `VersionMismatch` unless `version` is the current version of
+    /// the chain. `Offline` gives up the right to serve and `UpToDate` ends a
+    /// catch-up. `Online` offers a returning target for one.
+    fn report(
+        &self,
+        target: TargetId,
+        chain: ChainId,
+        version: ChainVersion,
+        state: LocalTargetState,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Permission to serve, valid on the local monotonic clock only.
+pub(crate) struct Lease {
+    clock: Arc<dyn Clock + Send + Sync>,
+    until: AtomicU64,
+}
+
+impl Lease {
+    pub fn new(clock: Arc<dyn Clock + Send + Sync>) -> Self {
+        Self {
+            clock,
+            until: AtomicU64::new(0),
+        }
+    }
+
+    pub fn now(&self) -> u64 {
+        self.clock.now_micros()
+    }
+
+    /// `sent` was read before the heartbeat left, so transit time and any
+    /// pause in between shorten the lease instead of extending it.
+    pub fn extend(&self, sent: u64, micros: u64) {
+        self.until
+            .fetch_max(sent.saturating_add(micros), Ordering::SeqCst);
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.now() >= self.until.load(Ordering::SeqCst) {
+            return Err(ThreeFsError::new(
+                StatusCode::Unavailable,
+                "storage lease expired",
+            ));
+        }
+        Ok(())
+    }
+}

@@ -233,6 +233,14 @@ impl TcpTransport {
         })
     }
 
+    /// Whether any connection can still carry a call. A client that lost all
+    /// of them has to connect again.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        let connections = &self.group.connections;
+        connections.iter().any(|c| !c.outgoing.is_closed())
+    }
+
     async fn exchange(
         &self,
         mut packet: MessagePacket,

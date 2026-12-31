@@ -27,6 +27,8 @@ pub struct Chain<T> {
     peers: Vec<NodeId>,
     transport: T,
     via_head: bool,
+    /// The tail stages writes too, because it feeds a replica behind it.
+    tail_stages: bool,
     serial: KeyGates,
     maintenance: RwLock<()>,
     next: AtomicU64,
@@ -66,6 +68,7 @@ impl<T: Transport> Chain<T> {
             peers,
             transport,
             via_head: false,
+            tail_stages: false,
             serial: KeyGates::default(),
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
@@ -76,6 +79,14 @@ impl<T: Transport> Chain<T> {
     /// replicas refuse forwarding requests instead of acknowledging a stage.
     pub(crate) fn with_forwarding(mut self) -> Self {
         self.via_head = self.peers.len() > 1;
+        self
+    }
+
+    /// Like [`Self::with_forwarding`], for a chain whose tail has a successor
+    /// that catches up. That tail holds intents and forwards them as well.
+    pub(crate) fn with_syncing_successor(mut self) -> Self {
+        self.via_head = true;
+        self.tail_stages = true;
         self
     }
 
@@ -105,7 +116,7 @@ impl<T: Transport> Chain<T> {
         let Reply::View(view) = self.rpc(at, id, op).await? else {
             return Err(invalid("expected replica view"));
         };
-        if at == self.tail() && view.pending.is_some() {
+        if at == self.tail() && !self.tail_stages && view.pending.is_some() {
             return Err(conflict("tail cannot contain pending writes"));
         }
         Ok(view)
@@ -150,7 +161,7 @@ impl<T: Transport> Chain<T> {
 
     async fn finish_pending(&self, id: &ChunkId, head: View) -> Result<Option<Image>> {
         if let Some(image) = head.pending {
-            if self.peers[0] == self.tail() {
+            if self.peers[0] == self.tail() && !self.tail_stages {
                 return Err(conflict("tail cannot contain pending writes"));
             }
             let previous = head.committed.as_ref().map_or(0, |old| old.version.get());

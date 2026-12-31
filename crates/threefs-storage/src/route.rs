@@ -51,7 +51,7 @@ fn member(root: &Path, node: NodeId) -> PathBuf {
     root.join(node.get().to_string()).join(MEMBER)
 }
 
-fn regular(path: &Path) -> Result<Option<u64>> {
+pub(crate) fn regular(path: &Path) -> Result<Option<u64>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() && meta.nlink() == 1 => Ok(Some(meta.len())),
         Ok(_) => Err(ThreeFsError::new(
@@ -78,7 +78,7 @@ fn read(path: &Path) -> Result<Option<[u8; SIZE]>> {
     Ok(Some(bytes))
 }
 
-fn nonce() -> Result<[u8; 16]> {
+pub(crate) fn nonce() -> Result<[u8; 16]> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)
@@ -87,7 +87,7 @@ fn nonce() -> Result<[u8; 16]> {
 // A crash can leave a prefix of the temporary file. Only its rename decides
 // the record. The directory sync must finish before touching the next file.
 // Use a fresh name so replay never unlinks an unrelated or damaged file.
-fn publish(path: &Path, bytes: &[u8; SIZE]) -> Result<()> {
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let token = u128::from_be_bytes(nonce()?);
     let scratch = path.with_extension(format!("route.pending-{token:032x}"));
     let mut temp = File::create_new(&scratch)?;

@@ -1,0 +1,452 @@
+//! Several storage servers on loopback with one management authority and one
+//! simulated clock. Tests decide when heartbeats happen and when time passes.
+#![allow(dead_code)] // each test binary uses a part of this
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use threefs_chunk::EngineConfig;
+use threefs_core::{
+    ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, LocalTargetState, NodeId,
+    PublicTargetState, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError,
+};
+use threefs_mgmtd::{Authority, Command, MemoryStore};
+use threefs_net::{Clock, TcpTransport, Transport};
+use threefs_proto::services::{
+    ChainEpoch, ChunkRange, ReadChunks, RpcRequest, UpdateTag, WriteChunk,
+};
+use threefs_storage::{
+    ChainRoute, Claim, ClusterId, Grant, Member, Membership, Registration, Snapshot, StorageConfig,
+    StorageServer, TargetPath, format_target,
+};
+
+pub const CLUSTER: ClusterId = ClusterId(*b"storage failover");
+pub const CHAIN: ChainId = ChainId(1);
+pub const LEASE: u64 = 1_000_000;
+/// The authority waits this much longer, in case clocks drift apart.
+pub const MARGIN: u64 = 100_000;
+const ENGINE: EngineConfig = EngineConfig {
+    slot_size: 4096,
+    groups: 8,
+};
+
+#[derive(Clone, Default)]
+pub struct ManualClock(Arc<AtomicU64>);
+
+impl ManualClock {
+    pub fn pass(&self, micros: u64) {
+        self.0.fetch_add(micros, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_micros(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct Extra {
+    addresses: BTreeMap<NodeId, (SocketAddr, SocketAddr)>,
+    /// Counted into the routing version, since the authority has no addresses.
+    moves: u64,
+    disks: BTreeMap<TargetId, Claim>,
+    isolated: BTreeSet<NodeId>,
+}
+
+/// [`Membership`] on top of the management authority in the same process.
+/// It adds what the authority does not keep: addresses, disk identities and
+/// the newest chain version that each disk has reported.
+pub struct Manager {
+    authority: Authority,
+    primary: threefs_mgmtd::Lease,
+    lease: u64,
+    extra: Mutex<Extra>,
+}
+
+fn stale(reason: &str) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::VersionMismatch, reason)
+}
+
+impl Manager {
+    pub fn new(clock: impl Clock + Send + Sync + 'static, lease: u64) -> Self {
+        let authority = Authority::new(MemoryStore::default(), clock).unwrap();
+        let primary = authority.acquire(NodeId(1000), u64::MAX / 2).unwrap();
+        Self {
+            authority,
+            primary,
+            lease,
+            extra: Mutex::default(),
+        }
+    }
+
+    pub fn apply(&self, command: Command) -> Result<()> {
+        self.authority.apply(self.primary, command).map(drop)
+    }
+
+    pub fn isolate(&self, node: u32, isolated: bool) {
+        let mut extra = self.extra.lock().unwrap();
+        if isolated {
+            extra.isolated.insert(NodeId(node));
+        } else {
+            extra.isolated.remove(&NodeId(node));
+        }
+    }
+
+    pub fn expire(&self) -> Vec<NodeId> {
+        self.authority
+            .expire_nodes(self.primary, self.lease + MARGIN)
+            .unwrap()
+    }
+
+    pub fn current(&self) -> Arc<Snapshot> {
+        let extra = self.extra.lock().unwrap();
+        let routing = self.authority.snapshot();
+        let chains = routing.chains.iter().map(|(&id, chain)| {
+            let member = |&target: &TargetId| {
+                let info = &routing.targets[&target];
+                let (client, peer) = extra.addresses[&info.node];
+                Member {
+                    target,
+                    node: info.node,
+                    state: info.public,
+                    client,
+                    peer,
+                }
+            };
+            let route = ChainRoute {
+                version: chain.version,
+                members: chain.targets.iter().map(member).collect(),
+            };
+            (id, route)
+        });
+        Arc::new(Snapshot {
+            cluster: CLUSTER,
+            version: RoutingInfoVersion(routing.version.get() + extra.moves),
+            chains: chains.collect(),
+        })
+    }
+
+    fn check(&self, extra: &Extra, claim: &Claim) -> Result<()> {
+        let routing = self.authority.snapshot();
+        let protected = routing.targets.get(&claim.target).is_some_and(|t| {
+            t.chain.is_some()
+                && matches!(
+                    t.public,
+                    PublicTargetState::Serving | PublicTargetState::LastSrv
+                )
+        });
+        if let Some(known) = extra.disks.get(&claim.target)
+            && protected
+        {
+            if known.disk != claim.disk {
+                return Err(stale("another disk holds the serving replica"));
+            }
+            if known.adopted > claim.adopted {
+                return Err(stale("disk was rolled back"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Membership for Manager {
+    async fn register(&self, node: Registration) -> Result<()> {
+        let mut extra = self.extra.lock().unwrap();
+        if extra.isolated.contains(&node.node) {
+            return Err(ThreeFsError::new(StatusCode::Unavailable, "isolated"));
+        }
+        for claim in &node.claims {
+            self.check(&extra, claim)?;
+        }
+        let address = (node.client, node.peer);
+        if extra.addresses.insert(node.node, address) != Some(address) {
+            extra.moves += 1;
+        }
+        self.apply(Command::Register(node.node))?;
+        for claim in node.claims {
+            if !self
+                .authority
+                .snapshot()
+                .targets
+                .contains_key(&claim.target)
+            {
+                self.apply(Command::AddTarget {
+                    id: claim.target,
+                    node: node.node,
+                })?;
+            }
+            extra.disks.insert(claim.target, claim);
+        }
+        Ok(())
+    }
+
+    async fn heartbeat(&self, node: NodeId, claims: Vec<Claim>) -> Result<Grant> {
+        let mut extra = self.extra.lock().unwrap();
+        if extra.isolated.contains(&node) {
+            return Err(ThreeFsError::new(StatusCode::Unavailable, "isolated"));
+        }
+        for claim in claims {
+            self.check(&extra, &claim)?;
+            extra.disks.insert(claim.target, claim);
+        }
+        let version = self.authority.heartbeat(self.primary, node)?;
+        Ok(Grant {
+            lease_micros: self.lease,
+            routing: RoutingInfoVersion(version.get() + extra.moves),
+        })
+    }
+
+    async fn snapshot(&self) -> Result<Arc<Snapshot>> {
+        Ok(self.current())
+    }
+
+    async fn report(
+        &self,
+        target: TargetId,
+        chain: ChainId,
+        version: ChainVersion,
+        state: LocalTargetState,
+    ) -> Result<()> {
+        let node = self.authority.snapshot().targets[&target].node;
+        if self.extra.lock().unwrap().isolated.contains(&node) {
+            return Err(ThreeFsError::new(StatusCode::Unavailable, "isolated"));
+        }
+        self.apply(Command::Report {
+            id: target,
+            chain,
+            state,
+            version,
+        })
+    }
+}
+
+pub struct Cluster {
+    pub root: PathBuf,
+    pub clock: ManualClock,
+    pub manager: Arc<Manager>,
+    pub servers: BTreeMap<u32, StorageServer<Manager>>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+pub fn scratch(name: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("server-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
+    StorageConfig {
+        cluster: CLUSTER,
+        node: NodeId(node),
+        client: ([127, 0, 0, 1], 0).into(),
+        peer: ([127, 0, 0, 1], 0).into(),
+        advertise: None,
+        targets: vec![TargetPath {
+            id: TargetId(node.into()),
+            path: root.join(node.to_string()),
+        }],
+        engine: ENGINE,
+        peer_timeout: Duration::from_secs(10),
+        background,
+    }
+}
+
+impl Cluster {
+    /// Nodes 1 to `n` with one target each, in one chain in that order.
+    pub async fn new(name: &str, n: u32) -> Result<Self> {
+        let clock = ManualClock::default();
+        let mut cluster = Self {
+            root: scratch(name),
+            manager: Arc::new(Manager::new(clock.clone(), LEASE)),
+            clock,
+            servers: BTreeMap::new(),
+        };
+        for node in 1..=n {
+            format_target(&cluster.path(node), CLUSTER, TargetId(node.into()))?;
+            cluster.start(node).await?;
+        }
+        cluster.manager.apply(Command::SetChain {
+            id: CHAIN,
+            targets: (1..=n).map(|t| TargetId(t.into())).collect(),
+        })?;
+        cluster.settle().await;
+        Ok(cluster)
+    }
+
+    pub fn path(&self, node: u32) -> PathBuf {
+        self.root.join(node.to_string())
+    }
+
+    /// A crashed server can briefly hold its disk until running I/O ends.
+    pub async fn start(&mut self, node: u32) -> Result<()> {
+        for attempt in 0.. {
+            let started = StorageServer::start(
+                config(&self.root, node, false),
+                Arc::clone(&self.manager),
+                Arc::new(self.clock.clone()),
+            )
+            .await;
+            match started {
+                Err(error) if error.message() == "engine already open" && attempt < 5000 => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(error) => return Err(error),
+                Ok(server) => {
+                    self.servers.insert(node, server);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn kill(&mut self, node: u32) {
+        drop(self.servers.remove(&node).expect("running server"));
+    }
+
+    /// One heartbeat and one attempt to follow routing on every server.
+    pub async fn round(&self) -> std::result::Result<(), String> {
+        let before = self.manager.current().version;
+        let mut state = Ok(());
+        for (node, server) in &self.servers {
+            let beat = server.heartbeat().await.map(|()| true);
+            let step = server.advance().await;
+            for result in [beat, step] {
+                if result != Ok(true) {
+                    state = Err(format!("node {node}: {result:?}"));
+                }
+            }
+        }
+        if self.manager.current().version != before {
+            state = Err("routing changed".into());
+        }
+        state
+    }
+
+    /// Repeat until all servers are done with the current routing.
+    pub async fn settle(&self) {
+        let mut last = Ok(());
+        for _ in 0..300 {
+            last = self.round().await;
+            if last.is_ok() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "cluster did not settle: {last:?}, {:?}",
+            self.manager.current()
+        );
+    }
+
+    /// Let the leases of all silent nodes run out while the others renew.
+    pub async fn expire(&self) -> Vec<NodeId> {
+        let mut passed = 0;
+        while passed < LEASE + MARGIN {
+            self.clock.pass(LEASE / 2);
+            passed += LEASE / 2;
+            for server in self.servers.values() {
+                let _ = server.heartbeat().await;
+            }
+        }
+        self.manager.expire()
+    }
+
+    pub fn route(&self) -> ChainRoute {
+        self.manager.current().chains[&CHAIN].clone()
+    }
+
+    /// Nodes that serve, in chain order.
+    pub fn serving(&self) -> Vec<u32> {
+        self.route().serving().map(|m| m.node.get()).collect()
+    }
+
+    pub fn at(&self) -> ChainEpoch {
+        ChainEpoch {
+            chain: CHAIN,
+            version: self.route().version,
+        }
+    }
+
+    pub async fn write(&self, node: u32, key: &str, sequence: u64, data: &str) -> Result<u32> {
+        let address = self.servers[&node].addresses().0;
+        write(address, self.at(), key, sequence, data).await
+    }
+
+    pub async fn read(&self, node: u32, key: &str) -> Result<Option<String>> {
+        read(self.servers[&node].addresses().0, self.at(), key).await
+    }
+
+    /// Every serving replica must return the same value.
+    pub async fn check(&self, key: &str, expected: Option<&str>) {
+        for node in self.serving() {
+            let value = self.read(node, key).await;
+            assert_eq!(value, Ok(expected.map(str::to_owned)), "{key} at {node}");
+        }
+    }
+}
+
+pub async fn call<R: RpcRequest>(address: SocketAddr, request: &R) -> Result<R::Response> {
+    let server = NodeId(0);
+    let transport = TcpTransport::connect(NodeId(99), server, address).await?;
+    let reply = transport.call(server, request.encode_request(5)?).await?;
+    R::decode_response(5, &reply)
+}
+
+pub fn tag(client: u128, sequence: u64) -> UpdateTag {
+    UpdateTag {
+        client: ClientId(client),
+        channel: ChannelId(1),
+        sequence: ChannelSeqNum(sequence),
+    }
+}
+
+/// Replaces the whole value. Values in one test have equal lengths.
+pub async fn write(
+    address: SocketAddr,
+    at: ChainEpoch,
+    key: &str,
+    sequence: u64,
+    data: &str,
+) -> Result<u32> {
+    let request = WriteChunk {
+        at,
+        chunk: ChunkId::new(key),
+        tag: tag(1, sequence),
+        flags: 0,
+        offset: 0,
+        data: Bytes::copy_from_slice(data.as_bytes()),
+    };
+    Ok(call(address, &request).await?.version.get())
+}
+
+pub async fn read(address: SocketAddr, at: ChainEpoch, key: &str) -> Result<Option<String>> {
+    let range = ChunkRange {
+        chunk: ChunkId::new(key),
+        offset: 0,
+        len: 2048,
+    };
+    let request = ReadChunks {
+        at,
+        ranges: vec![range],
+    };
+    let mut values = call(address, &request).await?.values;
+    assert_eq!(values.len(), 1);
+    Ok(values
+        .remove(0)
+        .map(|data| String::from_utf8(data.to_vec()).unwrap()))
+}

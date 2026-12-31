@@ -274,6 +274,25 @@ impl Request {
         packet.header.method_id == FORWARD
     }
 
+    /// A read-only query about one key, including its staged image.
+    pub fn is_inspect(packet: &MessagePacket) -> bool {
+        packet.header.method_id == INSPECT
+    }
+
+    /// The chain and epoch in front of every request, without decoding it.
+    pub fn address(packet: &MessagePacket) -> Result<(ChainId, ChainVersion)> {
+        let mut input = body(packet, false)?;
+        let mut word = || input.try_get_u32().map_err(|_| invalid());
+        Ok((ChainId(word()?), ChainVersion(word()?)))
+    }
+
+    /// Send the image of a publication to a replica that is still catching up
+    /// and may lack earlier versions. Both methods share one body and reply.
+    pub fn publish_as_install(packet: &mut MessagePacket) {
+        debug_assert_eq!(packet.header.method_id, PUBLISH);
+        packet.header.method_id = INSTALL;
+    }
+
     /// Requests that a hot replica can answer from memory.
     pub fn may_skip_disk(packet: &MessagePacket) -> bool {
         matches!(

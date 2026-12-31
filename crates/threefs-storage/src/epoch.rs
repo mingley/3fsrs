@@ -1,0 +1,327 @@
+//! One replica's part in one version of one chain. Everything that serves,
+//! stages or acknowledges goes through here, so the lease and the version are
+//! checked in a single place. A new chain version gets a new instance.
+//!
+//! Closing is immediate and stops replies. Retiring additionally waits for
+//! disk work that was already admitted. Only then may a successor start.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, NodeId, PublicTargetState, Result,
+    StatusCode, TargetId, ThreeFsError,
+};
+use threefs_net::{Clock, Transport};
+use threefs_proto::MessagePacket;
+use tokio::sync::RwLock;
+
+use crate::forward::{self, Successor};
+use crate::gates::KeyGates;
+use crate::links::{Links, Onward};
+use crate::membership::{ChainRoute, Lease};
+use crate::session::{Gate, Members, serve};
+use crate::target::Target;
+use crate::wire::{Reply, Request, View};
+use crate::{Chain, Mutation, ReadRange, Replica, RequestId};
+
+/// Recorded on disk, but this replica's staged writes are not resolved yet.
+const ADOPTED: u8 = 0;
+/// All serving replicas left the previous version. Reads and replication work.
+const JOINED: u8 = 1;
+/// The head finished every write it found. New writes work.
+const LEADING: u8 = 2;
+
+pub(crate) fn unavailable(reason: impl Into<String>) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::Unavailable, reason)
+}
+
+pub(crate) struct Core {
+    pub chain: ChainId,
+    pub route: ChainRoute,
+    pub node: NodeId,
+    pub target: Arc<Target>,
+    pub role: PublicTargetState,
+    pub links: Arc<Links>,
+    lease: Arc<Lease>,
+    open: AtomicBool,
+    phase: AtomicU8,
+    gate: Arc<Gate>,
+    next: Option<Successor<Onward>>,
+    /// Orders forwarded writes and background copies of the same key. Only
+    /// the predecessor of a replica that catches up has one.
+    pub copies: Option<KeyGates>,
+}
+
+impl Core {
+    fn check(&self) -> Result<()> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(unavailable("chain version is being replaced"));
+        }
+        self.lease.check()
+    }
+
+    async fn local(&self, packet: MessagePacket) -> Result<MessagePacket> {
+        self.check()?;
+        let reply = serve(Arc::downgrade(&self.gate), self.node, packet).await?;
+        self.check()?;
+        Ok(reply)
+    }
+
+    /// Serve one replication or read request addressed to this version. The
+    /// permission to do so is checked again after every step, so nothing is
+    /// acknowledged by a replica that others may have replaced by now.
+    pub async fn handle(&self, packet: MessagePacket) -> Result<MessagePacket> {
+        if self.phase.load(Ordering::SeqCst) == ADOPTED && !Request::is_inspect(&packet) {
+            return Err(unavailable("replica is still joining this chain version"));
+        }
+        let key;
+        let _key = match &self.copies {
+            Some(gates) if Request::is_forward(&packet) => {
+                key = Request::decode(&packet)?.2;
+                Some(gates.lock(&key).await)
+            }
+            _ => None,
+        };
+        forward::handle(self.next.as_ref(), packet, |msg| self.local(msg)).await
+    }
+}
+
+/// How this node's coordinator reaches the members, including itself.
+pub(crate) struct Port(Arc<Core>);
+
+impl Clock for Port {
+    fn now_micros(&self) -> u64 {
+        self.0.lease.now()
+    }
+}
+
+impl Transport for Port {
+    fn local_node(&self) -> NodeId {
+        self.0.node
+    }
+
+    async fn call(&self, dst: NodeId, packet: MessagePacket) -> Result<MessagePacket> {
+        if dst == self.0.node {
+            return self.0.handle(packet).await;
+        }
+        self.0.links.send(dst, packet).await
+    }
+}
+
+pub(crate) struct Epoch {
+    pub core: Arc<Core>,
+    pub coordinator: Chain<Port>,
+    /// The head failed a write that may have left an intent behind.
+    pub unfinished: AtomicBool,
+    /// Writes staged here under an earlier version, which some reader may have
+    /// seen. Only kept by a replica with a successor that catches up.
+    pub inherited: Mutex<Vec<(ChunkId, ChunkVer)>>,
+    /// This replica received everything it had missed.
+    pub caught_up: AtomicBool,
+    /// This replica's successor confirmed that it received everything.
+    pub fed: AtomicBool,
+}
+
+impl Epoch {
+    /// `caught_up` comes from the disk's record of the same version.
+    pub fn new(
+        chain: ChainId,
+        route: ChainRoute,
+        node: NodeId,
+        target: Arc<Target>,
+        lease: Arc<Lease>,
+        links: Arc<Links>,
+        caught_up: bool,
+    ) -> Result<Self> {
+        let serving: Vec<_> = route.serving().map(|m| m.node).collect();
+        let syncing = route.syncing().map(|m| m.node);
+        let order: Vec<_> = serving.iter().copied().chain(syncing).collect();
+        let place = order
+            .iter()
+            .position(|&n| n == node)
+            .ok_or_else(|| unavailable("target does not replicate this chain"))?;
+        let last_serving = place + 1 == serving.len();
+        let next = order.get(place + 1).map(|&peer| Successor {
+            peer,
+            tail: place + 2 == order.len(),
+            transport: Onward {
+                links: Arc::clone(&links),
+                install: syncing == Some(peer),
+            },
+        });
+        let replica = Replica::new(
+            Arc::clone(&target.engine),
+            chain,
+            route.version,
+            last_serving && next.is_none(),
+        );
+        let role = if syncing == Some(node) {
+            PublicTargetState::Syncing
+        } else {
+            PublicTargetState::Serving
+        };
+        let version = route.version;
+        let core = Arc::new(Core {
+            chain,
+            node,
+            target,
+            role,
+            links,
+            lease,
+            open: AtomicBool::new(true),
+            phase: AtomicU8::new(ADOPTED),
+            gate: Arc::new(RwLock::new(Some(Members::from([(node, replica)])))),
+            copies: (last_serving && next.is_some()).then(KeyGates::default),
+            next,
+            route,
+        });
+        let coordinator = Chain::new(chain, version, serving, Port(Arc::clone(&core)))?;
+        let coordinator = if syncing.is_some() {
+            coordinator.with_syncing_successor()
+        } else {
+            coordinator.with_forwarding()
+        };
+        Ok(Self {
+            core,
+            coordinator,
+            unfinished: AtomicBool::new(false),
+            inherited: Mutex::default(),
+            caught_up: AtomicBool::new(caught_up),
+            fed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn version(&self) -> ChainVersion {
+        self.core.route.version
+    }
+
+    pub fn target(&self) -> TargetId {
+        self.core.target.id
+    }
+
+    pub fn is_head(&self) -> bool {
+        self.core.role == PublicTargetState::Serving
+            && self.core.route.serving().next().map(|m| m.node) == Some(self.core.node)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.core.check()
+    }
+
+    pub fn joined(&self) -> bool {
+        self.core.phase.load(Ordering::SeqCst) >= JOINED
+    }
+
+    pub fn leading(&self) -> bool {
+        self.core.phase.load(Ordering::SeqCst) >= LEADING
+    }
+
+    pub fn set_joined(&self) {
+        self.core.phase.fetch_max(JOINED, Ordering::SeqCst);
+    }
+
+    pub fn set_leading(&self) {
+        self.core.phase.fetch_max(LEADING, Ordering::SeqCst);
+    }
+
+    /// From now on nothing is acknowledged or returned to a caller.
+    pub fn close(&self) {
+        self.core.open.store(false, Ordering::SeqCst);
+    }
+
+    /// Wait until no disk work of this version can still happen.
+    pub async fn retire(&self) {
+        self.close();
+        self.core.gate.write().await.take();
+    }
+
+    /// Let the last serving replica answer for keys with a write in progress.
+    pub async fn settle(&self) {
+        if let Some(members) = self.core.gate.read().await.as_ref() {
+            members[&self.core.node].settle();
+        }
+    }
+
+    pub async fn update(
+        &self,
+        id: &ChunkId,
+        request: RequestId,
+        op: Mutation,
+        flags: FeatureFlags,
+    ) -> Result<ChunkVer> {
+        if !self.is_head() {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "not the head of this chain, refresh routing",
+            ));
+        }
+        self.check()?;
+        if !self.leading() {
+            return Err(unavailable("head is still recovering earlier writes"));
+        }
+        let result = self.coordinator.update(id, request, op, flags).await;
+        // A failed guard is decided at the head and leaves nothing behind.
+        if result
+            .as_ref()
+            .is_err_and(|e| e.code() != StatusCode::PreconditionFailed)
+        {
+            self.unfinished.store(true, Ordering::SeqCst);
+        }
+        let version = result.map_err(|error| match error.code() {
+            // The route was right. This is about the request's own sequence
+            // number, which a refresh cannot fix.
+            StatusCode::VersionMismatch => {
+                ThreeFsError::new(StatusCode::InvalidArgument, error.message())
+            }
+            StatusCode::TransactionConflict => unavailable(error.message()),
+            _ => error,
+        })?;
+        self.check()?;
+        Ok(version)
+    }
+
+    pub async fn read(&self, ranges: &[ReadRange]) -> Result<Vec<Option<Bytes>>> {
+        self.check()?;
+        if self.core.role != PublicTargetState::Serving {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "target does not serve reads, refresh routing",
+            ));
+        }
+        if !self.joined() {
+            return Err(unavailable("replica is still joining this chain version"));
+        }
+        let values = self
+            .coordinator
+            .read_batch(self.core.node, ranges)
+            .await
+            .map_err(|error| match error.code() {
+                // The tail has a write that the head is about to finish.
+                StatusCode::TransactionConflict => unavailable(error.message()),
+                _ => error,
+            })?;
+        // The answer was current at some point after the call began, because
+        // no version without this replica could exist until now.
+        self.check()?;
+        Ok(values)
+    }
+
+    /// Both images of a key at another member, or here.
+    pub async fn inspect(&self, at: NodeId, id: &ChunkId) -> Result<View> {
+        let packet = Request::Inspect.packet(self.core.chain, self.version(), id, 1)?;
+        let reply = if at == self.core.node {
+            self.core.handle(packet).await?
+        } else {
+            self.core.links.send(at, packet).await?
+        };
+        match Reply::decode(&reply)? {
+            Reply::View(view) => Ok(view),
+            _ => Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "expected replica view",
+            )),
+        }
+    }
+}

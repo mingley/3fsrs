@@ -3,6 +3,7 @@
 //! the chain guard across RPCs, while local locks never span a network wait.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
@@ -79,6 +80,9 @@ pub struct Replica {
     chain: ChainId,
     epoch: ChainVersion,
     tail: bool,
+    /// Whether reads of a dirty key return its committed version. Only the
+    /// last serving replica may do so while it feeds one that catches up.
+    settles: AtomicBool,
     locks: KeyLocks,
     cache: HotChunkCache,
 }
@@ -112,9 +116,24 @@ impl Replica {
             chain,
             epoch,
             tail,
+            settles: AtomicBool::new(false),
             locks: KeyLocks::default(),
             cache: HotChunkCache::default(),
         }
+    }
+
+    /// For the last serving replica of a chain with a replica catching up
+    /// behind it. It stages like a predecessor, but its local commit is what
+    /// makes a write visible. So a dirty key still has its committed value,
+    /// provided that no write staged under an earlier epoch is left, and that
+    /// no later epoch can serve yet.
+    pub(crate) fn settle(&self) {
+        debug_assert!(!self.tail);
+        self.settles.store(true, Ordering::SeqCst);
+    }
+
+    fn settles(&self) -> bool {
+        self.settles.load(Ordering::SeqCst)
     }
 
     pub fn clear_cache(&self) {
@@ -154,7 +173,7 @@ impl Replica {
             }
             Request::Read => {
                 let state = self.locks.run(&id, true, || {
-                    self.read_state(&id, |chunk| {
+                    self.read_state(&id, self.settles(), |chunk| {
                         self.cache.reply(chunk, self.cache.hit(chunk)).map(Some)
                     })
                 })?;
@@ -163,7 +182,9 @@ impl Replica {
             Request::ReadBatch(ranges) => {
                 let body = self.read_batch(&ranges, |id| {
                     self.locks.run(id, true, || {
-                        self.read_state(id, |chunk| self.cache.read(chunk).map(Some))
+                        self.read_state(id, self.settles(), |chunk| {
+                            self.cache.read(chunk).map(Some)
+                        })
                     })
                 })?;
                 return Ok(packet.response(body.expect("read from disk")));
@@ -220,7 +241,7 @@ impl Replica {
         let coverage = match request {
             Request::Read => {
                 let state = self.locks.try_shared(&id, || {
-                    self.read_state(&id, |chunk| {
+                    self.read_state(&id, self.settles(), |chunk| {
                         self.cache
                             .hit(chunk)
                             .filter(|hit| hit.is_cheap())
@@ -244,7 +265,7 @@ impl Replica {
                 let body = self.read_batch(&ranges, |id| {
                     self.locks
                         .try_shared(id, || {
-                            self.read_state(id, |chunk| {
+                            self.read_state(id, self.settles(), |chunk| {
                                 let image = self.cache.hit(chunk).map(|hit| hit.image);
                                 Ok(image.filter(|i| sealed_fit || !value::is_sealed(i)))
                             })
@@ -261,7 +282,7 @@ impl Replica {
         let reply = self
             .locks
             .try_shared(&id, || -> Result<_> {
-                let state = self.read_state(&id, |chunk| {
+                let state = self.read_state(&id, false, |chunk| {
                     if let Some(len) = coverage
                         && let Some(prefix) = self.cache.covered(chunk, len)
                     {
@@ -350,11 +371,12 @@ impl Replica {
     fn read_state<T>(
         &self,
         id: &ChunkId,
+        settle: bool,
         load: impl FnOnce(&Arc<Chunk>) -> Result<Option<T>>,
     ) -> Result<Option<ReadState<T>>> {
         // Return a dirty replica's floor without reading either extent.
         let committed = self.committed(id)?;
-        if self.engine.pending(id).is_some() {
+        if !settle && self.engine.pending(id).is_some() {
             return Ok(Some(ReadState::Dirty(committed.map(|c| c.meta().version))));
         }
         let Some(chunk) = committed else {
@@ -452,7 +474,8 @@ impl Replica {
             MAX_LIST_ROWS.into(),
             LIST_BYTES,
         )?;
-        if scan.entries.iter().take(limit).any(|entry| entry.pending) {
+        let settles = self.settles();
+        if !settles && scan.entries.iter().take(limit).any(|entry| entry.pending) {
             return self.unsettled(&scan, limit);
         }
         let mut page = ListPage::default();
@@ -464,7 +487,7 @@ impl Replica {
                 return Ok(Reply::Listing(page));
             }
             let state = self.locks.run(id, true, || {
-                self.read_state(id, |chunk| {
+                self.read_state(id, settles, |chunk| {
                     let state = self.cache.peek(chunk).unwrap_or_else(|| {
                         loaded += chunk.meta().len as usize;
                         let image = Image {
@@ -616,7 +639,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     const CHAIN: ChainId = ChainId(3);
     const EPOCH: ChainVersion = ChainVersion(12);

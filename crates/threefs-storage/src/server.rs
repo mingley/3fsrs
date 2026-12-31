@@ -1,0 +1,783 @@
+//! The storage daemon: one process per host with one engine per disk. Clients
+//! use the typed API on one address. Other storage servers replicate through
+//! a second address, which must not be reachable by clients. The two listeners
+//! also have separate limits, so waiting client writes cannot use up the slots
+//! that their own replication needs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use threefs_chunk::EngineConfig;
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, LocalTargetState, NodeId,
+    PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
+};
+use threefs_net::{Clock, TcpServer};
+use threefs_proto::MessagePacket;
+use threefs_proto::services::{
+    ChainEpoch, ChunkMetadata, ChunkUpdated, ChunksRead, EpochAdopted, ExtendChunk, FinishSync,
+    QueryChunk, QueryEpoch, ReadChunks, RemoveChunk, RpcRequest, StoragePeerService,
+    StorageService, SyncFinished, TruncateChunk, UpdateTag, WriteChunk,
+};
+use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::epoch::{Epoch, unavailable};
+use crate::links::Links;
+use crate::membership::{Claim, ClusterId, Lease, Membership, Registration, Snapshot};
+use crate::target::Target;
+use crate::wire::Request;
+use crate::{Mutation, ReadRange, RequestId, value};
+
+/// A forwarded write holds a server slot while it waits for another server,
+/// which may in turn wait for this one on behalf of another chain. Keep well
+/// below the transport's 128 slots and refuse the excess at once. The other
+/// peer requests never wait for the network, so they always find a slot.
+const MAX_RELAYS: usize = 48;
+const RETRY: Duration = Duration::from_millis(5);
+const MAX_RETRY: Duration = Duration::from_secs(1);
+
+/// The formatted directory of one target.
+#[derive(Debug, Clone)]
+pub struct TargetPath {
+    pub id: TargetId,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageConfig {
+    pub cluster: ClusterId,
+    pub node: NodeId,
+    /// Listening address of the client API.
+    pub client: SocketAddr,
+    /// Listening address for trusted storage servers.
+    pub peer: SocketAddr,
+    /// Client and peer address to announce, if they differ from the above.
+    pub advertise: Option<(SocketAddr, SocketAddr)>,
+    pub targets: Vec<TargetPath>,
+    pub engine: EngineConfig,
+    /// Limits each call to another storage server.
+    pub peer_timeout: Duration,
+    /// Send heartbeats and follow routing changes in the background. Without
+    /// it the caller drives [`StorageServer::heartbeat`] and
+    /// [`StorageServer::advance`], for instance with a simulated clock.
+    pub background: bool,
+}
+
+/// What a hosted target is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetStatus {
+    pub target: TargetId,
+    /// The chain version it takes part in, if any.
+    pub epoch: Option<(ChainId, ChainVersion)>,
+    pub reads: bool,
+    pub writes: bool,
+    /// Why it is not in service, or not completely.
+    pub trouble: Option<ThreeFsError>,
+}
+
+struct Host {
+    id: TargetId,
+    /// Taken on shutdown, which releases the disk.
+    target: Mutex<Option<Arc<Target>>>,
+    current: Mutex<Option<Arc<Epoch>>>,
+    trouble: Mutex<Option<ThreeFsError>>,
+    /// Held while changing or advancing the chain version.
+    transition: tokio::sync::Mutex<()>,
+    wake: Notify,
+}
+
+struct Node<M> {
+    config: StorageConfig,
+    membership: Arc<M>,
+    lease: Arc<Lease>,
+    links: Arc<Links>,
+    hosts: Vec<Arc<Host>>,
+    /// The latest routing. Locked while publishing an epoch, so that a newer
+    /// snapshot cannot miss one that is about to start.
+    routing: Mutex<Option<Arc<Snapshot>>>,
+    active: RwLock<BTreeMap<ChainId, Arc<Epoch>>>,
+    heartbeats: tokio::sync::Mutex<()>,
+    wake: Notify,
+    relays: Semaphore,
+    closing: AtomicBool,
+    /// Client calls in progress hold it shared, shutdown exclusively.
+    calls: tokio::sync::RwLock<()>,
+    /// Updates run to completion even if their client goes away.
+    updates: Mutex<JoinSet<()>>,
+}
+
+fn invalid(reason: &'static str) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::InvalidArgument, reason)
+}
+
+fn stale(reason: impl Into<String>) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::VersionMismatch, reason)
+}
+
+fn stopping() -> ThreeFsError {
+    unavailable("storage server is shutting down")
+}
+
+impl<M: Membership> Node<M> {
+    fn claims(&self) -> Vec<Claim> {
+        self.hosts
+            .iter()
+            .filter_map(|host| Some(host.target.lock().unwrap().as_ref()?.claim()))
+            .collect()
+    }
+
+    /// Renew the lease. Returns its duration.
+    async fn heartbeat(&self) -> Result<Duration> {
+        let _one = self.heartbeats.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
+        let sent = self.lease.now();
+        let grant = self
+            .membership
+            .heartbeat(self.config.node, self.claims())
+            .await?;
+        let known = self.routing.lock().unwrap().as_ref().map(|s| s.version);
+        if known > Some(grant.routing) {
+            return Err(stale("management service lost routing changes"));
+        }
+        if known < Some(grant.routing) {
+            let next = self.membership.snapshot().await?;
+            next.validate()?;
+            if next.cluster != self.config.cluster || next.version < grant.routing {
+                return Err(stale("routing snapshot of another cluster or time"));
+            }
+            self.install(next);
+        }
+        // Everything still open is part of the routing that this lease was
+        // granted under. Extending it earlier could revive a replica that
+        // was replaced while it had no lease.
+        self.lease.extend(sent, grant.lease_micros);
+        Ok(Duration::from_micros(grant.lease_micros))
+    }
+
+    fn install(&self, next: Arc<Snapshot>) {
+        let members = next.chains.values().flat_map(|route| &route.members);
+        self.links
+            .update(members.map(|m| (m.node, m.peer)).collect());
+        let mut routing = self.routing.lock().unwrap();
+        for (chain, epoch) in self.active.read().unwrap().iter() {
+            if next.chains.get(chain).map(|route| route.version) != Some(epoch.version()) {
+                epoch.close();
+            }
+        }
+        *routing = Some(next);
+        drop(routing);
+        for host in &self.hosts {
+            host.wake.notify_one();
+        }
+    }
+
+    /// Bring one target in line with the latest routing. Returns false if the
+    /// target is not at its destination, and waits for others to act.
+    async fn advance(&self, host: &Host) -> Result<bool> {
+        let _one = host.transition.lock().await;
+        let result = self.step(host).await;
+        *host.trouble.lock().unwrap() = result.as_ref().err().cloned();
+        result
+    }
+
+    async fn step(&self, host: &Host) -> Result<bool> {
+        let target = host.target.lock().unwrap().clone().ok_or_else(stopping)?;
+        let Some(snapshot) = self.routing.lock().unwrap().clone() else {
+            return Err(unavailable("no routing information yet"));
+        };
+        let Some((chain, route, member)) = snapshot.find(host.id) else {
+            self.retire(host).await;
+            return Ok(true);
+        };
+        let current = host.current.lock().unwrap().clone();
+        let current = current.filter(|e| e.core.chain == chain && e.version() == route.version);
+        let epoch = match current {
+            Some(epoch) => epoch,
+            None => {
+                self.retire(host).await;
+                let (disk, version, role) = (Arc::clone(&target), route.version, member.state);
+                let caught_up =
+                    tokio::task::spawn_blocking(move || disk.adopt(chain, version, role))
+                        .await
+                        .map_err(|_| {
+                            ThreeFsError::new(StatusCode::Internal, "storage task aborted")
+                        })??;
+                match member.state {
+                    PublicTargetState::Serving | PublicTargetState::Syncing => {}
+                    PublicTargetState::Waiting => return Ok(false),
+                    PublicTargetState::Offline | PublicTargetState::LastSrv => {
+                        return self
+                            .report(host.id, chain, version, LocalTargetState::Online)
+                            .await;
+                    }
+                }
+                let epoch = Arc::new(Epoch::new(
+                    chain,
+                    route.clone(),
+                    self.config.node,
+                    target,
+                    Arc::clone(&self.lease),
+                    Arc::clone(&self.links),
+                    caught_up,
+                )?);
+                let latest = self.routing.lock().unwrap();
+                let version = latest.as_ref().and_then(|s| s.chains.get(&chain));
+                if version.map(|r| r.version) != Some(epoch.version())
+                    || self.closing.load(Ordering::SeqCst)
+                {
+                    return Err(unavailable("routing changed again"));
+                }
+                self.active
+                    .write()
+                    .unwrap()
+                    .insert(chain, Arc::clone(&epoch));
+                *host.current.lock().unwrap() = Some(Arc::clone(&epoch));
+                epoch
+            }
+        };
+        epoch.advance().await?;
+        if epoch.core.role == PublicTargetState::Syncing {
+            if !epoch.caught_up.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            return self
+                .report(host.id, chain, epoch.version(), LocalTargetState::UpToDate)
+                .await;
+        }
+        Ok(true)
+    }
+
+    async fn report(
+        &self,
+        target: TargetId,
+        chain: ChainId,
+        version: ChainVersion,
+        state: LocalTargetState,
+    ) -> Result<bool> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
+        let result = self.membership.report(target, chain, version, state).await;
+        self.wake.notify_one();
+        match result {
+            Ok(()) => Ok(false),
+            // The chain changed in the meantime. Follow it first.
+            Err(error) if error.code() == StatusCode::VersionMismatch => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Tell the authority that a retired target no longer serves. That is
+    /// true under any chain version, so follow changes made by others.
+    async fn give_up(&self, target: TargetId) -> Result<()> {
+        let mut attempts = 0..8;
+        loop {
+            let snapshot = self.membership.snapshot().await?;
+            let Some((chain, route, member)) = snapshot.find(target) else {
+                return Ok(());
+            };
+            if matches!(
+                member.state,
+                PublicTargetState::Offline | PublicTargetState::LastSrv
+            ) {
+                return Ok(());
+            }
+            let offline = LocalTargetState::Offline;
+            match self
+                .membership
+                .report(target, chain, route.version, offline)
+                .await
+            {
+                Err(error)
+                    if error.code() == StatusCode::VersionMismatch && attempts.next().is_some() => {
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn retire(&self, host: &Host) {
+        let current = host.current.lock().unwrap().clone();
+        if let Some(epoch) = current {
+            // Keep it visible until its work is drained, then forget it. In
+            // between it answers that it is unavailable.
+            epoch.retire().await;
+            let mut active = self.active.write().unwrap();
+            if active
+                .get(&epoch.core.chain)
+                .is_some_and(|other| Arc::ptr_eq(other, &epoch))
+            {
+                active.remove(&epoch.core.chain);
+            }
+            *host.current.lock().unwrap() = None;
+        }
+    }
+
+    /// The epoch a request is meant for. Nothing has happened on an error.
+    fn epoch(&self, chain: ChainId, version: Option<ChainVersion>) -> Result<Arc<Epoch>> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
+        let Some(epoch) = self.active.read().unwrap().get(&chain).cloned() else {
+            let routing = self.routing.lock().unwrap().clone();
+            let hosted = routing.is_none_or(|s| {
+                let members = s.chains.get(&chain).map(|r| &r.members[..]);
+                members
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|m| m.node == self.config.node)
+            });
+            return Err(if hosted {
+                self.wake.notify_one();
+                unavailable("target is not in service")
+            } else {
+                stale("chain is not hosted here, refresh routing")
+            });
+        };
+        if let Some(version) = version
+            && version != epoch.version()
+        {
+            if version > epoch.version() {
+                self.wake.notify_one();
+            }
+            return Err(stale(format!(
+                "{chain} is at {}, not {version}",
+                epoch.version()
+            )));
+        }
+        epoch.check()?;
+        Ok(epoch)
+    }
+
+    async fn update(
+        self: &Arc<Self>,
+        at: ChainEpoch,
+        id: ChunkId,
+        tag: UpdateTag,
+        flags: u32,
+        op: Mutation,
+    ) -> Result<ChunkUpdated> {
+        let flags = FeatureFlags::from_bits(flags)?;
+        let epoch = self.epoch(at.chain, Some(at.version))?;
+        let request = RequestId {
+            client: tag.client,
+            channel: tag.channel,
+            sequence: tag.sequence,
+        };
+        let (done, outcome) = oneshot::channel();
+        {
+            let mut updates = self.updates.lock().unwrap();
+            while updates.try_join_next().is_some() {}
+            if self.closing.load(Ordering::SeqCst) {
+                return Err(stopping());
+            }
+            let node = Arc::clone(self);
+            updates.spawn(async move {
+                let result = epoch.update(&id, request, op, flags).await;
+                if epoch.unfinished.load(Ordering::SeqCst) {
+                    node.wake_target(epoch.target());
+                }
+                let _ = done.send(result);
+            });
+        }
+        let version = outcome.await.map_err(|_| stopping())??;
+        Ok(ChunkUpdated { version })
+    }
+
+    fn wake_target(&self, target: TargetId) {
+        for host in self.hosts.iter().filter(|host| host.id == target) {
+            host.wake.notify_one();
+        }
+    }
+
+    async fn serve_peer(self: Arc<Self>, packet: MessagePacket) -> Result<MessagePacket> {
+        if matches!(
+            packet.header.method_id,
+            QueryEpoch::METHOD_ID | FinishSync::METHOD_ID
+        ) {
+            return Peer(self).dispatch(&packet).await;
+        }
+        let (chain, version) = Request::address(&packet)?;
+        let epoch = self.epoch(chain, Some(version))?;
+        let _relay = if Request::is_forward(&packet) {
+            let relay = self.relays.try_acquire();
+            Some(relay.map_err(|_| unavailable("too many forwarded writes"))?)
+        } else {
+            None
+        };
+        epoch.core.handle(packet).await
+    }
+
+    /// Stop acknowledging anything, at once.
+    fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let _routing = self.routing.lock().unwrap();
+        for epoch in self.active.read().unwrap().values() {
+            epoch.close();
+        }
+    }
+}
+
+struct Client<M>(Arc<Node<M>>);
+
+impl<M: Membership> StorageService for Client<M> {
+    async fn query_chunk(&self, request: QueryChunk) -> Result<ChunkMetadata> {
+        let epoch = self.0.epoch(request.chain, None)?;
+        let view = epoch.inspect(self.0.config.node, &request.chunk).await?;
+        let latest = view.pending.as_ref().or(view.committed.as_ref());
+        let updated = latest
+            .ok_or_else(|| ThreeFsError::new(StatusCode::NotFound, "chunk not found"))?
+            .version;
+        let data = match &view.committed {
+            Some(image) => value::open(image)?.into_data()?.unwrap_or_default(),
+            None => Default::default(),
+        };
+        Ok(ChunkMetadata {
+            chain_version: epoch.version(),
+            committed: view.committed.map_or(ChunkVer(0), |image| image.version),
+            updated,
+            size: data.len() as u32,
+            crc32c: crc32c(&data),
+        })
+    }
+
+    async fn write_chunk(&self, r: WriteChunk) -> Result<ChunkUpdated> {
+        let op = Mutation::Write {
+            offset: r.offset,
+            data: r.data,
+        };
+        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+    }
+
+    async fn truncate_chunk(&self, r: TruncateChunk) -> Result<ChunkUpdated> {
+        let op = Mutation::Truncate(r.len);
+        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+    }
+
+    async fn extend_chunk(&self, r: ExtendChunk) -> Result<ChunkUpdated> {
+        let op = Mutation::Extend(r.len);
+        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+    }
+
+    async fn remove_chunk(&self, r: RemoveChunk) -> Result<ChunkUpdated> {
+        let op = Mutation::Remove;
+        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+    }
+
+    async fn read_chunks(&self, request: ReadChunks) -> Result<ChunksRead> {
+        let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
+        let ranges: Vec<_> = request
+            .ranges
+            .into_iter()
+            .map(|r| ReadRange {
+                id: r.chunk,
+                offset: r.offset,
+                len: r.len,
+            })
+            .collect();
+        let values = epoch.read(&ranges).await?;
+        Ok(ChunksRead { values })
+    }
+}
+
+struct Peer<M>(Arc<Node<M>>);
+
+impl<M: Membership> StoragePeerService for Peer<M> {
+    async fn query_epoch(&self, request: QueryEpoch) -> Result<EpochAdopted> {
+        // The version is a durable fact and needs no lease. A closed epoch
+        // still has work in progress, though its record is just as binding.
+        let active = self.0.active.read().unwrap();
+        let version = active.get(&request.at.chain).map(|e| e.version());
+        drop(active);
+        if version < Some(request.at.version) {
+            self.0.wake.notify_one();
+        }
+        Ok(EpochAdopted {
+            version: version.ok_or_else(|| unavailable("no chain version adopted"))?,
+        })
+    }
+
+    async fn finish_sync(&self, request: FinishSync) -> Result<SyncFinished> {
+        let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
+        if epoch.core.role != PublicTargetState::Syncing || !epoch.joined() {
+            return Err(unavailable("replica is not catching up"));
+        }
+        let (target, version) = (Arc::clone(&epoch.core.target), epoch.version());
+        tokio::task::spawn_blocking(move || target.caught_up(version))
+            .await
+            .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))??;
+        epoch.caught_up.store(true, Ordering::SeqCst);
+        self.0.wake_target(epoch.target());
+        Ok(SyncFinished {})
+    }
+}
+
+/// A running storage server. Dropping it stops all service at once, like a
+/// crash. Use [`Self::shutdown`] to hand over without waiting for a lease.
+pub struct StorageServer<M: Membership> {
+    node: Arc<Node<M>>,
+    client: Option<TcpServer>,
+    peer: Option<TcpServer>,
+    addresses: (SocketAddr, SocketAddr),
+    loops: Vec<JoinHandle<()>>,
+}
+
+impl<M: Membership> StorageServer<M> {
+    /// Open and check all disks, start listening and register. Fails if the
+    /// authority does not accept one of the disks. The server refuses all
+    /// requests until it holds a lease and has joined its chains.
+    pub async fn start(
+        config: StorageConfig,
+        membership: Arc<M>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Result<Self> {
+        let ids: BTreeSet<_> = config.targets.iter().map(|t| t.id).collect();
+        if ids.is_empty() || ids.len() != config.targets.len() || config.peer_timeout.is_zero() {
+            return Err(invalid("expected distinct targets and a peer timeout"));
+        }
+        let (disks, cluster, engine) = (config.targets.clone(), config.cluster, config.engine);
+        let targets = tokio::task::spawn_blocking(move || {
+            disks
+                .iter()
+                .map(|disk| Target::open(&disk.path, cluster, disk.id, engine))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))??;
+        let hosts = targets
+            .into_iter()
+            .map(|target| {
+                Arc::new(Host {
+                    id: target.id,
+                    target: Mutex::new(Some(Arc::new(target))),
+                    current: Mutex::default(),
+                    trouble: Mutex::default(),
+                    transition: tokio::sync::Mutex::default(),
+                    wake: Notify::new(),
+                })
+            })
+            .collect();
+        let node = Arc::new(Node {
+            membership,
+            lease: Arc::new(Lease::new(clock)),
+            links: Arc::new(Links::new(config.node, config.peer_timeout)),
+            hosts,
+            routing: Mutex::default(),
+            active: RwLock::default(),
+            heartbeats: tokio::sync::Mutex::default(),
+            wake: Notify::new(),
+            relays: Semaphore::new(MAX_RELAYS),
+            closing: AtomicBool::new(false),
+            calls: tokio::sync::RwLock::default(),
+            updates: Mutex::default(),
+            config,
+        });
+        let service = Arc::clone(&node);
+        let client = TcpServer::bind(node.config.client, move |packet| {
+            let node = Arc::clone(&service);
+            async move {
+                let _call = node.calls.read().await;
+                Client(Arc::clone(&node)).dispatch(&packet).await
+            }
+        })
+        .await?;
+        let service = Arc::clone(&node);
+        let peer = TcpServer::bind(node.config.peer, move |packet| {
+            Arc::clone(&service).serve_peer(packet)
+        })
+        .await?;
+        let addresses = node
+            .config
+            .advertise
+            .unwrap_or((client.local_addr(), peer.local_addr()));
+        node.membership
+            .register(Registration {
+                node: node.config.node,
+                client: addresses.0,
+                peer: addresses.1,
+                claims: node.claims(),
+            })
+            .await?;
+        let mut server = Self {
+            node,
+            client: Some(client),
+            peer: Some(peer),
+            addresses,
+            loops: Vec::new(),
+        };
+        if server.node.config.background {
+            let node = Arc::clone(&server.node);
+            server.loops.push(tokio::spawn(send_heartbeats(node)));
+            for host in &server.node.hosts {
+                let node = Arc::clone(&server.node);
+                let task = follow_routing(node, Arc::clone(host));
+                server.loops.push(tokio::spawn(task));
+            }
+        }
+        Ok(server)
+    }
+
+    /// Announced client and peer addresses.
+    #[must_use]
+    pub fn addresses(&self) -> (SocketAddr, SocketAddr) {
+        self.addresses
+    }
+
+    /// Renew the lease and stop serving any chain version that was replaced.
+    pub async fn heartbeat(&self) -> Result<()> {
+        self.node.heartbeat().await.map(drop)
+    }
+
+    /// Move all targets towards the latest known routing. Returns true once
+    /// all of them are in service or unused. On an error call it again later.
+    /// Otherwise it is enough to call it after the next change of routing or
+    /// after the predecessor of a returning replica has finished its copy.
+    pub async fn advance(&self) -> Result<bool> {
+        let mut tasks = JoinSet::new();
+        for host in &self.node.hosts {
+            let (node, host) = (Arc::clone(&self.node), Arc::clone(host));
+            tasks.spawn(async move { node.advance(&host).await });
+        }
+        let mut done = Ok(true);
+        while let Some(result) = tasks.join_next().await {
+            let result = result.map_err(|_| {
+                ThreeFsError::new(StatusCode::Internal, "target transition aborted")
+            })?;
+            done = done.and_then(|all| Ok(result? && all));
+        }
+        done
+    }
+
+    /// The state of every hosted target.
+    #[must_use]
+    pub fn status(&self) -> Vec<TargetStatus> {
+        self.node
+            .hosts
+            .iter()
+            .map(|host| {
+                let epoch = host.current.lock().unwrap().clone();
+                let blocked = epoch.as_ref().and_then(|epoch| epoch.check().err());
+                let live = epoch.as_ref().filter(|_| blocked.is_none());
+                TargetStatus {
+                    target: host.id,
+                    epoch: epoch.as_ref().map(|e| (e.core.chain, e.version())),
+                    reads: live
+                        .is_some_and(|e| e.joined() && e.core.role == PublicTargetState::Serving),
+                    writes: live.is_some_and(|e| e.is_head() && e.leading()),
+                    trouble: blocked.or_else(|| host.trouble.lock().unwrap().clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Finish the client calls in progress, stop serving, then give up all
+    /// roles so that the chains can continue without waiting for the lease.
+    /// The disks are released on return. An error from the management service
+    /// means that the lease has to run out instead, which is just as safe.
+    pub async fn shutdown(mut self) -> Result<()> {
+        let node = Arc::clone(&self.node);
+        // Queued calls find the server closing. A call that exceeds this
+        // limit has already failed at its own peer timeout.
+        let drained = timeout(node.config.peer_timeout, node.calls.write()).await;
+        node.close();
+        drop(drained);
+        self.stop_tasks().await;
+        let mut handover = Ok(());
+        for host in &node.hosts {
+            let _one = host.transition.lock().await;
+            let current = host.current.lock().unwrap().clone();
+            node.retire(host).await;
+            if current.is_some() {
+                handover = handover.and(node.give_up(host.id).await);
+            }
+        }
+        self.release_disks().await?;
+        handover
+    }
+
+    async fn stop_tasks(&mut self) {
+        for task in self.loops.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        let mut updates = std::mem::take(&mut *self.node.updates.lock().unwrap());
+        updates.shutdown().await;
+        self.client = None;
+        self.peer = None;
+    }
+
+    /// Wait for blocking tasks and connections that still hold an engine.
+    async fn release_disks(&self) -> Result<()> {
+        let engines: Vec<_> = self
+            .node
+            .hosts
+            .iter()
+            .filter_map(|host| host.target.lock().unwrap().take())
+            .map(|target| Arc::downgrade(&target.engine))
+            .collect();
+        let deadline = Instant::now() + self.node.config.peer_timeout;
+        while engines.iter().any(|engine| engine.strong_count() > 0) {
+            if Instant::now() >= deadline {
+                return Err(unavailable("storage work did not finish in time"));
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+}
+
+impl<M: Membership> Drop for StorageServer<M> {
+    fn drop(&mut self) {
+        self.node.close();
+        for task in &self.loops {
+            task.abort();
+        }
+        self.node.updates.lock().unwrap().abort_all();
+    }
+}
+
+/// Three attempts fit into each lease. A request for a newer chain version
+/// causes one early.
+async fn send_heartbeats<M: Membership>(node: Arc<Node<M>>) {
+    let mut retry = RETRY;
+    loop {
+        let wait = match node.heartbeat().await {
+            Ok(lease) => {
+                retry = RETRY;
+                lease / 3
+            }
+            Err(_) => {
+                retry = (retry * 2).min(MAX_RETRY);
+                retry
+            }
+        };
+        let _ = timeout(wait, node.wake.notified()).await;
+        // Bound the rate when peers or clients keep asking for a version
+        // that the authority does not know.
+        sleep(RETRY).await;
+    }
+}
+
+async fn follow_routing<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
+    let mut retry = RETRY;
+    loop {
+        match node.advance(&host).await {
+            Ok(_) => {
+                retry = RETRY;
+                host.wake.notified().await;
+            }
+            Err(_) => {
+                let _ = timeout(retry, host.wake.notified()).await;
+                retry = (retry * 2).min(MAX_RETRY);
+            }
+        }
+    }
+}

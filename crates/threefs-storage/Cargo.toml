@@ -18,5 +18,8 @@ tokio.workspace = true
 sha2 = "0.10"
 threefs-core.workspace = true
 
+[dev-dependencies]
+threefs-mgmtd.workspace = true
+
 [lints]
 workspace = true

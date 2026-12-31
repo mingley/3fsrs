@@ -2,8 +2,9 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{
-    ChainId, ChainTableId, ChainTableVersion, ChainVersion, ChunkId, ChunkVer, ClientId, Gid,
-    InodeId, NodeId, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError, Uid,
+    ChainId, ChainTableId, ChainTableVersion, ChainVersion, ChannelId, ChannelSeqNum, ChunkId,
+    ChunkVer, ClientId, Gid, InodeId, NodeId, Result, RoutingInfoVersion, StatusCode, TargetId,
+    ThreeFsError, Uid,
 };
 
 use crate::{MAX_PAYLOAD_LEN, invalid};
@@ -83,6 +84,8 @@ id!(
     ChainTableId,
     ChainTableVersion,
     ChainVersion,
+    ChannelId,
+    ChannelSeqNum,
     ChunkVer,
     ClientId,
     Gid,

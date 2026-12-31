@@ -3,8 +3,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 use threefs_core::{
-    ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, LocalTargetState, NodeId,
-    RoutingInfoVersion, StatusCode, TargetId,
+    ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, InodeId,
+    LocalTargetState, NodeId, RoutingInfoVersion, StatusCode, TargetId,
 };
 
 use super::*;
@@ -157,6 +157,92 @@ fn all_methods_round_trip_and_reject_each_truncation() {
             local_head_chains: 8,
         },
     );
+}
+
+#[test]
+fn storage_client_and_peer_methods_round_trip() {
+    let at = ChainEpoch {
+        chain: ChainId(7),
+        version: ChainVersion(9),
+    };
+    let chunk = ChunkId::new([0, 0xff]);
+    let tag = UpdateTag {
+        client: ClientId(1 << 100),
+        channel: ChannelId(3),
+        sequence: ChannelSeqNum(1 << 40),
+    };
+    let done = ChunkUpdated {
+        version: ChunkVer(4),
+    };
+    round_trip(
+        WriteChunk {
+            at: at.clone(),
+            chunk: chunk.clone(),
+            tag: tag.clone(),
+            flags: 0,
+            offset: 5,
+            data: Bytes::from_static(b"data"),
+        },
+        done.clone(),
+    );
+    round_trip(
+        TruncateChunk {
+            at: at.clone(),
+            chunk: chunk.clone(),
+            tag: tag.clone(),
+            flags: 1,
+            len: 3,
+        },
+        done.clone(),
+    );
+    round_trip(
+        ExtendChunk {
+            at: at.clone(),
+            chunk: chunk.clone(),
+            tag: tag.clone(),
+            flags: 0,
+            len: 8,
+        },
+        done.clone(),
+    );
+    round_trip(
+        RemoveChunk {
+            at: at.clone(),
+            chunk: chunk.clone(),
+            tag,
+            flags: 0,
+        },
+        done,
+    );
+    round_trip(
+        ReadChunks {
+            at: at.clone(),
+            ranges: vec![ChunkRange {
+                chunk,
+                offset: 1,
+                len: 2,
+            }],
+        },
+        ChunksRead {
+            values: vec![Some(Bytes::from_static(b"ab")), None, Some(Bytes::new())],
+        },
+    );
+    let query = QueryEpoch { at: at.clone() }.encode_request(1).unwrap();
+    let reply = QueryEpoch::encode_response(
+        &query,
+        Ok(EpochAdopted {
+            version: at.version,
+        }),
+    );
+    assert_eq!(
+        QueryEpoch::decode_response(1, &reply.unwrap()).unwrap(),
+        EpochAdopted {
+            version: at.version
+        }
+    );
+    let finish = FinishSync { at }.encode_request(2).unwrap();
+    let reply = FinishSync::encode_response(&finish, Ok(SyncFinished {})).unwrap();
+    assert!(FinishSync::decode_response(2, &reply).is_ok());
 }
 
 #[test]

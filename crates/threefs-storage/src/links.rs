@@ -1,0 +1,140 @@
+//! Connections to other storage servers. They open on first use, reopen after
+//! a failure and follow address changes. Forwarded writes occupy a server slot
+//! until the end of the chain has answered, so they get their own connection.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
+use threefs_net::{Clock, TcpTransport, Transport};
+use threefs_proto::MessagePacket;
+use threefs_proto::services::RpcRequest;
+use tokio::time::{Instant, timeout_at};
+
+use crate::wire::Request;
+
+pub(crate) struct Links {
+    local: NodeId,
+    start: Instant,
+    /// Applies to calls without a deadline, including connecting.
+    timeout: Duration,
+    addresses: Mutex<BTreeMap<NodeId, SocketAddr>>,
+    /// Keyed by peer and whether the connection is for forwarded writes.
+    open: Mutex<BTreeMap<(NodeId, bool), (SocketAddr, TcpTransport)>>,
+}
+
+fn expired() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::TimedOut, "peer deadline elapsed")
+}
+
+impl Links {
+    pub fn new(local: NodeId, timeout: Duration) -> Self {
+        Self {
+            local,
+            start: Instant::now(),
+            timeout,
+            addresses: Mutex::default(),
+            open: Mutex::default(),
+        }
+    }
+
+    pub fn update(&self, addresses: BTreeMap<NodeId, SocketAddr>) {
+        self.open
+            .lock()
+            .unwrap()
+            .retain(|(peer, _), (address, _)| addresses.get(peer) == Some(address));
+        *self.addresses.lock().unwrap() = addresses;
+    }
+
+    async fn connection(&self, peer: NodeId, forwards: bool) -> Result<TcpTransport> {
+        let address = self.addresses.lock().unwrap().get(&peer).copied();
+        let address = address.ok_or_else(|| {
+            ThreeFsError::new(StatusCode::Unavailable, format!("no address for {peer}"))
+        })?;
+        if let Some((known, transport)) = self.open.lock().unwrap().get(&(peer, forwards))
+            && *known == address
+            && transport.is_connected()
+        {
+            return Ok(transport.clone());
+        }
+        // Racing callers may each connect. The last one is kept, and the
+        // others close once their calls finish.
+        let transport = TcpTransport::connect(self.local, peer, address).await?;
+        self.open
+            .lock()
+            .unwrap()
+            .insert((peer, forwards), (address, transport.clone()));
+        Ok(transport)
+    }
+
+    pub async fn send(&self, peer: NodeId, mut packet: MessagePacket) -> Result<MessagePacket> {
+        let requested = packet.header.deadline_micros;
+        let deadline = match requested {
+            0 => Instant::now() + self.timeout,
+            micros => self
+                .start
+                .checked_add(Duration::from_micros(micros))
+                .ok_or_else(expired)?,
+        };
+        let forwards = Request::is_forward(&packet);
+        let transport = timeout_at(deadline, self.connection(peer, forwards))
+            .await
+            .map_err(|_| expired())??;
+        // Each connection has a clock of its own.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(expired());
+        }
+        packet.header.deadline_micros = transport.now_micros() + left.as_micros().max(1) as u64;
+        let mut reply = transport.call(peer, packet).await.map_err(|error| {
+            // This server admitted the request. If a peer is at another chain
+            // version, the caller's route may still be the right one.
+            if error.code() == StatusCode::VersionMismatch {
+                ThreeFsError::new(StatusCode::Unavailable, format!("{peer}: {error}"))
+            } else {
+                error
+            }
+        })?;
+        reply.header.deadline_micros = requested;
+        Ok(reply)
+    }
+
+    /// Call a typed method of a peer.
+    pub async fn ask<R: RpcRequest>(&self, peer: NodeId, request: &R) -> Result<R::Response> {
+        let reply = self.send(peer, request.encode_request(1)?).await?;
+        R::decode_response(1, &reply)
+    }
+}
+
+/// The next replica in the chain, as the forwarding code sees it.
+#[derive(Clone)]
+pub(crate) struct Onward {
+    pub links: Arc<Links>,
+    /// The successor catches up. It may lack the previous version of a key,
+    /// so it installs the complete image instead of publishing the next one.
+    pub install: bool,
+}
+
+impl Clock for Onward {
+    fn now_micros(&self) -> u64 {
+        self.links.start.elapsed().as_micros() as u64
+    }
+}
+
+impl Transport for Onward {
+    fn local_node(&self) -> NodeId {
+        self.links.local
+    }
+
+    async fn call(&self, dst: NodeId, mut packet: MessagePacket) -> Result<MessagePacket> {
+        let method = packet.header.method_id;
+        if self.install {
+            Request::publish_as_install(&mut packet);
+        }
+        let mut reply = self.links.send(dst, packet).await?;
+        reply.header.method_id = method;
+        Ok(reply)
+    }
+}

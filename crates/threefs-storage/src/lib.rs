@@ -6,14 +6,20 @@ mod batch;
 mod cache;
 mod chain;
 mod dispatch;
+mod epoch;
 mod forward;
 mod gates;
+mod links;
 mod list;
 mod local;
+mod membership;
 mod qos;
+mod reconfigure;
 mod replica;
 mod route;
+mod server;
 mod session;
+mod target;
 mod value;
 mod wire;
 
@@ -22,28 +28,20 @@ pub use chain::Chain;
 pub use dispatch::Dispatcher;
 pub use list::{EntryState, ListEntry, ListPage, ListQuery, MAX_LIST_ROWS};
 pub use local::LocalChain;
+pub use membership::{
+    ChainRoute, Claim, ClusterId, Grant, Member, Membership, Registration, Snapshot,
+};
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;
 pub use route::LocalRoute;
+pub use server::{StorageConfig, StorageServer, TargetPath, TargetStatus};
+pub use target::format_target;
 pub use value::{
     Content, Guard, MAX_DESCRIPTOR, MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId, Versioned,
 };
 pub use wire::MAX_KEY;
 
-use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
-
-/// Placeholder storage daemon handle.
-#[derive(Debug)]
-pub struct StorageServer;
-
-impl StorageServer {
-    /// Starts a storage daemon (standalone daemon is not configured).
-    pub fn start() -> Result<Self> {
-        Err(ThreeFsError::unimplemented(
-            "threefs_storage::StorageServer::start",
-        ))
-    }
-}
+use threefs_core::{ImplementationState, SubsystemInfo};
 
 /// Returns subsystem metadata for `threefs-storage`.
 #[must_use]
@@ -53,17 +51,5 @@ pub const fn subsystem_info() -> SubsystemInfo {
         upstream_path: "src/storage/{service,update,sync,aio,store,worker}",
         target_phase: "Phase 4",
         state: ImplementationState::Partial,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use threefs_core::StatusCode;
-
-    #[test]
-    fn start_is_explicitly_unimplemented() {
-        let err = StorageServer::start().unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
     }
 }

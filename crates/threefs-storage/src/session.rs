@@ -20,8 +20,8 @@ use crate::{Chain, LocalRoute, Replica};
 const CONNECTIONS: usize = 2;
 
 pub(crate) type Disks = BTreeMap<NodeId, Arc<ChunkEngine>>;
-type Members = BTreeMap<NodeId, Replica>;
-type Gate = RwLock<Option<Members>>;
+pub(crate) type Members = BTreeMap<NodeId, Replica>;
+pub(crate) type Gate = RwLock<Option<Members>>;
 
 fn retired() -> ThreeFsError {
     ThreeFsError::new(
@@ -40,7 +40,11 @@ async fn admit(gate: Weak<Gate>) -> Result<OwnedRwLockReadGuard<Option<Members>>
 
 /// Serve one packet. Requests answered from memory stay on this worker.
 /// Two thread handoffs would cost more than the whole lookup.
-async fn serve(gate: Weak<Gate>, node: NodeId, packet: MessagePacket) -> Result<MessagePacket> {
+pub(crate) async fn serve(
+    gate: Weak<Gate>,
+    node: NodeId,
+    packet: MessagePacket,
+) -> Result<MessagePacket> {
     let admitted = admit(gate).await?;
     if let Some(replica) = admitted.as_ref().and_then(|m| m.get(&node))
         && let Some(reply) = replica.handle_resident(&packet)

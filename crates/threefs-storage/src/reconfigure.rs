@@ -1,0 +1,360 @@
+//! Taking a replica from one chain version into the next.
+//!
+//! The argument for safety, given the promises in `membership.rs`:
+//!
+//! * **One version serves at a time.** A replica that left the chain has lost
+//!   its lease before the new version exists. The others drain their old work
+//!   and record the new version, and nobody serves it until all of its serving
+//!   members have done so.
+//! * **The head decides about unfinished writes.** Every replica stages before
+//!   its successor hears of a write, and the write becomes visible at the last
+//!   serving replica. So if any reader ever saw a write, every surviving
+//!   serving replica holds it, staged or committed. If the new head does not
+//!   hold it, nobody saw it and it can be dropped. If the head staged it, the
+//!   head pushes it through the new chain. That is allowed even if the client
+//!   saw an error, because an error leaves the outcome open. The write keeps
+//!   its request identity, so a retry finds it.
+//! * **Dropping comes first.** A replica takes no new write of a key before it
+//!   has compared its own staged image with the head's. Two different images
+//!   can therefore never meet under one version.
+//!
+//! A new tail does not commit what it staged by itself. After a reordering
+//! its predecessors may lack that write and would still serve the old value.
+//! It waits for the head, which reaches the predecessors first. Reads of such
+//! a key fail until then.
+//!
+//! A replica that catches up receives every new write *before* the last
+//! serving replica commits it, so it lacks nothing that anybody has read. In
+//! parallel its predecessor walks its own index and copies what is missing.
+//! Writes staged under an earlier version are the exception. They may have
+//! been visible at a tail that is gone, so the copy starts after the head has
+//! finished all of them.
+
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+
+use threefs_chunk::ChunkEngine;
+use threefs_core::{ChunkId, NodeId, PublicTargetState, Result, StatusCode, ThreeFsError};
+use threefs_proto::services::{ChainEpoch, FinishSync, QueryEpoch};
+
+use crate::epoch::{Epoch, unavailable};
+use crate::value;
+use crate::wire::{Image, MAX_PAGE, Reply, Request, Summary};
+
+fn diverged(id: &ChunkId, reason: &str) -> ThreeFsError {
+    ThreeFsError::new(
+        StatusCode::ChecksumMismatch,
+        format!("{reason} for chunk {:02x?}", id.as_bytes()),
+    )
+}
+
+/// Run disk work on the engine away from the async workers. The caller owns
+/// the target's transition lock, so no newer chain version is active yet.
+async fn on_disk<T: Send + 'static>(
+    epoch: &Epoch,
+    work: impl FnOnce(&ChunkEngine) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let engine = std::sync::Arc::clone(&epoch.core.target.engine);
+    tokio::task::spawn_blocking(move || work(&engine))
+        .await
+        .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))?
+}
+
+impl Epoch {
+    fn at(&self) -> ChainEpoch {
+        ChainEpoch {
+            chain: self.core.chain,
+            version: self.version(),
+        }
+    }
+
+    /// Bring this version into service as far as possible. Repeating it is
+    /// safe. An error means that something is missing for now.
+    pub async fn advance(&self) -> Result<()> {
+        self.check()?;
+        if !self.joined() {
+            if self.core.role == PublicTargetState::Syncing {
+                // The serving replicas know every write that matters.
+                on_disk(self, |engine| engine.discard_uncommitted_chunks(&[])).await?;
+            } else {
+                self.await_peers().await?;
+                self.resolve_staged().await?;
+            }
+            self.set_joined();
+        }
+        if self.is_head() && (!self.leading() || self.unfinished.swap(false, Ordering::SeqCst)) {
+            if let Err(error) = self.finish_staged().await {
+                self.unfinished.store(true, Ordering::SeqCst);
+                return Err(error);
+            }
+            self.set_leading();
+        }
+        if self.core.copies.is_some() && !self.fed.load(Ordering::SeqCst) {
+            self.await_inherited().await?;
+            self.settle().await;
+            self.feed_successor().await?;
+            self.fed.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// No serving member may still answer under an earlier version.
+    async fn await_peers(&self) -> Result<()> {
+        for peer in self
+            .core
+            .route
+            .serving()
+            .filter(|m| m.node != self.core.node)
+        {
+            let query = QueryEpoch { at: self.at() };
+            let adopted = self.core.links.ask(peer.node, &query).await?.version;
+            if adopted != self.version() {
+                return Err(unavailable(format!("{} is at {adopted}", peer.node)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare each staged image with the head and drop those it never had.
+    async fn resolve_staged(&self) -> Result<()> {
+        let staged = on_disk(self, |engine| Ok(engine.handle_uncommitted_chunks(&[]))).await?;
+        if self.core.route.serving().count() == 1 && self.core.copies.is_none() {
+            // Head and tail in one. Its commit is the only one required.
+            return on_disk(self, move |engine| {
+                for meta in staged {
+                    engine.commit(&meta.id, meta.version)?;
+                }
+                Ok(())
+            })
+            .await;
+        }
+        if self.core.copies.is_some() {
+            *self.inherited.lock().unwrap() =
+                staged.iter().map(|m| (m.id.clone(), m.version)).collect();
+        }
+        if self.is_head() {
+            return Ok(());
+        }
+        let head = self
+            .core
+            .route
+            .serving()
+            .next()
+            .expect("serving chain")
+            .node;
+        for meta in staged {
+            let (id, version) = (meta.id, meta.version);
+            let theirs = self.inspect(head, &id).await?;
+            let known = theirs.committed.as_ref().map(|image| image.version);
+            if known > Some(version) {
+                return Err(diverged(&id, "head moved past a staged write"));
+            }
+            let same = |image: &Image| image.version == version;
+            let finished = known == Some(version);
+            let reference = theirs
+                .pending
+                .filter(same)
+                .or(theirs.committed.filter(same));
+            on_disk(self, move |engine| {
+                let mine = engine
+                    .pending(&id)
+                    .ok_or_else(|| diverged(&id, "staged write disappeared"))?;
+                match reference {
+                    Some(image) if mine.read()? == image.bytes => {
+                        if finished {
+                            engine.commit(&id, version)?;
+                        }
+                        Ok(())
+                    }
+                    _ => engine.discard(&id, version),
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// A write staged under an earlier version may have been visible at a tail
+    /// that is gone. The head has to finish it before this replica answers
+    /// for the key, and before the successor can count as complete.
+    async fn await_inherited(&self) -> Result<()> {
+        let mut staged = std::mem::take(&mut *self.inherited.lock().unwrap());
+        let left = on_disk(self, move |engine| {
+            staged.retain(|(id, version)| {
+                engine
+                    .pending(id)
+                    .is_some_and(|chunk| chunk.meta().version == *version)
+            });
+            Ok(staged)
+        })
+        .await?;
+        let done = left.is_empty();
+        *self.inherited.lock().unwrap() = left;
+        if !done {
+            return Err(unavailable("waiting for the head to finish earlier writes"));
+        }
+        Ok(())
+    }
+
+    /// Push every write staged at the head through the chain.
+    async fn finish_staged(&self) -> Result<()> {
+        let staged = on_disk(self, |engine| Ok(engine.handle_uncommitted_chunks(&[]))).await?;
+        let mut result = Ok(());
+        for meta in staged {
+            self.check()?;
+            let finished = self.coordinator.recover(&meta.id).await;
+            result = result.and(finished);
+        }
+        result
+    }
+
+    /// Copy everything the successor lacks while writes continue, then tell
+    /// it. Both sides are sorted by key and neither ever forgets a key, since
+    /// removals leave a tombstone.
+    async fn feed_successor(&self) -> Result<()> {
+        let to = self.core.route.syncing().expect("syncing successor").node;
+        let mut theirs = Remote::default();
+        let mut start = None;
+        loop {
+            let page = on_disk(self, move |engine| {
+                engine.sync_page(&[], start.as_ref(), usize::from(MAX_PAGE), 1 << 20)
+            })
+            .await?;
+            for entry in page.entries {
+                let id = entry.meta.id;
+                while let Some(row) = theirs.next_before(self, to, Some(&id)).await? {
+                    self.expect_known(row).await?;
+                }
+                let row = theirs.take(&id);
+                self.copy(to, &id, row).await?;
+            }
+            start = page.next;
+            if start.is_none() {
+                break;
+            }
+        }
+        while let Some(row) = theirs.next_before(self, to, None).await? {
+            self.expect_known(row).await?;
+        }
+        self.core
+            .links
+            .ask(to, &FinishSync { at: self.at() })
+            .await?;
+        Ok(())
+    }
+
+    /// A key that was not in our page. It must have been written since.
+    async fn expect_known(&self, row: Summary) -> Result<()> {
+        on_disk(self, move |engine| match engine.get(&row.id) {
+            Ok(_) => Ok(()),
+            Err(_) if engine.pending(&row.id).is_some() => Ok(()),
+            Err(_) => Err(diverged(&row.id, "unknown data at the successor")),
+        })
+        .await
+    }
+
+    async fn copy(&self, to: NodeId, id: &ChunkId, row: Option<Summary>) -> Result<()> {
+        // Excludes forwarded writes of this key, so an old image can never
+        // follow a newer one.
+        let gates = self.core.copies.as_ref().expect("feeding replica");
+        let _key = gates.lock(id).await;
+        self.check()?;
+        let key = id.clone();
+        let (committed, pending) = on_disk(self, move |engine| {
+            let committed = match engine.get(&key) {
+                Ok(chunk) => {
+                    let image = Image {
+                        version: chunk.meta().version,
+                        bytes: chunk.read()?.into(),
+                    };
+                    value::check(&image)?;
+                    Some((image.digest(), image))
+                }
+                Err(error) if error.code() == StatusCode::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            Ok((committed, engine.pending(&key).map(|c| c.meta().version)))
+        })
+        .await?;
+        // A key without a committed version only has a write in progress. It
+        // reaches the successor when the head completes it.
+        let Some((digest, image)) = committed else {
+            return Ok(());
+        };
+        let mut known = row.map(|row| (row.version, row.digest));
+        if pending.is_some() || known.is_some_and(|(version, _)| version > image.version) {
+            // An interrupted write may have reached the successor already.
+            let theirs = self.inspect(to, id).await?.committed;
+            known = theirs.map(|image| (image.version, image.digest()));
+        }
+        match known {
+            Some((version, theirs)) if version == image.version => {
+                if theirs != digest {
+                    return Err(diverged(id, "different data at the successor"));
+                }
+                Ok(())
+            }
+            Some((version, _)) if version > image.version => {
+                if pending != Some(version) {
+                    return Err(diverged(id, "newer data at the successor"));
+                }
+                Ok(())
+            }
+            _ => {
+                let install =
+                    Request::Install(image).packet(self.core.chain, self.version(), id, 1)?;
+                let reply = self.core.links.send(to, install).await?;
+                match Reply::decode(&reply)? {
+                    Reply::Ack => Ok(()),
+                    _ => Err(unavailable("invalid copy acknowledgement")),
+                }
+            }
+        }
+    }
+}
+
+/// The successor's index, read one page at a time. Rows may be outdated by
+/// the time they are used, but only in favour of newer versions.
+#[derive(Default)]
+struct Remote {
+    rows: VecDeque<Summary>,
+    next: Option<ChunkId>,
+    started: bool,
+}
+
+impl Remote {
+    /// The next row in front of `limit`, or any row without a limit. Leaves
+    /// a row for `limit` itself at the front.
+    async fn next_before(
+        &mut self,
+        epoch: &Epoch,
+        at: NodeId,
+        limit: Option<&ChunkId>,
+    ) -> Result<Option<Summary>> {
+        while self.rows.is_empty() && (!self.started || self.next.is_some()) {
+            epoch.check()?;
+            let start = self.next.take();
+            let scrub = Request::Scrub {
+                start: start.clone(),
+            };
+            let packet = scrub.packet(epoch.core.chain, epoch.version(), &ChunkId::new(b"_"), 1)?;
+            let reply = epoch.core.links.send(at, packet).await?;
+            let Reply::Manifest(page) = Reply::decode(&reply)? else {
+                return Err(unavailable("expected an index page"));
+            };
+            if start.is_some() && page.rows.front().map(|row| &row.id) != start.as_ref() {
+                return Err(unavailable("index cursor disappeared"));
+            }
+            self.started = true;
+            self.rows = page.rows;
+            self.next = page.next;
+        }
+        Ok(self
+            .rows
+            .pop_front_if(|row| limit.is_none_or(|limit| row.id < *limit)))
+    }
+
+    fn take(&mut self, id: &ChunkId) -> Option<Summary> {
+        self.rows.pop_front_if(|row| row.id == *id)
+    }
+}
