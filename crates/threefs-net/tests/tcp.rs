@@ -129,6 +129,7 @@ async fn timeout_or_local_encoding_error_only_fails_its_own_call() -> Result<()>
         match msg.payload.as_bytes() {
             b"block" => std::future::pending().await,
             b"error" => Err(ThreeFsError::new(StatusCode::NotFound, "no chunk")),
+            b"huge" => Ok(msg.response(vec![0; MAX_PAYLOAD_LEN + 1])),
             _ => Ok(msg.response(msg.payload.clone())),
         }
     })
@@ -143,6 +144,8 @@ async fn timeout_or_local_encoding_error_only_fails_its_own_call() -> Result<()>
     assert_eq!(error.code(), StatusCode::TimedOut);
     let err = client.call(PEER, request("error")).await.unwrap_err();
     assert_eq!(err, ThreeFsError::new(StatusCode::NotFound, "no chunk"));
+    let err = client.call(PEER, request("huge")).await.unwrap_err();
+    assert_eq!(err.code(), StatusCode::InvalidArgument);
     let oversized = request(vec![0; MAX_PAYLOAD_LEN + 1]);
     assert_eq!(
         client.call(PEER, oversized).await.unwrap_err().code(),
@@ -248,4 +251,102 @@ async fn server_handles_fragmented_and_coalesced_frames() -> Result<()> {
         [a.response(a.payload.clone()), b.response(b.payload.clone())]
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn failed_requests_in_a_queued_batch_do_not_affect_their_neighbors() -> Result<()> {
+    let (client, mut socket) = raw_peer().await?;
+    // Nobody reads yet. These frames exceed the socket buffers, so the later
+    // requests collect behind a partially written one.
+    let mut calls = JoinSet::new();
+    for id in 0..2_u8 {
+        let client = client.clone();
+        let mut msg = request(vec![id; MAX_PAYLOAD_LEN]);
+        msg.header.trace_id = id.into();
+        calls.spawn(async move { (id, client.call(PEER, msg).await) });
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut cancelled = None;
+    for id in 2..8 {
+        let client = client.clone();
+        let mut msg = request(vec![id; 3]);
+        msg.header.trace_id = id.into();
+        match id {
+            3 => msg.header.deadline_micros = client.now_micros() + 20_000,
+            4 => msg.payload = vec![id; MAX_PAYLOAD_LEN + 1].into(),
+            _ => {}
+        }
+        let task = calls.spawn(async move { (id, client.call(PEER, msg).await) });
+        if id == 6 {
+            cancelled = Some(task);
+        }
+    }
+    // The deadline of request 3 elapses while it is queued.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    cancelled.unwrap().abort();
+    timeout(TEST_TIMEOUT, async {
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            let msg = read_packet(&mut socket).await?;
+            received.push(msg.header.trace_id);
+            socket.write_all(&msg.response("ok").encode()?).await?;
+        }
+        assert_eq!(received, [0, 1, 2, 5, 7]);
+        while let Some(call) = calls.join_next().await {
+            let Ok((id, result)) = call else {
+                assert!(call.unwrap_err().is_cancelled());
+                continue;
+            };
+            match id {
+                3 => assert_eq!(result.unwrap_err().code(), StatusCode::TimedOut),
+                4 => assert_eq!(result.unwrap_err().code(), StatusCode::InvalidArgument),
+                _ => assert_eq!(result?.payload.as_bytes(), b"ok"),
+            }
+        }
+        Ok::<_, ThreeFsError>(())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn blocked_responses_keep_the_server_receiving_and_are_not_cut_off() -> Result<()> {
+    let reached = Arc::new(Notify::new());
+    let server = TcpServer::bind(loopback(), {
+        let reached = Arc::clone(&reached);
+        move |msg| {
+            let reached = Arc::clone(&reached);
+            async move {
+                if msg.payload.as_bytes() == b"notify" {
+                    reached.notify_one();
+                    return std::future::pending().await;
+                }
+                Ok(msg.response(vec![7; MAX_PAYLOAD_LEN]))
+            }
+        }
+    })
+    .await?;
+    let mut socket = TcpStream::connect(server.local_addr()).await?;
+    // Two maximum responses exceed the socket buffers while nobody reads.
+    for _ in 0..2 {
+        socket.write_all(&request("large").encode()?).await?;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    socket.write_all(&request("notify").encode()?).await?;
+    timeout(TEST_TIMEOUT, reached.notified())
+        .await
+        .expect("a blocked response stopped the server from receiving");
+    // A malformed request closes the stream, but only at a frame boundary.
+    socket.write_u32(u32::MAX).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    timeout(TEST_TIMEOUT, async {
+        for _ in 0..2 {
+            let reply = read_packet(&mut socket).await?;
+            assert!(reply.payload.as_bytes() == vec![7; MAX_PAYLOAD_LEN]);
+        }
+        assert_eq!(socket.read(&mut [0; 1]).await?, 0);
+        Ok::<_, ThreeFsError>(())
+    })
+    .await
+    .unwrap()
 }
