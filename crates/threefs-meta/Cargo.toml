@@ -16,5 +16,8 @@ threefs-net.workspace = true
 threefs-proto.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "thread"] }
+
 [lints]
 workspace = true

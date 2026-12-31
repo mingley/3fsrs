@@ -616,6 +616,7 @@ name = "threefs-meta"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "rustix",
  "threefs-core",
  "threefs-net",
  "threefs-proto",

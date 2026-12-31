@@ -83,9 +83,10 @@ impl MetaServer {
     }
 
     /// Serve one replica of a store. It answers the other replicas on the same
-    /// address. Requests for metadata fail with `Unavailable` unless it is the
-    /// primary, and clients then have to try the other servers. `open` attaches
-    /// to the store each time that this replica becomes primary.
+    /// address. A backup answers requests that change nothing, as current as the
+    /// primary would. Others fail there with `Unavailable`, and clients then
+    /// have to try the other servers. `open` attaches to the store each time
+    /// that this replica changes its role.
     pub async fn start_replica<A, N, S, F, Fut>(
         addr: SocketAddr,
         security: &Security,
@@ -102,6 +103,7 @@ impl MetaServer {
     {
         security.expect(Role::Meta, replica.node())?;
         let mut leading = replica.leading();
+        let mut following = replica.following();
         let (current, serving) = watch::channel(None::<MetaStore<PartitionedKv, S>>);
         let failure = Some(replica.failure());
         let server = TcpServer::bind_secure(addr, LIMITS, security, move |_, packet| {
@@ -114,7 +116,7 @@ impl MetaServer {
                     (None, Some(store)) => store.dispatch(&packet).await,
                     (None, None) => Err(ThreeFsError::new(
                         StatusCode::Unavailable,
-                        "this server is not the metadata primary",
+                        "this server has no current metadata",
                     )),
                 }
             }
@@ -124,27 +126,36 @@ impl MetaServer {
         let report = Arc::clone(&last);
         let maintenance = tokio::spawn(async move {
             loop {
-                let kv = leading.borrow_and_update().clone();
+                let primary = leading.borrow_and_update().clone();
+                let backup = following.borrow_and_update().clone();
+                let leads = primary.is_some();
                 let work = async {
-                    let Some(kv) = kv else {
+                    let Some(kv) = primary.or(backup) else {
                         return std::future::pending().await;
                     };
-                    // Fails without enough copies, or if it was replaced.
+                    // Fails without enough copies, or if it was replaced, and
+                    // on a backup until it hears from its primary.
                     let store = loop {
                         match open(kv.clone()).await {
                             Ok(store) => break store,
                             Err(error) => {
-                                *report.lock().expect("report lock") = Some(Err(error));
+                                if leads {
+                                    *report.lock().expect("report lock") = Some(Err(error));
+                                }
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     };
                     current.send_replace(Some(store.clone()));
-                    maintain(&store, interval, &report).await;
+                    if leads {
+                        maintain(&store, interval, &report).await;
+                    }
+                    std::future::pending().await
                 };
                 let changed = tokio::select! {
                     () = work => Ok(()),
                     changed = leading.changed() => changed,
+                    changed = following.changed() => changed,
                 };
                 current.send_replace(None);
                 if changed.is_err() {
@@ -392,7 +403,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         for number in 1..20 {
-            mkdir(number).await;
+            assert_eq!(mkdir(number).await, first);
         }
         drop(servers.remove(&first));
         let second = mkdir(20).await;
@@ -407,6 +418,19 @@ mod tests {
         let reply = peers.call(second, list.encode_request(1).unwrap()).await;
         let page = ListDirectory::decode_response(1, &reply.unwrap()).unwrap();
         assert_eq!(page.entries.len(), 21);
+        // The other one answers reads as well, once it follows.
+        let third = NODES.into_iter().find(|n| ![first, second].contains(n));
+        let mut listed = 0;
+        for _ in 0..500 {
+            let reply = peers.call(third.unwrap(), list.encode_request(1).unwrap());
+            if let Ok(reply) = reply.await {
+                let page = ListDirectory::decode_response(1, &reply).unwrap();
+                listed = page.entries.len();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(listed, 21);
         drop(servers);
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::remove_dir_all(&base).unwrap();

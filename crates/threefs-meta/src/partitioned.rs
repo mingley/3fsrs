@@ -33,6 +33,7 @@ use crate::kv::{
     KeyValue, MAX_KEY, MAX_TRANSACTION, MAX_VALUE, Transaction, TransactionalKv, conflict,
 };
 
+mod backup;
 mod checkpoint;
 mod follower;
 mod log;
@@ -40,6 +41,7 @@ mod replica;
 #[cfg(test)]
 mod tests;
 
+use backup::Backup;
 use log::Log;
 pub use log::LogOptions;
 pub use replica::{Arbiter, LocalArbiter, Replica, ReplicaNetwork, ReplicaOptions, TcpPeers, View};
@@ -158,6 +160,8 @@ impl Write {
 pub struct PartitionedKv {
     tables: Arc<Tables>,
     log: Option<Arc<Log>>,
+    /// Set on a copy that only answers reads.
+    backup: Option<Arc<Backup>>,
 }
 
 impl PartitionedKv {
@@ -166,6 +170,7 @@ impl PartitionedKv {
         Ok(Self {
             tables: Arc::new(Tables::new(partitions)?),
             log: None,
+            backup: None,
         })
     }
 
@@ -178,6 +183,7 @@ impl PartitionedKv {
         Ok(Self {
             tables,
             log: Some(Arc::new(log)),
+            backup: None,
         })
     }
 
@@ -216,6 +222,9 @@ impl TransactionalKv for PartitionedKv {
     async fn begin(&self) -> Result<PartitionedTransaction> {
         if let Some(log) = &self.log {
             log.check()?;
+        }
+        if let Some(backup) = &self.backup {
+            backup.confirm().await?;
         }
         Ok(PartitionedTransaction {
             kv: self.clone(),
@@ -450,14 +459,20 @@ impl PartitionedTransaction {
     }
 
     async fn current(&self) -> Result<()> {
-        match &self.kv.log {
-            Some(log) => log.current(self.observed).await,
-            None => Ok(()),
+        match (&self.kv.log, &self.kv.backup) {
+            (Some(log), _) => log.current(self.observed).await,
+            (None, Some(backup)) => backup.settle(self.observed).await,
+            (None, None) => Ok(()),
         }
     }
 
     /// Returns the log position to wait for.
     fn apply(&mut self) -> Result<u64> {
+        if self.kv.backup.is_some() && !self.writes.is_empty() {
+            return Err(backup::unavailable(
+                "this server is not the metadata primary",
+            ));
+        }
         let tables = Arc::clone(&self.kv.tables);
         let record = match &self.kv.log {
             Some(_) if !self.writes.is_empty() => log::encode(&self.writes, self.size),

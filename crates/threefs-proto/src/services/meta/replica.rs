@@ -53,9 +53,21 @@ message! {
     ProbeLog { group: u64 }
 }
 
+message! {
+    /// Ask the primary how far its log is confirmed, so that a backup can
+    /// answer a read.
+    ReadIndex { group: u64 }
+}
+message! {
+    /// Every commit that was reported to a client before the request arrived
+    /// is at `position` or before it. `epoch` wrote that position.
+    ConfirmedIndex { position: u64, epoch: u64 }
+}
+
 service!(MetaReplicaService, Meta {
     ship_log = 101: ShipLog -> LogState,
     renew_lease = 102: RenewLease -> LogState,
     install_snapshot = 103: InstallSnapshot -> LogState,
     probe_log = 104: ProbeLog -> LogState,
+    read_index = 105: ReadIndex -> ConfirmedIndex,
 });

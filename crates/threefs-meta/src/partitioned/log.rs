@@ -292,12 +292,12 @@ pub(super) struct Epochs(Vec<(u64, u64)>);
 
 impl Epochs {
     /// Nothing is known about positions before this one.
-    fn new(position: u64, epoch: u64) -> Self {
+    pub(super) fn new(position: u64, epoch: u64) -> Self {
         Self(vec![(position, epoch)])
     }
 
     /// Returns false for an epoch that is lower than the last.
-    fn extend(&mut self, first: u64, epoch: u64) -> bool {
+    pub(super) fn extend(&mut self, first: u64, epoch: u64) -> bool {
         // Positions before the snapshot are replayed over, but not recorded.
         let (position, last) = *self.0.last().expect("never empty");
         if first <= position {
@@ -314,7 +314,7 @@ impl Epochs {
         found.map(|(_, epoch)| *epoch)
     }
 
-    fn last(&self) -> u64 {
+    pub(super) fn last(&self) -> u64 {
         self.0.last().expect("never empty").1
     }
 }
@@ -578,8 +578,23 @@ fn apply(tables: &Tables, first: u64, records: u32, mut body: Bytes, after: u64)
         }
         let record = body.split_to(length);
         if position > after {
-            for (key, write) in decode(record)? {
-                tables.write(tables.index(&key)).apply(position, key, write);
+            // Readers of a backup must see all of a transaction or nothing, so
+            // lock everything first, in index order like all others.
+            let mut writes = decode(record)?;
+            writes.sort_by_key(|(key, _)| tables.index(key));
+            let mut guards: Vec<(usize, _)> = Vec::new();
+            for (key, _) in &writes {
+                let index = tables.index(key);
+                if guards.last().is_none_or(|(last, _)| *last != index) {
+                    guards.push((index, tables.write(index)));
+                }
+            }
+            let mut at = 0;
+            for (key, write) in writes {
+                while guards[at].0 != tables.index(&key) {
+                    at += 1;
+                }
+                guards[at].1.apply(position, key, write);
             }
         }
     }
@@ -765,6 +780,9 @@ pub(super) struct Shared {
     checkpoint: Mutex<()>,
     /// Set while a snapshot blocks commits.
     frozen: AtomicBool,
+    /// First position of this primary. Everything that could have counted
+    /// before is confirmed once this is.
+    opening: AtomicU64,
     /// Replicas that need the current snapshot and log to stay.
     pins: AtomicUsize,
     #[cfg(test)]
@@ -1102,6 +1120,7 @@ impl Log {
             waiters: Mutex::default(),
             checkpoint: Mutex::default(),
             frozen: AtomicBool::new(false),
+            opening: AtomicU64::new(0),
             pins: AtomicUsize::new(0),
             #[cfg(test)]
             fault: Arc::clone(&journal.fault),
@@ -1207,6 +1226,23 @@ impl Log {
             ));
         }
         Ok(())
+    }
+
+    /// Append an empty record, so that later epochs know there was this one.
+    pub(super) fn begin_epoch(&self) -> Result<()> {
+        let position = self.append(&[0; 4])?;
+        self.shared.opening.store(position, Ordering::Release);
+        Ok(())
+    }
+
+    /// A position, and its epoch, that is not before any commit confirmed so
+    /// far, by this primary or an earlier one.
+    pub(super) async fn index(&self) -> Result<(u64, u64)> {
+        self.current(self.shared.opening.load(Ordering::Acquire))
+            .await?;
+        let position = self.shared.durable_position();
+        let epoch = self.shared.epoch_at(position).ok_or_else(failed)?;
+        Ok((position, epoch))
     }
 
     pub(super) fn checkpoint(&self) -> Result<()> {

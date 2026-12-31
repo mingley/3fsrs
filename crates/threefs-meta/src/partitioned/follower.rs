@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 
 use threefs_core::{Result, StatusCode, ThreeFsError};
 
+use super::backup::Backup;
 use super::checkpoint::View;
 use super::log::{self, Batch, Journal, Log, Quorum};
 use super::{LogOptions, PartitionedKv, Tables, invalid};
@@ -43,6 +44,7 @@ pub(super) struct Follower {
     /// `None` only after a failed operation, and during a replacement.
     journal: Option<Journal>,
     tables: Arc<Tables>,
+    backup: Arc<Backup>,
     options: LogOptions,
     logged: u64,
     checkpoint_after: u64,
@@ -67,6 +69,7 @@ impl Follower {
         Ok(Self {
             root: root.to_owned(),
             checkpoint_after: journal.checkpoint_after(&options),
+            backup: Arc::new(Backup::new(journal.last, journal.epochs.clone())),
             journal: Some(journal),
             tables,
             options,
@@ -74,6 +77,15 @@ impl Follower {
             snapshotting: None,
             incoming: None,
         })
+    }
+
+    /// For reads. Valid until the next snapshot from the primary.
+    pub(super) fn reader(&self) -> PartitionedKv {
+        PartitionedKv {
+            tables: Arc::clone(&self.tables),
+            log: None,
+            backup: Some(Arc::clone(&self.backup)),
+        }
     }
 
     /// The last position and its epoch.
@@ -130,6 +142,7 @@ impl Follower {
         if let Some(open) = merged {
             self.append(&mut journal, open)?;
         }
+        self.backup.advance(journal.last, &journal.epochs);
         self.snapshot_when_due(&mut journal)?;
         self.journal = Some(journal);
         Ok(true)
@@ -218,6 +231,8 @@ impl Follower {
         self.logged = 0;
         self.checkpoint_after = journal.checkpoint_after(&self.options);
         self.tables = tables;
+        self.backup.close();
+        self.backup = Arc::new(Backup::new(journal.last, journal.epochs.clone()));
         self.journal = Some(journal);
         Ok(())
     }
@@ -230,6 +245,7 @@ impl Follower {
     /// Become the primary.
     pub(super) fn lead(mut self, epoch: u64, quorum: Quorum) -> Result<PartitionedKv> {
         self.stop_snapshot();
+        self.backup.close();
         let journal = self.journal.take().ok_or_else(broken)?;
         let tables = Arc::clone(&self.tables);
         let log = Log::lead(
@@ -242,6 +258,7 @@ impl Follower {
         Ok(PartitionedKv {
             tables,
             log: Some(Arc::new(log)),
+            backup: None,
         })
     }
 }
@@ -249,6 +266,7 @@ impl Follower {
 impl Drop for Follower {
     fn drop(&mut self) {
         self.stop_snapshot();
+        self.backup.close();
         if self.incoming.take().is_some() {
             let _ = fs::remove_file(self.root.join(INCOMING));
         }

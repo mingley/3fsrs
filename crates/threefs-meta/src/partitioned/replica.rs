@@ -35,8 +35,8 @@ use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::{Security, TcpTransport, Transport};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
-    InstallSnapshot, LogBatch, LogState, MetaReplicaService, ProbeLog, RenewLease, RpcRequest,
-    ShipLog,
+    ConfirmedIndex, InstallSnapshot, LogBatch, LogState, MetaReplicaService, ProbeLog, ReadIndex,
+    RenewLease, RpcRequest, ShipLog,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -236,6 +236,8 @@ enum Role {
 /// Promises to primaries.
 struct Term {
     epoch: u64,
+    /// Known once it has sent something.
+    primary: Option<NodeId>,
     /// This replica may have started an epoch after `epoch`. It ignores the
     /// primary of `epoch` from now on.
     ended: bool,
@@ -251,6 +253,8 @@ struct Inner<A, N> {
     role: Mutex<Role>,
     term: Mutex<Term>,
     leading: watch::Sender<Option<PartitionedKv>>,
+    /// The copy while it follows a primary.
+    following: watch::Sender<Option<PartitionedKv>>,
     incarnation: u64,
     failure: watch::Sender<Option<ThreeFsError>>,
 }
@@ -259,6 +263,7 @@ struct Inner<A, N> {
 pub struct Replica<A, N> {
     inner: Arc<Inner<A, N>>,
     task: JoinHandle<()>,
+    reads: JoinHandle<()>,
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -269,7 +274,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
     /// RPC methods of the metadata service that go to [`Replica::handle`].
-    pub const METHODS: std::ops::RangeInclusive<u16> = ShipLog::METHOD_ID..=ProbeLog::METHOD_ID;
+    pub const METHODS: std::ops::RangeInclusive<u16> = ShipLog::METHOD_ID..=ReadIndex::METHOD_ID;
 
     /// Open the local copy and take part. Creates an empty copy if there is
     /// none. Needs a Tokio runtime with time.
@@ -284,6 +289,7 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
             let (root, options) = (root.to_owned(), options.clone());
             blocking(move || open(&root, &options)).await??
         };
+        let reader = follower.reader();
         let inner = Arc::new(Inner {
             root: root.to_owned(),
             arbiter,
@@ -291,11 +297,13 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
             role: Mutex::new(Role::Following(Box::new(follower))),
             term: Mutex::new(Term {
                 epoch: 0,
+                primary: None,
                 ended: false,
                 // It may have made a promise just before it stopped.
                 granted: Instant::now(),
             }),
             leading: watch::Sender::new(None),
+            following: watch::Sender::new(Some(reader)),
             incarnation: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |time| time.as_nanos() as u64),
@@ -303,7 +311,8 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
             options,
         });
         let task = tokio::spawn(Arc::clone(&inner).run());
-        Ok(Self { inner, task })
+        let reads = tokio::spawn(Arc::clone(&inner).answer_reads());
+        Ok(Self { inner, task, reads })
     }
 
     #[must_use]
@@ -316,6 +325,14 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
     #[must_use]
     pub fn leading(&self) -> watch::Receiver<Option<PartitionedKv>> {
         self.inner.leading.subscribe()
+    }
+
+    /// The store while this replica is a backup. Reads are as current as those
+    /// of the primary, which has to be reachable. A commit with writes fails
+    /// with `Unavailable` and has no effect.
+    #[must_use]
+    pub fn following(&self) -> watch::Receiver<Option<PartitionedKv>> {
+        self.inner.following.subscribe()
     }
 
     /// Set once this replica stopped for good, after an error on its disk.
@@ -337,6 +354,7 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
 impl<A, N> Drop for Replica<A, N> {
     fn drop(&mut self) {
         self.task.abort();
+        self.reads.abort();
         let role = {
             let mut role = self.inner.role.lock().expect("role lock");
             std::mem::replace(&mut *role, Role::Closed)
@@ -403,10 +421,12 @@ impl<A: Arbiter, N: ReplicaNetwork> Service<A, N> {
                 return Ok((false, follower.end()?));
             }
             let result = work(follower).and_then(|accepted| Ok((accepted, follower.end()?)));
+            inner.publish(follower);
             if let Err(error) = &result
                 && follower.end().is_err()
             {
                 *role = Role::Closed;
+                inner.following.send_replace(None);
                 inner.fail(error);
             }
             result
@@ -419,7 +439,7 @@ impl<A: Arbiter, N: ReplicaNetwork> Service<A, N> {
 impl<A: Arbiter, N: ReplicaNetwork> MetaReplicaService for Service<A, N> {
     async fn ship_log(&self, request: ShipLog) -> Result<LogState> {
         self.group(request.group)?;
-        if !self.0.promise(request.epoch) {
+        if !self.0.promise(request.epoch, request.from) {
             return self.refuse(request.epoch);
         }
         let batches: Vec<Batch> = request
@@ -442,7 +462,7 @@ impl<A: Arbiter, N: ReplicaNetwork> MetaReplicaService for Service<A, N> {
     async fn renew_lease(&self, request: RenewLease) -> Result<LogState> {
         self.group(request.group)?;
         // Does not wait for the disk, so the position is left out.
-        if !self.0.promise(request.epoch) {
+        if !self.0.promise(request.epoch, request.from) {
             return self.refuse(request.epoch);
         }
         Ok(self.state(true, (0, 0)))
@@ -450,7 +470,7 @@ impl<A: Arbiter, N: ReplicaNetwork> MetaReplicaService for Service<A, N> {
 
     async fn install_snapshot(&self, request: InstallSnapshot) -> Result<LogState> {
         self.group(request.group)?;
-        if !self.0.promise(request.epoch) {
+        if !self.0.promise(request.epoch, request.from) {
             return self.refuse(request.epoch);
         }
         self.follow(Some(request.epoch), move |follower| {
@@ -466,6 +486,13 @@ impl<A: Arbiter, N: ReplicaNetwork> MetaReplicaService for Service<A, N> {
         .await
     }
 
+    async fn read_index(&self, request: ReadIndex) -> Result<ConfirmedIndex> {
+        self.group(request.group)?;
+        let kv = self.0.leading.borrow().clone().ok_or_else(changing)?;
+        let (position, epoch) = kv.log.as_ref().expect("replicated").index().await?;
+        Ok(ConfirmedIndex { position, epoch })
+    }
+
     async fn probe_log(&self, request: ProbeLog) -> Result<LogState> {
         self.group(request.group)?;
         self.follow(None, |_| Ok(true)).await
@@ -478,7 +505,7 @@ impl<A, N> Inner<A, N> {
     }
 
     /// Accept this primary, and promise not to replace it for a while.
-    fn promise(&self, epoch: u64) -> bool {
+    fn promise(&self, epoch: u64, from: NodeId) -> bool {
         let mut term = self.term();
         if epoch < term.epoch || (epoch == term.epoch && term.ended) {
             return false;
@@ -487,8 +514,22 @@ impl<A, N> Inner<A, N> {
             term.epoch = epoch;
             term.ended = false;
         }
+        term.primary = Some(from);
         term.granted = Instant::now();
         true
+    }
+
+    /// Offer the copy for reads if it is not the one offered already.
+    fn publish(&self, follower: &Follower) {
+        let reader = follower.reader();
+        self.following.send_if_modified(|current| {
+            let same = |old: &PartitionedKv| Arc::ptr_eq(&old.tables, &reader.tables);
+            let new = !current.as_ref().is_some_and(same);
+            if new {
+                *current = Some(reader);
+            }
+            new
+        });
     }
 
     fn obeys(&self, epoch: u64) -> bool {
@@ -517,6 +558,34 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
             .await
             .map_err(|_| ThreeFsError::new(StatusCode::TimedOut, "a replica did not answer"))??;
         R::decode_response(1, &reply)
+    }
+
+    /// Ask the primary for whoever reads from this copy.
+    async fn answer_reads(self: Arc<Self>) {
+        let mut following = self.following.subscribe();
+        loop {
+            let copy = following.borrow_and_update().clone();
+            let backup = copy.and_then(|copy| copy.backup);
+            let work = async {
+                if let Some(backup) = backup {
+                    backup.answer(|| self.ask_index()).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = work => {}
+                changed = following.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+        }
+    }
+
+    async fn ask_index(&self) -> Result<(u64, u64)> {
+        let primary = self.term().primary.ok_or_else(changing)?;
+        let group = self.options.group;
+        let index = self.call(primary, &ReadIndex { group }).await?;
+        Ok((index.position, index.epoch))
     }
 
     fn others(&self) -> impl Iterator<Item = NodeId> {
@@ -670,9 +739,9 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
                 let Role::Following(follower) = std::mem::replace(&mut *role, Role::Closed) else {
                     return Err(invalid("not a backup"));
                 };
+                inner.following.send_replace(None);
                 let kv = follower.lead(epoch, quorum)?;
-                // An empty record, so that later epochs know there was one.
-                kv.log.as_ref().expect("replicated").append(&[0; 4])?;
+                kv.log.as_ref().expect("replicated").begin_epoch()?;
                 *role = Role::Leading(kv.clone());
                 Ok(kv)
             })
@@ -706,6 +775,7 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
             let mut role = inner.role.lock().expect("role lock");
             *role = Role::Closed;
             let follower = open(&inner.root, &inner.options)?;
+            inner.publish(&follower);
             *role = Role::Following(Box::new(follower));
             // Forget nothing: the promise starts again as after a restart.
             inner.term().granted = Instant::now();

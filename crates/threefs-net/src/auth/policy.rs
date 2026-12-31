@@ -60,7 +60,8 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
             ShipLog::METHOD_ID
             | RenewLease::METHOD_ID
             | InstallSnapshot::METHOD_ID
-            | ProbeLog::METHOD_ID => &[Meta],
+            | ProbeLog::METHOD_ID
+            | ReadIndex::METHOD_ID => &[Meta],
             _ => &[],
         },
         ServiceId::Storage => match method {
@@ -160,7 +161,7 @@ mod tests {
             reach(Storage),
             [vec![3, 4, 5, 34, 39, 46], none(), peers, none(), none()]
         );
-        let replicas = [&files[..], &[101, 102, 103, 104]].concat();
+        let replicas = [&files[..], &[101, 102, 103, 104, 105]].concat();
         assert_eq!(
             reach(Meta),
             [

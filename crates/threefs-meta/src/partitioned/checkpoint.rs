@@ -189,6 +189,10 @@ pub(super) fn load(root: &Path, store: u64, tables: &Tables) -> Result<Loaded> {
     if next()? != count.to_le_bytes()[..] {
         return Err(corrupt(&path, bytes));
     }
+    // A key can be missing because of a removal that is not confirmed yet.
+    for partition in 0..tables.partitions.len() {
+        tables.write(partition).removed = position;
+    }
     Ok(Loaded {
         position,
         epoch,

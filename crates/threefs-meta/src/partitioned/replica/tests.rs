@@ -118,6 +118,8 @@ struct Group {
     nodes: Vec<NodeId>,
     net: Arc<Net>,
     register: LocalArbiter,
+    /// Transactions that a backup answered.
+    backup_reads: AtomicU32,
     directories: HashMap<NodeId, Directory>,
     members: Mutex<HashMap<NodeId, Arc<Member>>>,
     checkpoint_bytes: u64,
@@ -142,6 +144,7 @@ impl Group {
                 random: Mutex::new(Random(seed)),
             }),
             register: LocalArbiter::new(NodeId(1)),
+            backup_reads: AtomicU32::new(0),
             directories: nodes.iter().map(|&n| (n, Directory::new())).collect(),
             members: Mutex::default(),
             nodes,
@@ -203,6 +206,13 @@ impl Group {
             .iter()
             .filter_map(|(id, member)| Some((*id, member.leading().borrow().clone()?)))
             .collect()
+    }
+
+    /// Copies that only answer reads.
+    fn backups(&self) -> Vec<PartitionedKv> {
+        let members = self.members.lock().unwrap();
+        let copies = members.values().map(|m| m.following().borrow().clone());
+        copies.flatten().collect()
     }
 
     /// Wait until every node is in the view, and all have the same data.
@@ -377,6 +387,43 @@ async fn a_backup_with_an_empty_disk_does_not_count() {
     assert_eq!(group.settle().await.len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backups_answer_reads_with_the_latest_commit() {
+    let group = Group::new(3, 5, 1 << 30);
+    for node in group.nodes.clone() {
+        group.start(node).await;
+    }
+    group.settle().await;
+    let (primary, kv) = group.primary().await;
+    let backups = group.backups();
+    assert_eq!(backups.len(), 2);
+    for round in 0..200_u8 {
+        put(&kv, b"key", &[round]).await.unwrap();
+        for backup in &backups {
+            let value = get(backup, b"key").await.unwrap().unwrap();
+            assert_eq!(value[..], [round]);
+        }
+    }
+    let error = put(&backups[0], b"key", b"no").await.unwrap_err();
+    assert_eq!(error.code(), StatusCode::Unavailable);
+    assert_eq!(get(&kv, b"key").await.unwrap().unwrap()[..], [199]);
+
+    // Without a primary there is no answer, not an old one.
+    let others: Vec<_> = group
+        .nodes
+        .iter()
+        .copied()
+        .filter(|n| *n != primary)
+        .collect();
+    {
+        let mut blocked = group.net.blocked.lock().unwrap();
+        for other in others {
+            blocked.extend([(primary, other), (other, primary)]);
+        }
+    }
+    assert!(get(&backups[0], b"key").await.is_err());
+}
+
 /// The managers were set up anew, but the copies come from before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forgotten_view_stops_the_copies() {
@@ -413,12 +460,18 @@ async fn client(
     let mut random = Random(seed);
     let mut done = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let stores = group.stores();
+        let mut stores: Vec<_> = group.stores().into_iter().map(|(_, kv)| kv).collect();
+        // Half of the clients turn to any copy, also for reads after writes.
+        let primaries = stores.len();
+        if seed.is_multiple_of(2) {
+            stores.extend(group.backups());
+        }
         if stores.is_empty() {
             sleep(Duration::from_millis(2)).await;
             continue;
         }
-        let (_, kv) = &stores[random.below(stores.len() as u64) as usize];
+        let at = random.below(stores.len() as u64) as usize;
+        let (kv, primary) = (&stores[at], at < primaries);
         let id = serial.fetch_add(1, Ordering::SeqCst) as u32;
         let mut attempt = Attempt {
             reads: Vec::new(),
@@ -436,7 +489,7 @@ async fn client(
         for key in keys {
             let mut writers = list(txn.get(&[key]).await.unwrap());
             attempt.reads.push((key, writers.clone()));
-            if random.below(3) == 0 {
+            if primary && random.below(3) == 0 {
                 writers.push(id);
                 let bytes: Vec<u8> = writers.iter().flat_map(|w| w.to_be_bytes()).collect();
                 txn.set(&[key], bytes.into()).unwrap();
@@ -445,6 +498,9 @@ async fn client(
         }
         match txn.commit().await {
             Ok(()) => {
+                if !primary {
+                    group.backup_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 attempt.ended = Some(clock.fetch_add(1, Ordering::SeqCst));
                 done.push((id, attempt));
             }
@@ -528,6 +584,8 @@ async fn torture(seed: u64, rounds: u32) -> (usize, usize, u64) {
     }
     let last = lists_of(group.settle().await);
     verify(&history, &last);
+    let reads = group.backup_reads.load(Ordering::Relaxed);
+    assert!(reads > 20, "backups answered only {reads} transactions");
     let known = history.values().filter(|a| a.ended.is_some()).count();
     let epoch = group.register.view().await.unwrap().epoch;
     (known, history.len() - known, epoch)

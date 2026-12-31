@@ -68,6 +68,23 @@ quarter of each other.
 
 The default lease is 1.5 s, so a failover takes about 2 to 3 s.
 
+### Reads from backups
+
+A backup answers any request that changes nothing: `stat`, listings, path
+resolution and opening a file to read. It asks the primary how far the log is
+confirmed, checks that its own log is the same up to there, and reads its own
+tables. If it saw something newer, it asks again before it answers. A read
+therefore includes every change that anyone was told about before it began, as on
+the primary. One question covers all reads that arrived before it was sent.
+
+A backup needs the primary for this. Without one it refuses to answer. Changes
+that arrive at a backup fail with `Unavailable` and have no effect.
+
+Changes still go through one primary. Several primaries, each with a part of the
+directories, would need a commit protocol across groups for every rename and
+link between them, and for each new directory placed elsewhere. Reads are the
+larger part of most file system loads, so spreading them came first.
+
 The [replicated managers](MANAGEMENT.md) keep the view of a cluster's metadata
 servers. `threefs meta format` records the first primary, once, and `threefs meta
 run` starts each server. A change of the view takes a majority of the managers.
@@ -85,6 +102,7 @@ epochs could make different histories look the same.
 | Strict serializability with 1, 8 and 256 partitions | Concurrent list-append transactions. A checker rebuilds the dependency graph with real-time order and rejects any cycle |
 | The same across power loss | 12 seeds with 6 crashes each. A crash loses the sync, keeps random pages of the last batch, or keeps a prefix |
 | The same across failovers | Three replicas and six clients that also use replaced primaries. Random crashes, one-way partitions, lost and late messages, late or unanswered view changes, and torn log writes. At the end all copies must be equal. In 144 more fault schedules none of these checks failed |
+| Reads from backups | Half of the clients in the failover test also read from backups. Leaving out the question before a read, or the wait after it, makes the checker fail. A unit test covers logs that differ |
 | An isolated primary stops in time | It fails reads before another replica serves |
 | A lost disk is noticed | A backup that returns empty never becomes primary |
 | A forgotten view is noticed | Copies refuse a record that is older than their own log |
@@ -216,6 +234,28 @@ This is not a comparison with FoundationDB or with DeepSeek's service, which
 were not run. `nobarrier` and a virtual disk also make a sync cheaper than on
 many real drives. A slower sync favours neither variant at low concurrency.
 
+## Reads with backups
+
+`meta_reads DIR 2 64 1500 5` runs each server on one processor of its own, and
+all clients on the other two, over loopback TCP. Medians of five rounds, or of
+three with three copies, in requests per second.
+
+| Load, 64 clients | Primary only | Two servers | Gain |
+| --- | --- | --- | --- |
+| `stat` | 92,600 | 149,400 | 1.6x |
+| List 100 names with attributes | 9,100 | 14,600 | 1.6x |
+| `stat` while 16 clients create files | 62,500 | 95,800 | 1.5x |
+| List while 16 clients create files | 8,700 | 13,000 | 1.5x |
+
+With three copies, listing went from 9,300 to 18,600 with all three servers,
+2.0x. `stat` could not show a gain from the third, because a single processor
+was left for all clients.
+
+A lone reader is slower on a backup, which waits for one more round trip. With
+two clients, one at each server, the rate was 27,200 instead of 40,000. Clients
+do best with the primary until it is busy. These runs share one machine, so a
+real network changes the numbers.
+
 ## Limits
 
 - All servers have run on one machine only. Nothing here is tested across hosts.
@@ -223,7 +263,8 @@ many real drives. A slower sync favours neither variant at low concurrency.
   of them with the new list.
 - A server takes at most 4096 connections. More clients than that could also keep
   the other servers from reaching it.
-- One primary serves all metadata. More servers add safety, not speed.
+- One primary makes all changes. More servers add safety and faster reads, not
+  faster changes. `RemoteMeta` does not send reads to backups yet.
 - All metadata has to fit in memory. A file with a short name takes
   about 550 bytes, so 64 GiB hold roughly 120 million files.
 - `threefs meta run` places new files by the cluster's current chain table. It

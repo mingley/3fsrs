@@ -114,3 +114,16 @@ fn requests_round_trip_with_optional_fields() {
     let bad_tag = MessagePacket::request(ServiceId::Meta, 14, 1, Bytes::from_static(&[9]));
     assert!(SetAttributes::decode_request(&bad_tag).is_err());
 }
+
+#[test]
+fn a_question_about_the_confirmed_log_round_trips() {
+    let request = ReadIndex { group: 1 };
+    let packet = request.encode_request(7).unwrap();
+    assert_eq!(ReadIndex::decode_request(&packet).unwrap(), request);
+    let index = ConfirmedIndex {
+        position: u64::MAX,
+        epoch: 3,
+    };
+    let reply = ReadIndex::encode_response(&packet, Ok(index.clone())).unwrap();
+    assert_eq!(ReadIndex::decode_response(7, &reply).unwrap(), index);
+}
