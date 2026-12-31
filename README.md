@@ -28,6 +28,7 @@ Run `threefs status` for per-crate progress and see the
 | [Repair scans](docs/REPAIR_EXPERIMENT.md), [dirty reads](docs/DIRTY_READ_EXPERIMENT.md) and [scrubs](docs/SCRUB_EXPERIMENT.md) | Local experiments, pinned inputs, controls and raw measurements |
 | [Read design](docs/READ_DESIGN.md), [read measurements](docs/READ_EXPERIMENT.md) and [checksums](docs/CRC_EXPERIMENT.md) | Range consistency, admission, upstream design and local performance controls |
 | [Write experiment](docs/WRITE_EXPERIMENT.md) | Compare coordinator writes, peer forwarding and compact overwrite replies over loopback TCP |
+| [Engine comparison](docs/ENGINE_COMPARISON.md) | The chunk engine against the pinned DeepSeek engine on one machine, with limits |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
 | [Evidence and test contract](docs/EVIDENCE.md) | Upstream test-suite mapping, deterministic simulation invariants, and benchmark rules |
 | [Cloud handoff](docs/CLOUD_HANDOFF.md) | Status, command reference and remaining work |

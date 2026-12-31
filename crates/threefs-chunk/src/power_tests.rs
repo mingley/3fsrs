@@ -409,3 +409,48 @@ fn a_failed_truncation_sync_is_not_hidden_from_writers() {
     let error = db.sync_data().unwrap_err();
     assert_eq!(error.code(), StatusCode::Unavailable);
 }
+
+#[test]
+fn the_log_never_has_two_unsynced_pages() {
+    let scratch = Scratch::new("pages");
+    let trace = Arc::new(Trace::default());
+    let mut wal = crate::wal::Wal::open(&scratch.0, 64, 3, |_| Ok(())).unwrap();
+    let mut end = crate::wal::FILE_HEADER as u64;
+    wal.trace = Some(trace.clone());
+    let records = |count: usize, len: usize| -> Vec<_> {
+        (0..count)
+            .map(|n| crate::wal::Record::Remove(ChunkId::new(vec![n as u8 + 1; len])))
+            .collect()
+    };
+    // Many small records, then single records wider than a page.
+    for batch in [records(1, 8), records(200, 30), records(3, 9000)] {
+        wal.append(&batch).unwrap();
+    }
+    drop(wal);
+    let mut writes = 0;
+    let mut unsynced = false;
+    for event in trace.events.lock().unwrap().iter() {
+        match event.op {
+            Op::LogWrite(next) => {
+                assert!(!unsynced, "wrote past an unsynced page");
+                assert!(end < next && end / 4096 == (next - 1) / 4096);
+                end = next;
+                unsynced = true;
+                writes += 1;
+            }
+            Op::LogSync(synced) => {
+                assert_eq!(synced, end);
+                unsynced = false;
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(!unsynced && writes > 9);
+    let mut replayed = 0;
+    crate::wal::Wal::open(&scratch.0, 64, 3, |_| {
+        replayed += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(replayed, 204);
+}

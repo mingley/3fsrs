@@ -41,6 +41,11 @@ impl Store for Local {
 
 fn main() -> Result<(), Error> {
     let args = Args::parse()?;
+    if args.direct_reads {
+        // Checked after the shared parser has created the directory.
+        Args::cleanup(&args.root)?;
+        return Err("this engine only has buffered reads".into());
+    }
     // Room for the live set, plus one replacement in flight per thread.
     let slots = args.threads * (args.keys + 2);
     let config = EngineConfig {

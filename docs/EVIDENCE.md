@@ -91,6 +91,16 @@ and warm buffered read. Each replacement forces one move back into the first
 group. The workload verifies bytes and versions after each move and after
 reopen. Timing includes sync calls on writes and CRC checks on reads.
 
+`power_tests.rs` records every write and sync of a concurrent workload and
+rebuilds disk states that a power cut could leave, with unsynced writes lost,
+torn or complete. It is a model. It assumes that a 4 KiB log page persists as a
+unit apart from a zeroed tail. Set `THREEFS_POWER_RUNS` for more seeds. A
+zeroed tail on the log is treated as an unfinished append, so damage that
+zeroes the last acknowledged records would also be trimmed.
+
+The [engine comparison](ENGINE_COMPARISON.md) runs one durable workload on this
+engine and on the pinned upstream engine in separate processes.
+
 ### Management
 
 `cargo test --locked -p threefs-mgmtd --all-targets` tests single-winner

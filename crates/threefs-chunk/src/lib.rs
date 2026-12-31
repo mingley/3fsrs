@@ -387,7 +387,7 @@ impl ChunkEngine {
     }
 
     /// Reject new work once a sync has failed. Neither the log tail nor the
-    /// page cache can be trusted again until recovery rereads both files.
+    /// page cache can be trusted again. Reopening rereads both files.
     fn ensure_healthy(&self) -> Result<()> {
         if self.failed.load(Ordering::Acquire) {
             return Err(ThreeFsError::new(

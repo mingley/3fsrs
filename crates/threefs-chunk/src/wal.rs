@@ -1,7 +1,6 @@
 //! One record per metadata transaction. Concurrent transactions share a write
 //! and a sync. A torn batch recovers as a prefix of its records, none of which
-//! were acknowledged. The file is never extended ahead of its records, so the
-//! filesystem's ordering of data before a new length keeps lost suffixes short.
+//! were acknowledged. At most one page is ever unsynced.
 //! All integers are little endian. The file header binds the slot geometry.
 //! Each record carries its own byte offset and two CRC32Cs. The fixed header's
 //! CRC protects the key length, operation and body CRC, so a damaged length
@@ -15,6 +14,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -26,6 +26,7 @@ const MAGIC: &[u8; 8] = b"3FSWAL\0\x01";
 pub(crate) const FILE_HEADER: usize = 20; // magic/version, slot size, group count, CRC
 const RECORD_HEADER: usize = 19; // offset, op, ID length, body CRC, header CRC
 const SECTOR: u64 = 512; // smallest unit that a power cut can lose
+const PAGE: u64 = 4096; // assumed to persist or vanish as a unit, up to a torn tail
 const META_LEN: usize = 17; // chunk version, group, slot, length, data CRC
 
 const MAX_RECORD: u64 = (RECORD_HEADER + u16::MAX as usize + META_LEN) as u64;
@@ -302,8 +303,13 @@ impl Wal {
         Ok(())
     }
 
-    /// Append every record in order, then sync once. An error leaves the
-    /// outcome of the entire batch unknown until the log is replayed.
+    /// Append every record in order. An error leaves the outcome of the entire
+    /// batch unknown until the log is replayed.
+    ///
+    /// Sync before crossing into another page. Otherwise a power cut could
+    /// keep a later page and lose an earlier one. Recovery cannot tell such a
+    /// hole from damage to acknowledged records. A page holds dozens of
+    /// typical records, so most batches still need one sync.
     pub(crate) fn append<'a>(
         &mut self,
         records: impl IntoIterator<Item = &'a Record>,
@@ -314,17 +320,32 @@ impl Wal {
             record.encode(self.offset + self.frame.len() as u64, &mut self.frame)?;
         }
         self.poisoned = true;
-        #[cfg(not(test))]
-        self.file.write_all(&self.frame)?;
+        let mut written = 0;
+        while written < self.frame.len() {
+            let begin = self.offset + written as u64;
+            let room = (PAGE - begin % PAGE) as usize;
+            let end = self.frame.len().min(written + room);
+            self.persist(written..end)?;
+            written = end;
+        }
+        self.offset += self.frame.len() as u64;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    fn persist(&mut self, part: Range<usize>) -> Result<()> {
         #[cfg(test)]
-        let end = self.offset + self.frame.len() as u64;
+        let end = self.offset + part.end as u64;
         #[cfg(test)]
         let started = self.trace.as_ref().map(|t| t.log_write(end));
+        #[cfg(not(test))]
+        self.file.write_all(&self.frame[part])?;
         #[cfg(test)]
         {
-            self.file.write_all(&self.frame[..RECORD_HEADER])?;
+            let split = part.start + part.len().min(RECORD_HEADER);
+            self.file.write_all(&self.frame[part.start..split])?;
             crate::crash_tests::cut("wal_partial");
-            self.file.write_all(&self.frame[RECORD_HEADER..])?;
+            self.file.write_all(&self.frame[split..part.end])?;
             crate::crash_tests::cut("wal_written");
         }
         #[cfg(test)]
@@ -339,8 +360,6 @@ impl Wal {
         if let (Some(trace), Some(begin)) = (&self.trace, started) {
             trace.push(begin, crate::power_tests::Op::LogSync(end));
         }
-        self.offset += self.frame.len() as u64;
-        self.poisoned = false;
         Ok(())
     }
 
