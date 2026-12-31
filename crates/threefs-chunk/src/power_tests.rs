@@ -706,3 +706,53 @@ fn a_failed_flush_fences_the_engine_and_keeps_replaced_versions() {
     }
     assert_eq!(db.used_slots(), 2);
 }
+
+/// Both records of a restoration are written on their own, so a crash can also
+/// leave the committed version damaged. Doing it again then helps.
+#[test]
+fn a_damaged_version_is_committed_from_a_copy_of_its_bytes() {
+    let scratch = Scratch::new("restore");
+    let (live, dead) = (scratch.0.join("live"), scratch.0.join("dead"));
+    let mut db = ChunkEngine::open_with_config(&live, CONFIG).unwrap();
+    db.put(id(0), ChunkVer(1), &value(0, 1)).unwrap();
+    db.stage(id(0), ChunkVer(2), &value(0, 2)).unwrap();
+    drop(db);
+    db = ChunkEngine::open_with_config(&live, CONFIG).unwrap();
+    let staged = db.pending(&id(0)).unwrap();
+    let file = &db.storage.file;
+    file.write_all_at(b"rot", staged.offset).unwrap();
+    let refused = [
+        db.commit(&id(0), ChunkVer(2)).map(drop),
+        db.commit_from(&id(0), ChunkVer(2), &value(0, 3)).map(drop),
+        db.commit_from(&id(0), ChunkVer(1), &value(0, 1)).map(drop),
+    ];
+    assert_eq!(
+        refused.map(|result| result.unwrap_err().code()),
+        [
+            StatusCode::ChecksumMismatch,
+            StatusCode::ChecksumMismatch,
+            StatusCode::VersionMismatch
+        ]
+    );
+    assert_eq!(db.used_slots(), 2);
+    let begin = fs::read(live.join(LOG)).unwrap().len();
+    db.commit_from(&id(0), ChunkVer(2), &value(0, 2)).unwrap();
+    assert_eq!(versions(&db, 0), (Some(2), None));
+    drop(staged);
+    assert_eq!(db.used_slots(), 1);
+    // Cut the log after every byte of the two records.
+    copy(&live, &dead);
+    let log = fs::read(live.join(LOG)).unwrap();
+    for end in begin..=log.len() {
+        fs::write(dead.join(LOG), &log[..end]).unwrap();
+        let db = ChunkEngine::open_with_config(&dead, CONFIG).unwrap();
+        db.commit_from(&id(0), ChunkVer(2), &value(0, 2)).unwrap();
+        assert_eq!(versions(&db, 0), (Some(2), None), "cut at {end}");
+        // Repeating it changes nothing.
+        let before = db.log_stats().bytes;
+        db.commit_from(&id(0), ChunkVer(2), &value(0, 2)).unwrap();
+        assert_eq!(db.log_stats().bytes, before);
+        drop(db);
+        fs::copy(live.join("extents.bin"), dead.join("extents.bin")).unwrap();
+    }
+}

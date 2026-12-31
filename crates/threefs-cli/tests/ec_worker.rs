@@ -263,6 +263,9 @@ async fn the_daemon_converts_and_refills_a_replaced_server() -> Result<()> {
     let options = ["--cold-after=1", "--convert-every=1", "--maintain-every=1"];
     let run = [&["ec-worker", "run", managers.as_str()], &options[..]].concat();
     let _worker = Process::start(&run, "running");
+    // A server gives up replaced copies with its next write, or once its disk
+    // was idle for two looks.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     put(KEYS).await;
     eventually("the daemon converts a new key", async || {
         whole(&store, KEYS).await

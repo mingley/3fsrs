@@ -396,6 +396,8 @@ impl<M: Membership> Node<M> {
             if target.health.failure().is_some() {
                 self.isolate(host);
                 lost.push(host.id);
+            } else {
+                target.flush_if_idle();
             }
         }
         let routing = self.routing.lock().unwrap().clone();

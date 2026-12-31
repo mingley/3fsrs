@@ -5,7 +5,10 @@
 mod cluster;
 
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+
+use std::time::Duration;
 
 use cluster::*;
 use threefs_chunk::{ChunkEngine, EngineConfig};
@@ -209,5 +212,122 @@ async fn servers_recover_acknowledged_writes_from_any_mix_of_lost_commits() -> R
         assert_eq!(c.write(1, "k", 3, "six").await?, 3);
         c.check("k", Some("six")).await;
     }
+    Ok(())
+}
+
+/// The tail keeps an image whose copies in front of it have rotted.
+#[tokio::test]
+async fn a_local_chain_takes_damaged_writes_from_the_tail() -> Result<()> {
+    let root = scratch("deferred-damaged");
+    let _scratch = Scratch(root.clone());
+    let chain = LocalChain::open(&root).await?;
+    put(&chain, "k", 1, "one").await?;
+    drop(chain);
+    for dir in &dirs(&root)[..2] {
+        assert_eq!(lose_commits(dir, 0), 1);
+        // The only chunk is in the first slot.
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.join("extents.bin"))?;
+        file.write_all_at(b"rot", 0)?;
+    }
+    let chain = LocalChain::open(&root).await?;
+    for node in 1..=3 {
+        let value = chain.chain().read(NodeId(node), &ChunkId::new("k")).await?;
+        assert_eq!(value.as_deref(), Some(&b"one"[..]));
+    }
+    assert_eq!(chain.chain().verify().await?, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_disk_writes_its_commits() -> Result<()> {
+    let c = Cluster::new("deferred-idle", 3).await?;
+    c.write(1, "k", 1, "one").await?;
+    let logs = [1, 2, 3].map(|node| c.path(node).join("metadata.wal"));
+    let read = || logs.each_ref().map(|log| fs::read(log).unwrap());
+    let before = read();
+    let changed = || {
+        let now = read();
+        [0, 1, 2].map(|n| before[n] != now[n])
+    };
+    // The first look only notes how long the log is.
+    for server in c.servers.values() {
+        server.check_disks().await?;
+    }
+    assert_eq!(changed(), [false; 3]);
+    for _ in 0..1000 {
+        for server in c.servers.values() {
+            server.check_disks().await?;
+        }
+        if changed() == [true, true, false] {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("still {:?}", changed());
+}
+
+/// Replica 2 is the last one that serves and feeds replica 3, but still has a
+/// write from the previous chain version that the head must finish. Until then
+/// it takes new writes without answering for keys in progress. Its commits may
+/// be deferred, although they make these writes visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_feeding_replica_keeps_writes_from_before_it_settled() -> Result<()> {
+    let mut c = Cluster::new("deferred-feeding", 3).await?;
+    c.write(1, "k", 1, "one").await?;
+    c.kill(3);
+    // Leaves an intent at both, for the next chain versions to finish.
+    assert!(c.write(1, "k", 2, "two").await.is_err());
+    c.expire().await;
+    c.start(3).await?;
+    // Let replica 3 rejoin while the others only hear about it.
+    while c.route().syncing().is_none() {
+        for server in c.servers.values() {
+            let _ = server.heartbeat().await;
+        }
+        let _ = c.servers[&3].advance().await;
+    }
+    for server in c.servers.values() {
+        server.heartbeat().await?;
+    }
+    // Nobody can join before the others know the version.
+    let _ = c.servers[&1].advance().await;
+    let waits = c.servers[&2].advance().await.unwrap_err();
+    assert!(waits.message().contains("waiting for the head"), "{waits}");
+    c.servers[&3].advance().await?;
+    c.servers[&1].advance().await?;
+    assert!(c.servers[&1].status()[0].writes);
+
+    assert_eq!(c.write(1, "k", 3, "six").await?, 3);
+    assert_eq!(c.write(1, "l", 1, "new").await?, 1);
+    for (key, value) in [("k", "six"), ("l", "new")] {
+        assert_eq!(c.read(2, key).await?.as_deref(), Some(value));
+    }
+    c.kill(2);
+    c.close(2).await;
+    {
+        let engine = ChunkEngine::open_with_config(&c.path(2), LAYOUT)?;
+        let pending = engine.handle_uncommitted_chunks(&[]);
+        assert_eq!(pending.len(), 1, "only the last commit was deferred");
+        assert_eq!(pending[0].id, ChunkId::new("l"));
+    }
+    c.start(2).await?;
+    // No read may miss what an earlier one has seen.
+    for _ in 0..50 {
+        let _ = c.servers[&2].heartbeat().await;
+        let _ = c.servers[&2].advance().await;
+        for node in [1, 2] {
+            for (key, value) in [("k", "six"), ("l", "new")] {
+                if let Ok(seen) = c.read(node, key).await {
+                    assert_eq!(seen.as_deref(), Some(value), "{key} at {node}");
+                }
+            }
+        }
+    }
+    c.settle().await;
+    assert_eq!(c.serving().len(), 3);
+    c.check("k", Some("six")).await;
+    c.check("l", Some("new")).await;
     Ok(())
 }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use threefs_chunk::{ChunkEngine, EngineConfig};
+use threefs_chunk::EngineConfig;
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, LocalTargetState, NodeId,
     PublicTargetState, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError,
@@ -354,6 +354,22 @@ impl Cluster {
         Ok(cluster)
     }
 
+    /// Wait until a killed server has let go of its disk, and take back what
+    /// closing it has written.
+    pub async fn close(&self, node: u32) {
+        let Ok(keep) = fs::read_to_string(self.killed(node)) else {
+            return;
+        };
+        // A test may have replaced the disk since.
+        if let Ok(extents) = fs::File::open(self.path(node).join("extents.bin")) {
+            while extents.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            lose_commits(&self.path(node), keep.parse().unwrap());
+        }
+        fs::remove_file(self.killed(node)).unwrap();
+    }
+
     /// Notes how long the log was when the server was killed.
     fn killed(&self, node: u32) -> PathBuf {
         self.root.join(format!("killed-{node}"))
@@ -383,16 +399,7 @@ impl Cluster {
 
     pub async fn start_with(&mut self, config: StorageConfig) -> Result<()> {
         let node = config.node.get();
-        if let Ok(keep) = fs::read_to_string(self.killed(node)) {
-            fs::remove_file(self.killed(node))?;
-            while let Err(error) = ChunkEngine::open_with_config(&self.path(node), LAYOUT) {
-                if error.message() != "engine already open" {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            lose_commits(&self.path(node), keep.parse().unwrap());
-        }
+        self.close(node).await;
         for attempt in 0.. {
             let started = StorageServer::start(
                 config.clone(),

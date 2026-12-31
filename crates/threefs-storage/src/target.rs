@@ -201,6 +201,9 @@ pub(crate) struct Target {
     path: PathBuf,
     /// The file system of the data. Other targets may share it.
     pub device: u64,
+    /// Log length when someone last looked for commits to write, and whether
+    /// that is happening now.
+    idle: Mutex<(u64, bool)>,
     /// Held while the disk is written, which may take forever.
     changing: Mutex<()>,
     /// What the disk holds. Never locked during disk access.
@@ -233,6 +236,7 @@ impl Target {
             dir: dir.to_owned(),
             path,
             device: dir.metadata()?.dev(),
+            idle: Mutex::default(),
             changing: Mutex::default(),
             record: Mutex::new(record),
         })
@@ -241,6 +245,33 @@ impl Target {
     /// Reads from the disk. `sharing` counts the targets on this file system.
     pub fn space(&self, sharing: usize) -> Result<ChainSpace> {
         space(&self.engine, &self.dir, sharing)
+    }
+
+    /// Write deferred commits if nothing else has written the log since the
+    /// last call. Called now and then, and never waits for the disk. A busy
+    /// disk writes them anyway.
+    pub fn flush_if_idle(self: &Arc<Self>) {
+        let mut idle = self.idle.lock().unwrap();
+        let (length, running) = *idle;
+        idle.0 = self.engine.log_stats().bytes;
+        if running || length != idle.0 || self.engine.deferred_commits() == 0 {
+            return;
+        }
+        idle.1 = true;
+        let target = Arc::downgrade(self);
+        let health = Arc::clone(&self.health);
+        tokio::spawn(async move {
+            let work = move || {
+                // A failure fences the engine, which the next look will find.
+                if let Some(target) = target.upgrade() {
+                    let result = target.engine.flush();
+                    target.idle.lock().unwrap().1 = false;
+                    return result;
+                }
+                Ok(())
+            };
+            health.run(work).await
+        });
     }
 
     pub fn claim(&self) -> Claim {

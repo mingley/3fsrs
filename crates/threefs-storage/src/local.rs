@@ -8,13 +8,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use threefs_chunk::{ChunkEngine, ChunkMeta, EngineConfig};
-use threefs_core::{ChainVersion, ChunkVer, NodeId, Result, StatusCode, ThreeFsError};
+use threefs_chunk::{ChunkEngine, EngineConfig};
+use threefs_core::{ChainVersion, NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::TcpMesh;
 use threefs_proto::services::ChainSpace;
 
 use crate::session::{Disks, Session};
 use crate::space::space;
+use crate::wire::Stamp;
 use crate::{Chain, LocalRoute};
 
 const PEERS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
@@ -257,20 +258,23 @@ impl LocalChain {
     }
 }
 
-type Signature = (ChunkVer, u32, u32);
-
-fn signature(meta: &ChunkMeta) -> Signature {
-    (meta.version, meta.len, meta.checksum)
-}
-
 /// Commit pending records that the tail has published. An acknowledged write
 /// can be pending after a crash, because its commit was not durable yet. The
-/// replicas in front of this one may have moved on since.
+/// replicas in front of this one may have moved on since. If the bytes here
+/// are damaged, take those of the tail.
 fn finish_published(disk: &ChunkEngine, tail: &ChunkEngine) -> Result<()> {
     for entry in disk.handle_uncommitted_chunks(&[]) {
-        let published = tail.get(&entry.id);
-        if published.is_ok_and(|chunk| signature(chunk.meta()) == signature(&entry)) {
-            disk.commit(&entry.id, entry.version)?;
+        let Ok(published) = tail.get(&entry.id) else {
+            continue;
+        };
+        if Stamp::of(published.meta()) != Stamp::of(&entry) {
+            continue;
+        }
+        match disk.commit(&entry.id, entry.version) {
+            Err(error) if error.code() == StatusCode::ChecksumMismatch => {
+                disk.commit_from(&entry.id, entry.version, &published.read()?)?;
+            }
+            result => drop(result?),
         }
     }
     Ok(())
@@ -293,7 +297,7 @@ async fn replay(disks: &Disks, route: LocalRoute, chain: &Chain<TcpMesh>) -> Res
     let mut intents = std::collections::BTreeMap::new();
     for node in route.peers {
         for entry in disks[&node].handle_uncommitted_chunks(&[]) {
-            let signature = signature(&entry);
+            let signature = Stamp::of(&entry);
             if node == route.peers[0] {
                 intents.insert(entry.id, signature);
             } else if node == route.peers[2] || intents.get(&entry.id) != Some(&signature) {

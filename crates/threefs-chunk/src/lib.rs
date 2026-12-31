@@ -639,6 +639,59 @@ impl ChunkEngine {
         Ok(staged)
     }
 
+    /// Durably commit a version whose stored bytes may be damaged. `data` are
+    /// the same bytes from elsewhere, for instance another replica that already
+    /// committed this version. Fails with `ChecksumMismatch` if they differ in
+    /// length or checksum from what was written here. Repeating it is safe, and
+    /// also restores a version that is committed already.
+    pub fn commit_from(&self, id: &ChunkId, version: ChunkVer, data: &[u8]) -> Result<Arc<Chunk>> {
+        self.ensure_healthy()?;
+        let _key = self.keys.lock(id);
+        let (old, pending) = {
+            let index = self.metadata.index.read().unwrap();
+            let pending = index.pending.get(id).cloned();
+            let staged = pending.is_some();
+            let old = pending.or_else(|| index.committed.get(id).cloned());
+            (old.ok_or_else(missing)?, staged)
+        };
+        if old.meta.version != version {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "wrong version to restore",
+            ));
+        }
+        if old.meta.len as usize != data.len() || old.meta.checksum != crc32c(data) {
+            return Err(corrupt("different data for the same chunk version"));
+        }
+        let new = match old.read() {
+            Err(error) if error.code() == StatusCode::ChecksumMismatch => {
+                let lease = self.allocate()?;
+                let new = self.storage.write(id.clone(), version, data, lease)?;
+                self.sync_data()?;
+                Some(new)
+            }
+            intact => {
+                intact?;
+                None
+            }
+        };
+        // A crash between these records leaves a damaged committed version. It
+        // still has its number, so nothing can take its place unnoticed.
+        if pending {
+            self.publish(Record::Commit(id.clone()), None)?;
+        }
+        let Some(new) = new else {
+            return Ok(old);
+        };
+        self.publish(Record::Move(new.meta.clone()), Some(new.clone()))?;
+        Ok(new)
+    }
+
+    /// Commits that a crash would still undo.
+    pub fn deferred_commits(&self) -> usize {
+        self.metadata.index.read().unwrap().deferred.len()
+    }
+
     /// The caller owns the key.
     fn committable(&self, id: &ChunkId, version: ChunkVer) -> Result<Arc<Chunk>> {
         let staged = self.metadata.index.read().unwrap().staged(id, version)?;

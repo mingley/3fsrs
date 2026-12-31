@@ -23,7 +23,7 @@ use crate::links::{Links, Onward};
 use crate::membership::{ChainRoute, Lease};
 use crate::session::{Gate, Members, serve_watched};
 use crate::target::Target;
-use crate::wire::{Reply, Request, View};
+use crate::wire::{Reply, Request, Stamp, View};
 use crate::{
     Chain, Guard, ListPage, ListQuery, Mutation, ReadRange, Replica, RequestId, Versioned,
 };
@@ -127,6 +127,15 @@ impl Transport for Port {
     }
 }
 
+/// See [`Epoch::holding`].
+pub(crate) struct Holding {
+    pub committed: Option<ChunkVer>,
+    /// The images that are not damaged.
+    pub intact: View,
+    /// Describes a damaged intent. The committed image is then left out too.
+    pub damaged_intent: Option<Stamp>,
+}
+
 pub(crate) struct Epoch {
     pub core: Arc<Core>,
     pub coordinator: Chain<Port>,
@@ -195,8 +204,8 @@ impl Epoch {
             route,
         });
         let coordinator = Chain::new(chain, version, serving, Port(Arc::clone(&core)))?;
-        let coordinator = if syncing.is_some() {
-            coordinator.with_syncing_successor()
+        let coordinator = if let Some(successor) = syncing {
+            coordinator.with_syncing_successor(successor)
         } else {
             coordinator.with_forwarding()
         };
@@ -362,21 +371,34 @@ impl Epoch {
         }
     }
 
-    /// The committed version of a key and both images. A damaged committed
-    /// image is left out.
-    pub async fn versions(&self, at: NodeId, id: &ChunkId) -> Result<(Option<ChunkVer>, View)> {
+    /// What a member holds of a key, as far as it can be read.
+    pub async fn holding(&self, at: NodeId, id: &ChunkId) -> Result<Holding> {
         let mut reply = self.ask(at, id, Request::Inspect).await;
         if matches!(&reply, Err(e) if e.code() == StatusCode::ChecksumMismatch) {
             reply = self.ask(at, id, Request::Assess).await;
         }
-        match reply? {
-            Reply::View(view) => Ok((view.committed.as_ref().map(|image| image.version), view)),
-            Reply::Damaged { version, pending } => {
-                let committed = None;
-                Ok((Some(version), View { committed, pending }))
-            }
-            _ => Err(unexpected()),
-        }
+        let none = View {
+            committed: None,
+            pending: None,
+        };
+        Ok(match reply? {
+            Reply::View(view) => Holding {
+                committed: view.committed.as_ref().map(|image| image.version),
+                intact: view,
+                damaged_intent: None,
+            },
+            Reply::Damaged { version, pending } => Holding {
+                committed: Some(version),
+                intact: View { pending, ..none },
+                damaged_intent: None,
+            },
+            Reply::DamagedIntent { committed, intent } => Holding {
+                committed,
+                intact: none,
+                damaged_intent: Some(intent),
+            },
+            _ => return Err(unexpected()),
+        })
     }
 
     async fn ask(&self, at: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {

@@ -16,7 +16,10 @@ use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
-use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_chunk::ChunkMeta;
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
+};
 use threefs_proto::{MessagePacket, RawPayload, ServiceId};
 
 use crate::{ListPage, ListQuery};
@@ -39,6 +42,7 @@ const INSPECT_WRITE: u16 = 110;
 const READ_BATCH: u16 = 111;
 const LIST: u16 = 112;
 const ASSESS: u16 = 113;
+const RESTORE: u16 = 114;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -65,6 +69,9 @@ pub enum Request {
     Scrub {
         start: Option<ChunkId>,
     },
+    /// Commit a staged version whose stored bytes are damaged. The image holds
+    /// the same bytes and has been published.
+    Restore(Image),
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
     /// Inspect after a checksum mismatch, to find out what is damaged.
@@ -81,6 +88,29 @@ pub enum Request {
 pub struct Image {
     pub version: ChunkVer,
     pub bytes: Bytes,
+}
+
+/// Identifies an image whose bytes are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub version: ChunkVer,
+    pub len: u32,
+    pub checksum: u32,
+}
+
+impl Stamp {
+    pub fn of(meta: &ChunkMeta) -> Self {
+        Self {
+            version: meta.version,
+            len: meta.len,
+            checksum: meta.checksum,
+        }
+    }
+
+    pub fn matches(&self, image: &Image) -> bool {
+        (self.version, self.len as usize) == (image.version, image.bytes.len())
+            && self.checksum == crc32c(&image.bytes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +155,11 @@ pub enum Reply {
         version: ChunkVer,
         pending: Option<Image>,
     },
+    /// The intent is damaged, whether or not the committed image is.
+    DamagedIntent {
+        committed: Option<ChunkVer>,
+        intent: Stamp,
+    },
     /// A clean, non-empty value whose entire data region will be replaced.
     /// Its original header still declares the omitted length. Never durable.
     Covered(Image),
@@ -148,7 +183,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=ASSESS).contains(&header.method_id)
+        || !(INSPECT..=RESTORE).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -312,6 +347,12 @@ impl Request {
         packet.header.method_id = INSTALL;
     }
 
+    /// Turn a stage into the restoration of the same image.
+    pub fn stage_as_restore(packet: &mut MessagePacket) {
+        debug_assert_eq!(packet.header.method_id, STAGE);
+        packet.header.method_id = RESTORE;
+    }
+
     pub fn is_read(packet: &MessagePacket) -> bool {
         matches!(packet.header.method_id, READ | READ_BATCH)
     }
@@ -357,6 +398,7 @@ impl Request {
             Self::Stage(image)
             | Self::Forward(image)
             | Self::Publish(image)
+            | Self::Restore(image)
             | Self::Install(image) => {
                 if image.bytes.len() > MAX_IMAGE || id.as_bytes().len() > MAX_KEY {
                     return Err(invalid());
@@ -403,6 +445,10 @@ impl Request {
             Self::Publish(image) => {
                 image.write(&mut out)?;
                 PUBLISH
+            }
+            Self::Restore(image) => {
+                image.write(&mut out)?;
+                RESTORE
             }
             Self::Commit(version) => {
                 out.put_u32(version.get());
@@ -464,6 +510,7 @@ impl Request {
             FORWARD => Self::Forward(Image::read(&mut input)?),
             PUBLISH => Self::Publish(Image::read(&mut input)?),
             INSTALL => Self::Install(Image::read(&mut input)?),
+            RESTORE => Self::Restore(Image::read(&mut input)?),
             COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
             SCRUB => Self::Scrub {
                 start: get_id(&mut input)?,
@@ -545,6 +592,7 @@ impl Reply {
                 | Request::Forward(_)
                 | Request::Publish(_)
                 | Request::Commit(_)
+                | Request::Restore(_)
                 | Request::Install(_),
             ) => {}
             (Self::Covered(prefix), Request::InspectWrite(_)) => {
@@ -557,6 +605,13 @@ impl Reply {
                 if let Some(image) = pending {
                     image.write(&mut out)?;
                 }
+            }
+            (Self::DamagedIntent { committed, intent }, Request::Assess) => {
+                out.put_u8(7);
+                out.put_u32(committed.map_or(0, ChunkVer::get));
+                out.put_u32(intent.version.get());
+                out.put_u32(intent.len);
+                out.put_u32(intent.checksum);
             }
             (
                 Self::View(view),
@@ -625,7 +680,7 @@ impl Reply {
                 3 => Self::Dirty(Some(ChunkVer(input.try_get_u32().map_err(|_| invalid())?))),
                 _ => return Err(invalid()),
             },
-            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT => Self::Ack,
+            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT | RESTORE => Self::Ack,
             INSPECT | INSPECT_WRITE | VERIFY | ASSESS => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
                 match mask {
@@ -644,6 +699,17 @@ impl Reply {
                         version: ChunkVer(input.try_get_u32().map_err(|_| invalid())?),
                         pending: (mask == 6).then(|| Image::read(&mut input)).transpose()?,
                     },
+                    7 if packet.header.method_id == ASSESS => {
+                        let mut word = || input.try_get_u32().map_err(|_| invalid());
+                        Self::DamagedIntent {
+                            committed: Some(ChunkVer(word()?)).filter(|v| v.get() != 0),
+                            intent: Stamp {
+                                version: ChunkVer(word()?),
+                                len: word()?,
+                                checksum: word()?,
+                            },
+                        }
+                    }
                     _ => return Err(invalid()),
                 }
             }
@@ -818,6 +884,17 @@ mod tests {
             (Request::InspectWrite(4), view.clone()),
             (Request::InspectWrite(4), Reply::Covered(image.clone())),
             (Request::Verify, view.clone()),
+            (
+                Request::Assess,
+                Reply::DamagedIntent {
+                    committed: Some(ChunkVer(4)),
+                    intent: Stamp {
+                        version: ChunkVer(5),
+                        len: 6,
+                        checksum: 7,
+                    },
+                },
+            ),
             (Request::Assess, view),
             (
                 Request::Assess,
@@ -850,6 +927,7 @@ mod tests {
                     next: Some(ChunkId::new([3])),
                 }),
             ),
+            (Request::Restore(image.clone()), Reply::Ack),
             (Request::Install(image), Reply::Ack),
             (scan, page),
             (list.clone(), Reply::Listing(rows)),

@@ -104,6 +104,22 @@ impl Disks {
         })
     }
 
+    fn restart(&mut self) -> Result<()> {
+        for node in PEERS {
+            self.net.crash(node)?;
+        }
+        self.members.clear();
+        for node in PEERS {
+            let path = self.root.join(node.get().to_string());
+            let engine = Arc::new(ChunkEngine::open_with_config(&path, CONFIG)?);
+            let replica = Replica::new(engine.clone(), ChainId(1), ChainVersion(1), node == TAIL);
+            let replica = Arc::new(replica);
+            self.members.push((engine, replica.clone()));
+            self.net.restart(node, move |msg| replica.handle(msg))?;
+        }
+        Ok(())
+    }
+
     /// Damage the image that is committed, or else the staged one.
     fn damage(&self, node: NodeId, committed: bool) {
         let (engine, replica) = &self.members[node.get() as usize - 1];
@@ -298,11 +314,13 @@ async fn an_intact_intent_survives_damage_to_everything_beneath_it() -> Result<(
 }
 
 #[tokio::test]
-async fn a_damaged_intent_at_the_head_changes_nothing() -> Result<()> {
+async fn a_damaged_intent_that_nobody_else_has_blocks_the_key() -> Result<()> {
     let d = Disks::new("intent")?;
     d.update(1, Guard::Any, write("old")).await?;
     d.interrupt(TAIL, false, 2, write("new")).await;
-    d.damage(HEAD, false);
+    for node in [HEAD, MIDDLE] {
+        d.damage(node, false);
+    }
     // Its successors may have the write, so not even a guard can replace it.
     for guard in [Guard::Any, at(1), at(2)] {
         let refused = d.update(3, guard, Mutation::Put("bad".into())).await;
@@ -314,6 +332,35 @@ async fn a_damaged_intent_at_the_head_changes_nothing() -> Result<()> {
     );
     for node in PEERS {
         d.expect(node, 1, Some("old")).await?;
+    }
+    Ok(())
+}
+
+/// After a restart, when the engine has to read the staged bytes back.
+#[tokio::test]
+async fn a_damaged_intent_is_finished_with_the_bytes_of_another_member() -> Result<()> {
+    // Published at the tail, or staged at the middle only.
+    for published in [true, false] {
+        for also_committed in [true, false] {
+            let name = format!("elsewhere{published}{also_committed}");
+            let mut d = Disks::new(&name)?;
+            d.update(1, Guard::Any, write("old")).await?;
+            d.interrupt(TAIL, published, 2, write("new")).await;
+            d.damage(HEAD, false);
+            if published {
+                d.damage(MIDDLE, false);
+            }
+            if also_committed {
+                d.damage(HEAD, true);
+            }
+            d.restart()?;
+            d.chain.recover(&key()).await?;
+            for node in PEERS {
+                d.expect(node, 2, Some("new")).await?;
+            }
+            assert_eq!(d.chain.verify().await?, 1);
+            assert_eq!(d.update(2, Guard::Any, write("new")).await?, ChunkVer(2));
+        }
     }
     Ok(())
 }
@@ -436,6 +483,124 @@ async fn a_failover_finishes_writes_on_top_of_damaged_images() -> Result<()> {
     assert_eq!(c.serving().len(), 2);
     c.check("key", Some("new")).await;
     c.start(3).await?;
+    c.settle().await;
+    assert_eq!(c.serving().len(), 3);
+    c.check("key", Some("new")).await;
+    Ok(())
+}
+
+/// Every server crashes after a write was acknowledged, so the head and the
+/// middle find it pending again. By then it has rotted on some of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acknowledged_writes_come_back_from_the_members_that_kept_them() -> Result<()> {
+    for damaged in 1..4 {
+        let mut c = Cluster::new(&format!("damage-crash{damaged}"), 3).await?;
+        c.write(1, "key", 1, "old").await?;
+        c.write(1, "key", 2, "new").await?;
+        for node in 1..=3 {
+            c.kill(node);
+        }
+        for node in 1..=2 {
+            c.close(node).await;
+            let engine = ChunkEngine::open_with_config(&c.path(node), CONFIG)?;
+            let staged = engine.pending(&key()).expect("lost commit");
+            if damaged & node != 0 {
+                rot(&c.path(node), &staged);
+            }
+        }
+        for node in 1..=3 {
+            c.start(node).await?;
+        }
+        c.settle().await;
+        assert_eq!(c.serving().len(), 3);
+        c.check("key", Some("new")).await;
+        assert_eq!(c.write(1, "key", 2, "new").await?, 2);
+        assert_eq!(c.write(1, "key", 3, "end").await?, 3);
+        c.check("key", Some("end")).await;
+    }
+    Ok(())
+}
+
+/// The middle lost its commit, and the head's committed copy is damaged. The
+/// tail proves which bytes the middle has to commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revived_write_is_checked_against_any_member_that_published_it() -> Result<()> {
+    for keep_middle in [true, false] {
+        let mut c = Cluster::new(&format!("damage-published{keep_middle}"), 3).await?;
+        c.write(1, "key", 1, "old").await?;
+        c.kill(2);
+        c.close(2).await;
+        let engine = ChunkEngine::open_with_config(&c.path(2), CONFIG)?;
+        let staged = engine.pending(&key()).expect("lost commit");
+        if !keep_middle {
+            rot(&c.path(2), &staged);
+        }
+        drop((staged, engine));
+        // This also makes the head's commit durable.
+        assert!(c.write(1, "other", 1, "old").await.is_err());
+        rot_offline(&mut c, 1).await?;
+        c.start(1).await?;
+        c.start(2).await?;
+        c.settle().await;
+        assert_eq!(code(c.read(1, "key").await), StatusCode::ChecksumMismatch);
+        for node in [2, 3] {
+            assert_eq!(c.read(node, "key").await?.as_deref(), Some("old"));
+        }
+    }
+    Ok(())
+}
+
+/// A disk that lost everything it had staged leaves the chain, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_intent_without_another_copy_keeps_the_head_out() -> Result<()> {
+    let mut c = Cluster::new("damage-alone", 3).await?;
+    c.write(1, "key", 1, "old").await?;
+    c.kill(2);
+    c.kill(3);
+    assert!(c.write(1, "key", 2, "new").await.is_err());
+    c.kill(1);
+    c.close(1).await;
+    let engine = ChunkEngine::open_with_config(&c.path(1), CONFIG)?;
+    rot(&c.path(1), &engine.pending(&key()).expect("an intent"));
+    drop(engine);
+    for node in 1..=3 {
+        c.start(node).await?;
+    }
+    for _ in 0..20 {
+        let _ = c.round().await;
+    }
+    assert!(!c.servers[&1].status()[0].writes);
+    assert_eq!(
+        code(c.write(1, "key", 3, "bad").await),
+        StatusCode::NotAdmitted
+    );
+    // Without it, the others go on from what they have.
+    c.kill(1);
+    c.expire().await;
+    c.settle().await;
+    c.check("key", Some("old")).await;
+    let head = c.serving()[0];
+    assert_eq!(c.write(head, "key", 3, "end").await?, 2);
+    Ok(())
+}
+
+/// Only the middle can read a write that never reached the tail. It must not
+/// drop it because the head cannot show the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_keeps_the_only_readable_copy_of_the_heads_intent() -> Result<()> {
+    let mut c = Cluster::new("damage-middle", 3).await?;
+    c.write(1, "key", 1, "old").await?;
+    c.kill(3);
+    assert!(c.write(1, "key", 2, "new").await.is_err());
+    c.kill(1);
+    c.kill(2);
+    c.close(1).await;
+    let engine = ChunkEngine::open_with_config(&c.path(1), CONFIG)?;
+    rot(&c.path(1), &engine.pending(&key()).expect("an intent"));
+    drop(engine);
+    for node in 1..=3 {
+        c.start(node).await?;
+    }
     c.settle().await;
     assert_eq!(c.serving().len(), 3);
     c.check("key", Some("new")).await;

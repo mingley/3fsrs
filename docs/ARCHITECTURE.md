@@ -225,9 +225,10 @@ everything that builds on the commit follows it in the log. A crash before then
 leaves the version pending over the intact previous one. The engine therefore
 keeps the replaced extent until the record is durable. At most 64 commits wait.
 One more is written at once with all others. `flush`, compaction and closing
-write them too, as does an allocation that finds no free slot. Nothing writes
-them on an idle engine. A failed log write fences the engine as always and
-leaves both extents in place.
+write them too, as does an allocation that finds no free slot. The engine has
+no timer. A storage server flushes a disk whose log has not grown between two
+looks, which are at most half a second apart. A failed log write fences the
+engine as always and leaves both extents in place.
 
 Both indexes use the same raw byte order. The repair page merge seeks each
 index once and bounds the combined row count and logical metadata bytes.
@@ -395,12 +396,19 @@ images enter the hot cache.
   absent-guarded one can take effect again, and `PreconditionFailed` no longer
   proves that a request had no effect.
 - **Head with an intent.** The intent replaces the damaged image, so only its
-  own bytes have to be intact. Recovery and the next write finish it. If the
-  intent itself is damaged, the key stays blocked, because successors may
-  already have published it. A networked head then refuses all writes. Take
-  that disk out of the chain and let it catch up from its peers. After a
-  crash, this can concern any of the last 64 acknowledged writes whose
-  commit was still deferred, not only a write in progress.
+  own bytes have to be intact. Recovery and the next write finish it. After a
+  crash an intent can also be one of the last acknowledged writes, whose commit
+  was still deferred.
+- **Damaged intent.** The engine still knows its version, length and CRC32C.
+  The head asks the other members, including one that is catching up, for an
+  image that matches, and finishes the write with it. It does not matter
+  whether that image was published, because the head had decided on it. A
+  replica whose staged bytes are damaged takes them from the forwarded image
+  once its successor has acknowledged it. It logs the commit first and then the
+  move to the new extent, so a crash in between leaves a damaged committed
+  version, never a missing one. If nobody has the bytes, the key stays blocked
+  and a networked head refuses all writes. Take that disk out of the chain and
+  let it catch up from its peers.
 - **Successor.** It checks the next version against its metadata alone, so any
   ordinary write replaces the damaged image and keeps the receipts. A replayed
   write that it already holds is compared by length and CRC32C if its bytes are

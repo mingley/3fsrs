@@ -34,13 +34,15 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
 use threefs_chunk::ChunkEngine;
-use threefs_core::{ChunkId, NodeId, PublicTargetState, Result, StatusCode, ThreeFsError};
+use threefs_core::{
+    ChunkId, ChunkVer, NodeId, PublicTargetState, Result, StatusCode, ThreeFsError,
+};
 use threefs_proto::services::{ChainEpoch, FinishSync, QueryEpoch};
 
 use crate::epoch::{Epoch, unavailable};
-use crate::replica::same_bytes;
+use crate::replica::{commit_image, same_bytes};
 use crate::value;
-use crate::wire::{Image, MAX_PAGE, Reply, Request, Summary};
+use crate::wire::{Image, MAX_PAGE, Reply, Request, Stamp, Summary};
 
 fn diverged(id: &ChunkId, reason: &str) -> ThreeFsError {
     ThreeFsError::new(
@@ -160,37 +162,51 @@ impl Epoch {
             .node;
         for meta in staged {
             let (id, version) = (meta.id, meta.version);
-            let (known, theirs) = self.versions(head, &id).await?;
-            if known > Some(version) {
+            let theirs = self.holding(head, &id).await?;
+            if theirs.committed > Some(version) {
                 return Err(diverged(&id, "head moved past a staged write"));
             }
-            let same = |image: &Image| image.version == version;
-            let finished = known == Some(version);
-            if finished && theirs.committed.is_none() {
-                // Neither proven equal nor safe to drop.
-                return Err(diverged(&id, "head's copy of a staged write is damaged"));
-            }
-            let reference = theirs
-                .pending
-                .filter(same)
-                .or(theirs.committed.filter(same));
+            let finished = theirs.committed == Some(version);
+            let reference = if !finished {
+                theirs.intact.pending.filter(|i| i.version == version)
+            } else if theirs.intact.committed.is_some() {
+                theirs.intact.committed
+            } else {
+                // The head's copy is damaged. What it committed was published.
+                Some(self.find_published(&id, version).await?)
+            };
+            let damaged_intent = theirs.damaged_intent;
             on_disk(self, move |engine| {
                 let mine = engine
                     .pending(&id)
                     .ok_or_else(|| diverged(&id, "staged write disappeared"))?;
+                let same = match &reference {
+                    Some(image) => same_bytes(&mine, image)?,
+                    None => damaged_intent == Some(Stamp::of(mine.meta())),
+                };
                 match reference {
-                    Some(image) if same_bytes(&mine, &image)? => {
-                        if finished {
-                            engine.commit(&id, version)?;
-                        }
-                        Ok(())
-                    }
-                    _ => engine.discard(&id, version),
+                    _ if !same => engine.discard(&id, version),
+                    Some(image) if finished => commit_image(engine, &id, &image),
+                    _ => Ok(()),
                 }
             })
             .await?;
         }
         Ok(())
+    }
+
+    /// Find the bytes of a version that the head committed. Published versions
+    /// are unique, so any member that committed it has the right ones.
+    async fn find_published(&self, id: &ChunkId, version: ChunkVer) -> Result<Image> {
+        let others = self.core.route.serving().map(|m| m.node);
+        for node in others.filter(|&node| node != self.core.node) {
+            let committed = self.holding(node, id).await?.intact.committed;
+            if let Some(image) = committed.filter(|image| image.version == version) {
+                return Ok(image);
+            }
+        }
+        // Neither proven equal nor safe to drop.
+        Err(diverged(id, "head's copy of a staged write is damaged"))
     }
 
     /// A write staged under an earlier version may have been visible at a tail

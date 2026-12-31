@@ -64,6 +64,7 @@ where
             })?;
     }
 
+    let mut restore = stage.clone();
     let staged = stage.header;
     ack(&staged, local(stage).await?)?;
     onward.header.trace_micros = next.transport.now_micros();
@@ -76,7 +77,15 @@ where
     let sent = onward.header;
     ack(&sent, next.transport.call(next.peer, onward).await?)?;
     let committed = commit.header;
-    ack(&committed, local(commit).await?)?;
+    match local(commit).await {
+        // The staged bytes rotted, but the successor has them and so do we.
+        Err(error) if error.code() == StatusCode::ChecksumMismatch => {
+            Request::stage_as_restore(&mut restore);
+            let restored = restore.header;
+            ack(&restored, local(restore).await?)?;
+        }
+        reply => ack(&committed, reply?)?,
+    }
     Reply::Ack.packet(&packet)
 }
 

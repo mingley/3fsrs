@@ -21,8 +21,8 @@ use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, intact, load};
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
-    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary,
-    View,
+    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Stamp,
+    Summary, View,
 };
 use crate::{
     Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
@@ -156,6 +156,18 @@ pub(crate) fn same_bytes(chunk: &Chunk, image: &Image) -> Result<bool> {
     })
 }
 
+/// Durably commit what is staged here, given the same published image. Its own
+/// bytes may be damaged.
+pub(crate) fn commit_image(engine: &ChunkEngine, id: &ChunkId, image: &Image) -> Result<()> {
+    match engine.commit(id, image.version) {
+        Err(error) if error.code() == StatusCode::ChecksumMismatch => {
+            engine.commit_from(id, image.version, &image.bytes)?;
+        }
+        result => drop(result?),
+    }
+    Ok(())
+}
+
 fn identical(chunk: &Chunk, image: &Image) -> Result<()> {
     if !same_bytes(chunk, image)? {
         return Err(ThreeFsError::new(
@@ -278,7 +290,9 @@ impl Replica {
             Request::Forward(_) => {
                 return Err(mismatch("forwarding requires a configured successor"));
             }
-            Request::Stage(_) | Request::Install(_) | Request::Commit(_) if self.tail => {
+            Request::Stage(_) | Request::Install(_) | Request::Commit(_) | Request::Restore(_)
+                if self.tail =>
+            {
                 return Err(mismatch("tail requires a publish request"));
             }
             Request::Publish(_) if !self.tail => {
@@ -292,6 +306,12 @@ impl Replica {
                 .locks
                 .run(&id, false, || self.write(&id, image, true))?,
             Request::Commit(version) => self.locks.run(&id, false, || self.commit(&id, version))?,
+            Request::Restore(image) => self.locks.run(&id, false, || {
+                value::check(&image)?;
+                self.engine
+                    .commit_from(&id, image.version, &image.bytes)
+                    .map(|_| Reply::Ack)
+            })?,
         };
         reply.packet(&packet)
     }
@@ -804,8 +824,17 @@ impl Replica {
 
     // Never uses the cache, which may still hold the bytes of either image.
     fn assess(&self, id: &ChunkId) -> Result<Reply> {
-        let pending = self.engine.pending(id).map(|c| load(&c)).transpose()?;
-        let Some(chunk) = self.committed(id)? else {
+        let staged = self.engine.pending(id);
+        let current = self.committed(id)?;
+        let pending = staged.as_ref().map(|c| intact(load(c))).transpose()?;
+        if let (Some(chunk), Some(None)) = (&staged, &pending) {
+            return Ok(Reply::DamagedIntent {
+                committed: current.map(|c| c.meta().version),
+                intent: Stamp::of(chunk.meta()),
+            });
+        }
+        let pending = pending.flatten();
+        let Some(chunk) = current else {
             return Ok(Reply::View(View {
                 committed: None,
                 pending,
@@ -834,7 +863,7 @@ impl Replica {
             }
             identical(&staged, &image)?;
             if self.tail {
-                self.engine.commit(id, image.version)?;
+                commit_image(&self.engine, id, &image)?;
             }
             return Ok(Reply::Ack);
         }

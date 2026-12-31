@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use crate::gates::KeyGates;
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
 use crate::wire::{
-    self, Image, MAX_IMAGE, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View,
+    self, Image, MAX_IMAGE, MAX_PAGE, Manifest, ReadPart, Reply, Request, Stamp, Summary, View,
 };
 use crate::{ListPage, ListQuery, ReadRange, batch};
 
@@ -31,6 +31,8 @@ pub struct Chain<T> {
     via_head: bool,
     /// The tail stages writes too, because it feeds a replica behind it.
     tail_stages: bool,
+    /// A member that catches up behind the tail. It holds recent writes.
+    syncing: Option<NodeId>,
     serial: KeyGates,
     maintenance: RwLock<()>,
     next: AtomicU64,
@@ -73,6 +75,7 @@ impl<T: Transport> Chain<T> {
             transport,
             via_head: false,
             tail_stages: false,
+            syncing: None,
             serial: KeyGates::default(),
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
@@ -89,7 +92,8 @@ impl<T: Transport> Chain<T> {
 
     /// Like [`Self::with_forwarding`], for a chain whose tail has a successor
     /// that catches up. That tail holds intents and forwards them as well.
-    pub(crate) fn with_syncing_successor(mut self) -> Self {
+    pub(crate) fn with_syncing_successor(mut self, successor: NodeId) -> Self {
+        self.syncing = Some(successor);
         self.via_head = true;
         self.tail_stages = true;
         self
@@ -163,7 +167,14 @@ impl<T: Transport> Chain<T> {
         if !predecessors.is_empty() {
             let commit = Request::Commit(version).packet(self.chain, self.epoch, id, 0)?;
             for &peer in predecessors.iter().rev() {
-                self.ack(peer, commit.clone()).await?;
+                match self.ack(peer, commit.clone()).await {
+                    Err(error) if error.code() == StatusCode::ChecksumMismatch => {
+                        let mut restore = stage.clone();
+                        Request::stage_as_restore(&mut restore);
+                        self.ack(peer, restore).await?;
+                    }
+                    result => result?,
+                }
             }
         }
         Ok(())
@@ -200,12 +211,50 @@ impl<T: Transport> Chain<T> {
     /// What the head holds. If its committed image is damaged, find out the
     /// version and whether an intent survives.
     async fn head_state(&self, id: &ChunkId, query: Request) -> Result<Reply> {
-        match self.rpc(self.peers[0], id, query).await {
+        match self.state(self.peers[0], id, query).await? {
+            Reply::DamagedIntent { committed, intent } => {
+                // As if its bytes were still here. The head decided on them,
+                // so it does not matter whether they were published.
+                let image = self.find_intact(id, intent).await?;
+                Ok(match committed {
+                    Some(version) => Reply::Damaged {
+                        version,
+                        pending: Some(image),
+                    },
+                    None => Reply::View(View {
+                        committed: None,
+                        pending: Some(image),
+                    }),
+                })
+            }
+            reply => Ok(reply),
+        }
+    }
+
+    async fn state(&self, at: NodeId, id: &ChunkId, query: Request) -> Result<Reply> {
+        match self.rpc(at, id, query).await {
             Err(error) if error.code() == StatusCode::ChecksumMismatch => {
-                self.rpc(self.peers[0], id, Request::Assess).await
+                self.rpc(at, id, Request::Assess).await
             }
             reply => reply,
         }
+    }
+
+    /// Ask the other members for the bytes of the head's damaged intent.
+    async fn find_intact(&self, id: &ChunkId, intent: Stamp) -> Result<Image> {
+        for &peer in self.peers[1..].iter().chain(&self.syncing).rev() {
+            let (committed, pending) = match self.state(peer, id, Request::Inspect).await {
+                Ok(Reply::View(view)) => (view.committed, view.pending),
+                Ok(Reply::Damaged { pending, .. }) => (None, pending),
+                // Another member may still have it.
+                _ => continue,
+            };
+            let mut images = committed.into_iter().chain(pending);
+            if let Some(image) = images.find(|image| intent.matches(image)) {
+                return Ok(image);
+            }
+        }
+        Err(value::damaged())
     }
 
     /// Finish a possibly interrupted write. Replaying the same version is
