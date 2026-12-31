@@ -138,3 +138,33 @@ machine, one run of 2 seconds each:
 | Combined | 8,091 | 8 ms | 14 ms |
 
 Scattered small overwrites gain nothing from this: each still rewrites its chunk.
+
+### Through a mount
+
+`cargo run --release -p threefs-client --example mount_load -- DIR` puts file
+load on any directory through system calls, so the same program can measure a
+mount of 3fsrs, one of DeepSeek 3FS, or a local disk.
+
+**There is no result for DeepSeek 3FS.** Its servers and clients need an RDMA
+device, and the machine used here has none, not even emulated by the kernel. The
+numbers below only show where 3fsrs itself is slow. Three managers, three storage
+servers with four chains, three metadata servers, the mount and the load shared 4
+vCPUs, one disk and loopback TCP. Every write goes to three replicas on that disk.
+Storage used slots of 1 MiB. One run with 16 threads, 2 seconds per timed step,
+128 MiB per thread and `--direct`:
+
+| Operation | Rate | p50 | p99 |
+| --- | ---: | ---: | ---: |
+| Write 1 MiB, in order | 311 MB/s | 50 ms | 107 ms |
+| Read 1 MiB, in order | 1,866 MB/s | 8 ms | 20 ms |
+| Read 4 KiB, anywhere | 7,886/s | 2 ms | 6 ms |
+| Write 4 KiB, anywhere | 727/s | 19 ms | 50 ms |
+| Create, write 4 KiB and sync | 698/s | 22 ms | 40 ms |
+| Stat | 42,509/s | 0.3 ms | 0.8 ms |
+| Open and read 4 KiB | 12,894/s | 1 ms | 3 ms |
+| Remove | 1,697/s | 9 ms | 17 ms |
+
+Another run gave 12,966 random reads per second, and 40,834 with 4 MiB per
+thread, which fits the cache of the storage servers. A read that misses it loads
+and checks the whole chunk, 512 KiB here, for 4 KiB. A small write replaces the
+whole chunk on every replica.
