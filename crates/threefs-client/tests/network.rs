@@ -168,8 +168,13 @@ impl Coordinators for Late {
         let values = self.values.lock().unwrap();
         let here = values.iter().filter(|((at, _), _)| *at == chain);
         let rows = here.filter_map(|((_, id), (version, content))| {
+            let mut unverified = Bytes::new();
             let state = match content {
-                Content::Data(data) => EntryState::Live(data.len() as u32),
+                Content::Data(data) => {
+                    let most = query.peek.unwrap_or(0) as usize;
+                    unverified = data.slice(..data.len().min(most));
+                    EntryState::Live(data.len() as u32)
+                }
                 Content::Sealed(descriptor) => EntryState::Sealed(descriptor.clone()),
                 Content::Absent => return None,
             };
@@ -177,6 +182,7 @@ impl Coordinators for Late {
                 id: id.clone(),
                 version: ChunkVer(*version),
                 state,
+                unverified,
             })
         });
         assert!(!query.reverse, "not needed here");

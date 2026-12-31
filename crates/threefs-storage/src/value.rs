@@ -26,7 +26,7 @@ pub const MAX_RECEIPTS: usize = 256;
 pub const MAX_DESCRIPTOR: usize = 4096;
 
 const MAGIC: &[u8; 4] = b"3FV\x01";
-const HEADER_LEN: usize = 12;
+pub(crate) const HEADER_LEN: usize = 12;
 const REMOVED: u8 = 0;
 const LIVE: u8 = 1;
 const SEALED: u8 = 2;
@@ -344,6 +344,19 @@ pub(crate) fn describe(image: &Image, full: bool) -> Result<EntryState> {
         // A prefix lacks the bytes. Its validated header has the length.
         Some(_) => EntryState::Live((&image.bytes[8..HEADER_LEN]).get_u32()),
     })
+}
+
+/// Where the value begins in a live image of `total` bytes, and its length, from
+/// the first bytes of the image. `None` if this header is not one of a live
+/// image of that size, or if `start` is too short to tell.
+pub(crate) fn locate(start: &[u8], total: usize) -> Option<(usize, usize)> {
+    let (header, _) = start.split_at_checked(HEADER_LEN)?;
+    let mut input = header.strip_prefix(MAGIC)?;
+    let (state, reserved) = (input.get_u8(), input.get_u8());
+    let (count, len) = (usize::from(input.get_u16()), input.get_u32() as usize);
+    let at = HEADER_LEN + count * ROW_LEN;
+    let fits = count <= MAX_RECEIPTS && len <= MAX_VALUE && at + len == total;
+    (state == LIVE && reserved == 0 && fits).then_some((at, len))
 }
 
 /// Reads only the state byte. The caller validates the image before use.

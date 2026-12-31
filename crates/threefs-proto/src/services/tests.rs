@@ -363,6 +363,7 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
         chunk: chunk.clone(),
         version,
         summary,
+        unverified: Bytes::new(),
     });
     round_trip(
         QuerySpace { at: at.clone() },
@@ -395,6 +396,7 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
             limit: 3,
             tombstones: true,
             reverse: true,
+            peek: None,
         },
         ChunksListed {
             rows: rows.into(),

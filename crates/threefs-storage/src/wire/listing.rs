@@ -1,13 +1,16 @@
 //! Method 112. After the common key, which is ignored, a query has an ID-sized
-//! prefix, the exclusive start (or zero), a u16 row limit and three flags for
-//! tombstones, reverse order and an audit. A reply starts with a tag. Rows have an ID, a u32 version
-//! and a state byte, then a u32 length and descriptor bytes as required.
+//! prefix, the exclusive start (or zero), a u16 row limit, three flags for
+//! tombstones, reverse order and an audit, and a u32 that is zero without a
+//! peek and else its length plus one. A reply starts with a tag. Rows have an
+//! ID, a u32 version and a state byte. A live row adds the u32 length of the
+//! value and the bytes from its start, a sealed one the descriptor. Both kinds
+//! of bytes follow their u32 length.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{ChunkId, ChunkVer, Result};
 
 use super::{MAX_KEY, Reply, get_id, get_key_bytes, invalid, put_id};
-use crate::list::{LIST_BYTES, MAX_LIST_ROWS};
+use crate::list::{LIST_BYTES, MAX_LIST_ROWS, MAX_PEEK};
 use crate::{EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR};
 
 const PAGE: u8 = 0;
@@ -19,8 +22,9 @@ const SEALED: u8 = 2;
 const DAMAGED: u8 = 3;
 
 // A page ends with the first row to pass LIST_BYTES. The final cursor follows.
-const _: () =
-    assert!(LIST_BYTES + 2 * (MAX_KEY + 2) + 16 + MAX_DESCRIPTOR <= threefs_proto::MAX_PAYLOAD_LEN);
+const _: () = assert!(
+    LIST_BYTES + 2 * (MAX_KEY + 2) + 16 + MAX_PEEK as usize <= threefs_proto::MAX_PAYLOAD_LEN
+);
 
 pub(super) fn write_query(out: &mut BytesMut, query: &ListQuery, audit: bool) -> Result<()> {
     query.validate()?;
@@ -31,6 +35,7 @@ pub(super) fn write_query(out: &mut BytesMut, query: &ListQuery, audit: bool) ->
     for flag in [query.tombstones, query.reverse, audit] {
         out.put_u8(flag.into());
     }
+    out.put_u32(query.peek.map_or(0, |len| len + 1));
     Ok(())
 }
 
@@ -43,15 +48,31 @@ fn flag(input: &mut Bytes) -> Result<bool> {
 }
 
 pub(super) fn read_query(input: &mut Bytes) -> Result<(ListQuery, bool)> {
-    let query = ListQuery {
+    let mut query = ListQuery {
         prefix: get_key_bytes(input)?,
         after: get_id(input)?,
         limit: input.try_get_u16().map_err(|_| invalid())?,
         tombstones: flag(input)?,
         reverse: flag(input)?,
+        peek: None,
     };
+    let audit = flag(input)?;
+    query.peek = input.try_get_u32().map_err(|_| invalid())?.checked_sub(1);
     query.validate()?;
-    Ok((query, flag(input)?))
+    Ok((query, audit))
+}
+
+fn put_bytes(out: &mut BytesMut, bytes: &[u8]) {
+    out.put_u32(bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+fn get_bytes(input: &mut Bytes, most: usize) -> Result<Bytes> {
+    let len = input.try_get_u32().map_err(|_| invalid())? as usize;
+    if len > most || len > input.len() {
+        return Err(invalid());
+    }
+    Ok(input.split_to(len))
 }
 
 pub(super) fn write_page(out: &mut BytesMut, page: &ListPage) -> Result<()> {
@@ -66,11 +87,11 @@ pub(super) fn write_page(out: &mut BytesMut, page: &ListPage) -> Result<()> {
             EntryState::Live(len) => {
                 out.put_u8(LIVE);
                 out.put_u32(*len);
+                put_bytes(out, &row.unverified);
             }
             EntryState::Sealed(descriptor) => {
                 out.put_u8(SEALED);
-                out.put_u32(descriptor.len() as u32);
-                out.extend_from_slice(descriptor);
+                put_bytes(out, descriptor);
             }
         }
     }
@@ -111,20 +132,24 @@ pub(super) fn decode_reply(input: &mut Bytes) -> Result<Reply> {
             let entries = (0..count)
                 .map(|_| {
                     let (id, version) = row(input)?;
+                    let mut unverified = Bytes::new();
                     let state = match input.try_get_u8().map_err(|_| invalid())? {
                         REMOVED => EntryState::Removed,
                         DAMAGED => EntryState::Damaged,
-                        LIVE => EntryState::Live(input.try_get_u32().map_err(|_| invalid())?),
-                        SEALED => {
-                            let len = input.try_get_u32().map_err(|_| invalid())? as usize;
-                            if len > MAX_DESCRIPTOR || len > input.len() {
-                                return Err(invalid());
-                            }
-                            EntryState::Sealed(input.split_to(len))
+                        LIVE => {
+                            let len = input.try_get_u32().map_err(|_| invalid())?;
+                            unverified = get_bytes(input, MAX_PEEK as usize)?;
+                            EntryState::Live(len)
                         }
+                        SEALED => EntryState::Sealed(get_bytes(input, MAX_DESCRIPTOR)?),
                         _ => return Err(invalid()),
                     };
-                    Ok(ListEntry { id, version, state })
+                    Ok(ListEntry {
+                        id,
+                        version,
+                        state,
+                        unverified,
+                    })
                 })
                 .collect::<Result<_>>()?;
             Ok(Reply::Listing(ListPage {

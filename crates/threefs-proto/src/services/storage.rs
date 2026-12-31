@@ -167,7 +167,9 @@ message! {
 message! {
     /// Chunks with this prefix that follow `after`, in ascending order, or
     /// those before it in descending order if `reverse`. Each row is current
-    /// when read. A listing is not a snapshot.
+    /// when read. A listing is not a snapshot. With `peek`, each row has that
+    /// many bytes from the start of its value, at most 8 KiB, and the server
+    /// does not read or verify large values as a whole.
     ListChunks {
         at: ChainEpoch,
         prefix: Bytes,
@@ -175,6 +177,7 @@ message! {
         limit: u16,
         tombstones: bool,
         reverse: bool,
+        peek: Option<u32>,
     }
 }
 choice! {
@@ -186,7 +189,11 @@ choice! {
         Damaged = 3,
     }
 }
-message! { ChunkRow { chunk: ChunkId, version: ChunkVer, summary: ChunkSummary } }
+message! {
+    /// `unverified` is empty unless the request has a `peek`. The version is
+    /// reliable even then.
+    ChunkRow { chunk: ChunkId, version: ChunkVer, summary: ChunkSummary, unverified: Bytes }
+}
 message! {
     /// Can be short or empty before the end. Continue after `next` if present.
     ChunksListed { rows: Vec<ChunkRow>, next: Option<ChunkId> }

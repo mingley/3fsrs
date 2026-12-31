@@ -34,6 +34,7 @@ fn everything(at: ChainEpoch) -> ListChunks {
         limit: MAX_LIST_ROWS,
         tombstones: false,
         reverse: false,
+        peek: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn row(name: &str, version: u32, summary: ChunkSummary) -> ChunkRow {
         chunk: ChunkId::new(name),
         version: ChunkVer(version),
         summary,
+        unverified: Bytes::new(),
     }
 }
 
@@ -143,6 +145,22 @@ async fn guards_seals_and_versions_reach_clients_unchanged() -> Result<()> {
     }
     rows.remove(2);
     assert_eq!(c.list(2, &everything(c.at())).await?.rows, rows);
+    for peek in [0, 3] {
+        let survey = ListChunks {
+            peek: Some(peek),
+            ..everything(c.at())
+        };
+        let mut found = c.list(1, &survey).await?.rows;
+        for row in &mut found {
+            let start = std::mem::take(&mut row.unverified);
+            let len = match row.summary {
+                ChunkSummary::Data(len) => len.min(peek),
+                _ => 0,
+            };
+            assert_eq!(start.len(), len as usize);
+        }
+        assert_eq!(found, rows);
+    }
     let good = everything(c.at());
     for bad in [
         ListChunks {
@@ -156,6 +174,10 @@ async fn guards_seals_and_versions_reach_clients_unchanged() -> Result<()> {
         ListChunks {
             prefix: "a".into(),
             after: Some(ChunkId::new("b")),
+            ..good.clone()
+        },
+        ListChunks {
+            peek: Some(threefs_storage::MAX_PEEK + 1),
             ..good.clone()
         },
     ] {

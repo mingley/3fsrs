@@ -674,6 +674,7 @@ impl<B: Coordinators> Chains for Group<B> {
             limit: limit.clamp(1, MAX_LIST_ROWS),
             tombstones: false,
             reverse: false,
+            peek: None,
         };
         let page = self.page(chain, &query).await?;
         let rows = page.entries.into_iter().map(|entry| {
@@ -750,6 +751,7 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
             limit: 0,
             tombstones: false,
             reverse: false,
+            peek: None,
         };
         let mut ids = Vec::new();
         while ids.len() < limit {
@@ -796,6 +798,7 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
             limit: 1,
             tombstones: false,
             reverse: true,
+            peek: None,
         };
         // A page can be empty within a run of removed chunks.
         let last = loop {

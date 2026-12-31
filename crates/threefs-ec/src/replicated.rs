@@ -150,6 +150,7 @@ where
             limit,
             tombstones: false,
             reverse: false,
+            peek: None,
         };
         let mut failure = None;
         for &node in &member.peers {

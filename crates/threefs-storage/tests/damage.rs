@@ -147,6 +147,7 @@ impl Disks {
             limit: 9,
             tombstones: true,
             reverse: false,
+            peek: None,
         };
         let mut page = self.chain.list(node, &query).await?;
         assert_eq!(page.entries.len(), 1);
@@ -390,6 +391,7 @@ async fn a_client_finds_and_replaces_a_damaged_chunk() -> Result<()> {
         limit: 9,
         tombstones: false,
         reverse: false,
+        peek: None,
     };
     assert_eq!(code(c.read(1, "key").await), StatusCode::ChecksumMismatch);
     assert_eq!(c.read(2, "key").await?.as_deref(), Some("old"));

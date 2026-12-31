@@ -115,6 +115,10 @@ right before its first use. The disk format did not change.
   one version.
 - Damage elsewhere in a chunk goes unnoticed by a small read. Scrubbing and
   whole reads find it.
+- A listing with `peek` is the one exception to checked bytes. It returns the
+  first bytes of large values as `unverified`, for surveys such as
+  [garbage collection](GARBAGE_COLLECTION.md#speed-of-a-pass). It uses the table
+  if there is one and never fills the cache.
 - Every sixteenth small read of a chunk loads the whole of it into the cache of
   hot chunks, so popular chunks are still served from memory.
 - Tables take at most 128 MiB per replica. That covers about 120 GB of 512 KiB

@@ -753,12 +753,17 @@ mod tests {
                 limit: 3,
                 tombstones: true,
                 reverse: false,
+                peek: Some(5),
             },
             audit: false,
         };
         let row = |n, state| crate::ListEntry {
             id: ChunkId::new([0, n]),
             version: ChunkVer(7),
+            unverified: match state {
+                crate::EntryState::Live(_) => Bytes::from_static(b"start"),
+                _ => Bytes::new(),
+            },
             state,
         };
         let rows = ListPage {

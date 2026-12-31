@@ -101,6 +101,11 @@ impl Drop for ExtentFile {
 /// Bytes that one entry of [`BlockSums`] covers.
 pub const BLOCK: usize = 8 << 10;
 
+/// Bytes from disk that were not compared with any checksum. A caller needs its
+/// own reason to believe them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unverified(pub Vec<u8>);
+
 /// A CRC32C for each block of one chunk. It is proven to agree with the
 /// checksum of the whole chunk, so a part that matches it is as good as one
 /// that was cut from a verified whole.
@@ -239,6 +244,17 @@ impl Chunk {
         Ok((blocks.start, data))
     }
 
+    /// The first `len` bytes, or all if there are fewer, without reading or
+    /// checking the rest. For surveys of many chunks, never for user data.
+    pub fn read_start(&self, len: usize) -> Result<Unverified> {
+        let mut data = vec![0; len.min(self.meta.len as usize)];
+        self.file
+            .reader()
+            .read_exact_at(&mut data, self.offset)
+            .map_err(read_error)?;
+        Ok(Unverified(data))
+    }
+
     /// [`Self::read_blocks`] in the way of [`Self::read_direct`], with the same
     /// meaning of `None`.
     pub async fn read_blocks_direct(
@@ -334,6 +350,22 @@ mod tests {
             check(chunk, data, &extents);
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_start_is_read_alone_and_unverified() {
+        with_chunks("start", |chunk, data, extents| {
+            for len in [0, 1, 4096, 5000, 1 << 20] {
+                let start = &data[..len.min(data.len())];
+                assert_eq!(chunk.read_start(len).unwrap().0, start);
+            }
+            if data.len() > 4096 {
+                extents.write_all_at(&[0], chunk.offset + 4096).unwrap();
+                assert!(chunk.read().is_err());
+                assert_eq!(chunk.read_start(4096).unwrap().0, data[..4096]);
+                assert_ne!(chunk.read_start(4097).unwrap().0, data[..4097]);
+            }
+        });
     }
 
     #[test]

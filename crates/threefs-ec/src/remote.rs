@@ -205,6 +205,7 @@ impl<S: RouteSource> Chains for RemoteChains<S> {
             limit,
             tombstones: false,
             reverse: false,
+            peek: None,
         };
         let page = self.query(chain, request).await?;
         // Without progress, a caller that follows the cursor never finishes.

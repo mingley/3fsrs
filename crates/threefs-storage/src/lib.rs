@@ -34,7 +34,7 @@ pub use chain::Chain;
 pub use client::{ClientConfig, Lane, Routed, StorageClient};
 pub use dispatch::Dispatcher;
 pub use health::DISK_THREADS;
-pub use list::{EntryState, ListEntry, ListPage, ListQuery, MAX_LIST_ROWS};
+pub use list::{EntryState, ListEntry, ListPage, ListQuery, MAX_LIST_ROWS, MAX_PEEK};
 pub use local::LocalChain;
 pub use managed::ManagedMembership;
 pub use membership::{

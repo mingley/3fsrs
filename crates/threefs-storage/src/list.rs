@@ -11,6 +11,8 @@ use crate::MAX_KEY;
 
 /// The most rows in one page, and the most keys examined to fill it.
 pub const MAX_LIST_ROWS: u16 = 256;
+/// The most bytes of a value that a listing returns.
+pub const MAX_PEEK: u32 = 8 << 10;
 /// Stop a page once its rows, or the keys it examined, take this much space.
 pub(crate) const LIST_BYTES: usize = 1 << 20;
 /// Stop a page once it had to read this many image bytes from disk.
@@ -31,6 +33,17 @@ pub struct ListQuery {
     /// From the last key to the first. With a limit of one this finds the last
     /// key of a prefix, unless a long run of tombstones follows it.
     pub reverse: bool,
+    /// Survey large values by their first bytes instead of reading them whole.
+    ///
+    /// Each live row then has up to this many bytes of its value, at most
+    /// [`MAX_PEEK`]. Zero asks for the state and length alone.
+    ///
+    /// The price is that damage in a large value can go unnoticed. Its row
+    /// says `Live`, and the length and bytes may come from damaged storage.
+    /// Confirm them by other means, such as a checksum within the bytes, and
+    /// guard whatever follows by the version, which is reliable. A version is
+    /// kept elsewhere. `None` checks every image completely.
+    pub peek: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +64,8 @@ pub struct ListEntry {
     pub id: ChunkId,
     pub version: ChunkVer,
     pub state: EntryState,
+    /// See [`ListQuery::peek`]. Empty for a row that is not live.
+    pub unverified: Bytes,
 }
 
 impl ListEntry {
@@ -58,7 +73,7 @@ impl ListEntry {
     pub(crate) fn encoded_len(&self) -> usize {
         let state = match &self.state {
             EntryState::Removed | EntryState::Damaged => 0,
-            EntryState::Live(_) => 4,
+            EntryState::Live(_) => 8 + self.unverified.len(),
             EntryState::Sealed(descriptor) => 4 + descriptor.len(),
         };
         2 + self.id.as_bytes().len() + 4 + 1 + state
@@ -89,6 +104,9 @@ impl ListQuery {
         if self.prefix.len() > MAX_KEY || !(1..=MAX_LIST_ROWS).contains(&self.limit) {
             return Err(invalid("invalid list prefix or limit"));
         }
+        if self.peek.is_some_and(|len| len > MAX_PEEK) {
+            return Err(invalid("a listing cannot return that much of a value"));
+        }
         if self.after.as_ref().is_some_and(|id| {
             !(1..=MAX_KEY).contains(&id.as_bytes().len())
                 || !id.as_bytes().starts_with(&self.prefix)
@@ -108,6 +126,14 @@ impl ListQuery {
         self.tombstones || *state != EntryState::Removed
     }
 
+    /// How many bytes of a value come with its row.
+    fn peeked(&self, state: &EntryState) -> usize {
+        match (self.peek, state) {
+            (Some(most), EntryState::Live(len)) => most.min(*len) as usize,
+            _ => 0,
+        }
+    }
+
     /// Whether `page` can answer this query. A cursor must make progress and
     /// not precede any row that it accompanies. An `audit` also reports all
     /// tombstones it met, on top of the rows that the query selects.
@@ -117,7 +143,8 @@ impl ListQuery {
             let ok = last.is_none_or(|last| self.precedes(last, &row.id))
                 && row.id.as_bytes().starts_with(&self.prefix)
                 && row.version.get() != 0
-                && (audit || self.selects(&row.state));
+                && (audit || self.selects(&row.state))
+                && row.unverified.len() == self.peeked(&row.state);
             last = Some(&row.id);
             ok
         });

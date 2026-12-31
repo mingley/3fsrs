@@ -789,11 +789,13 @@ impl<M: Membership> StorageService for Client<M> {
             limit: request.limit,
             tombstones: request.tombstones,
             reverse: request.reverse,
+            peek: request.peek,
         };
         let page = epoch.list(&query).await?;
         let rows = page.entries.into_iter().map(|entry| ChunkRow {
             chunk: entry.id,
             version: entry.version,
+            unverified: entry.unverified,
             summary: match entry.state {
                 EntryState::Removed => ChunkSummary::Removed,
                 EntryState::Live(len) => ChunkSummary::Data(len),

@@ -38,7 +38,7 @@ use allocator::{Allocator, Lease};
 pub use checkpoint::LogStats;
 use checkpoint::Metadata;
 use chunk::ExtentFile;
-pub use chunk::{BLOCK, BlockSums, Chunk};
+pub use chunk::{BLOCK, BlockSums, Chunk, Unverified};
 use group::{Group, KeyGates};
 use recovery::Recovery;
 pub use scan::{SyncEntry, SyncPage};

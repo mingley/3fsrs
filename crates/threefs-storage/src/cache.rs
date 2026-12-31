@@ -13,7 +13,7 @@ use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, crc32c};
 use threefs_proto::RawPayload;
 
 use crate::list::EntryState;
-use crate::value;
+use crate::value::{self, Content};
 use crate::wire::{self, Image};
 
 // At most 64 MiB of charged memory per replica. A full-size image takes a
@@ -68,6 +68,8 @@ enum Resident {
 /// Up to 128 MiB of block checksums per replica. For chunks of 512 KiB, that
 /// covers about 120 GB.
 const TABLE_SHARD_BYTES: usize = 32 << 20;
+/// Surveys read images up to this size whole. Then reading less saves little.
+pub(crate) const SURVEY_BYTES: usize = 16 << 10;
 /// What the maps need for one table.
 const TABLE_ENTRY_BYTES: usize = 256;
 /// Partial reads of a chunk before the whole of it is worth loading, because
@@ -241,6 +243,17 @@ impl HotChunkCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images
+            .iter()
+            .all(|s| s.lock().unwrap().entries.is_empty())
+            && self
+                .tables
+                .iter()
+                .all(|s| s.lock().unwrap().entries.is_empty())
+    }
+
+    #[cfg(test)]
     pub(crate) fn forget_images(&self) {
         for shard in &self.images {
             *shard.lock().unwrap() = Shard::default();
@@ -333,6 +346,82 @@ impl HotChunkCache {
         let tables = self.tables[shard_of(id)].lock().unwrap();
         let table = tables.peek(chunk)?;
         Some(Ok(EntryState::Live(table.len as u32)))
+    }
+
+    /// Like [`Self::peek`], with the first `len` bytes of a live value. Reads and
+    /// checks a small image whole, but only the start of a large one, so that a
+    /// survey costs the same for any size. The start is checked if its table is
+    /// known. Adds what it reads to `loaded`, and never retains it.
+    ///
+    /// Tombstones and descriptors are small images, unless they have a very long
+    /// table of receipts. Those are read whole, as is anything whose header does
+    /// not agree with the size in the engine's index.
+    pub(crate) fn survey(
+        &self,
+        chunk: &Arc<Chunk>,
+        len: usize,
+        loaded: &mut usize,
+    ) -> Result<(EntryState, Bytes)> {
+        let id = &chunk.meta().id;
+        let total = chunk.meta().len as usize;
+        let resident = {
+            let shard = self.shard(id).lock().unwrap();
+            match shard.peek(chunk) {
+                Some(Resident::Full(cached)) => Some(cached.image.clone()),
+                _ => None,
+            }
+        };
+        if resident.is_none() && total > SURVEY_BYTES {
+            let table = self.tables[shard_of(id)].lock().unwrap();
+            let table = table.peek(chunk).cloned();
+            if let Some(table) = table {
+                let part = table.data..table.data + len.min(table.len);
+                if let Ok(read) = chunk.read_blocks(&table.sums, part) {
+                    *loaded += read.1.len();
+                    let bytes = table.part(chunk, read).bytes;
+                    let bytes = Bytes::copy_from_slice(&bytes[..len.min(table.len)]);
+                    return Ok((EntryState::Live(table.len as u32), bytes));
+                }
+            } else if let Some((value, start)) = Self::start(chunk, len, loaded)? {
+                return Ok((EntryState::Live(value as u32), start));
+            }
+        }
+        let image = match resident {
+            Some(image) => image,
+            None => {
+                *loaded += total;
+                match intact(load(chunk))? {
+                    Some(image) => image,
+                    None => return Ok((EntryState::Damaged, Bytes::new())),
+                }
+            }
+        };
+        let start = match value::open(&image)?.content {
+            Content::Data(data) => Bytes::copy_from_slice(&data[..len.min(data.len())]),
+            _ => Bytes::new(),
+        };
+        Ok((value::describe(&image, true)?, start))
+    }
+
+    /// The length and start of a large live value, unverified.
+    fn start(chunk: &Chunk, len: usize, loaded: &mut usize) -> Result<Option<(usize, Bytes)>> {
+        let total = chunk.meta().len as usize;
+        // Most images have no receipts. Otherwise the value starts later.
+        let mut most = value::HEADER_LEN + len;
+        for _ in 0..2 {
+            let start = Bytes::from(chunk.read_start(most)?.0);
+            *loaded += start.len();
+            let Some((at, value)) = value::locate(&start, total) else {
+                return Ok(None);
+            };
+            let end = at + len.min(value);
+            if end <= start.len() {
+                return Ok(Some((value, start.slice(at..end))));
+            }
+            most = end;
+        }
+        // The image is immutable, so only a failing disk changes its mind.
+        Ok(None)
     }
 
     /// Callers hold the key lock and pass the bytes of exactly this chunk.

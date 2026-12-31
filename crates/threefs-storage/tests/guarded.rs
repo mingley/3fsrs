@@ -142,6 +142,7 @@ impl Cluster {
             limit: MAX_LIST_ROWS,
             tombstones,
             reverse: false,
+            peek: None,
         };
         self.chain.list(at, &query).await
     }
@@ -389,6 +390,7 @@ async fn a_dirty_page_shows_committed_versions_only() -> Result<()> {
         limit: 1,
         tombstones: false,
         reverse: false,
+        peek: None,
     };
     let page = c.chain.list(HEAD, &query).await?;
     assert_eq!(page.entries[0].id, key(1));
@@ -438,6 +440,7 @@ async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
                 limit,
                 tombstones,
                 reverse: false,
+                peek: None,
             };
             let mut sizes = Vec::new();
             let mut seen = Vec::new();
@@ -464,6 +467,7 @@ async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
         limit,
         tombstones: false,
         reverse: false,
+        peek: None,
     };
     for bad in [
         query("p", None, 0),
@@ -508,6 +512,7 @@ async fn a_reverse_page_of_one_finds_the_last_live_key_even_when_dirty() -> Resu
         limit: 1,
         tombstones: false,
         reverse: true,
+        peek: None,
     };
     let ids = |page: &ListPage| {
         page.entries

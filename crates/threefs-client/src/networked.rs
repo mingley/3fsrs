@@ -119,6 +119,7 @@ impl<R: RouteSource> Coordinators for Servers<R> {
             limit: query.limit,
             tombstones: query.tombstones,
             reverse: query.reverse,
+            peek: query.peek,
         };
         let page = self.client.call(request, self.budget).await?;
         // A caller that follows the cursor has to reach the end.
@@ -141,6 +142,7 @@ impl<R: RouteSource> Coordinators for Servers<R> {
         let entries = page.rows.into_iter().map(|row| ListEntry {
             id: row.chunk,
             version: row.version,
+            unverified: row.unverified,
             state: match row.summary {
                 ChunkSummary::Removed => EntryState::Removed,
                 ChunkSummary::Data(len) => EntryState::Live(len),

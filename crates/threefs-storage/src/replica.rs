@@ -674,8 +674,9 @@ impl Replica {
         encoder.finish().map(Some)
     }
 
-    // The engine index knows the size of an image but not what it holds, and
-    // can only return an extent whole. Without a cached header, read it all.
+    // The engine index knows the size of an image but not what it holds.
+    // Without a cached header, read it all, unless the query is content with
+    // an unverified start.
     fn list(&self, query: &ListQuery, audit: bool) -> Result<Reply> {
         let limit = usize::from(query.limit);
         let (prefix, rows) = (&query.prefix, usize::from(MAX_LIST_ROWS));
@@ -702,17 +703,22 @@ impl Replica {
             }
             let state = self.locks.run(id, true, || {
                 self.read_state(id, settles, |chunk| {
+                    let version = chunk.meta().version;
+                    if let Some(len) = query.peek {
+                        let (state, start) = self.cache.survey(chunk, len as usize, &mut loaded)?;
+                        return Ok(Some((version, state, start)));
+                    }
                     let state = self.cache.peek(chunk).unwrap_or_else(|| {
                         loaded += chunk.meta().len as usize;
                         intact(load(chunk))?.map_or(Ok(EntryState::Damaged), |image| {
                             value::describe(&image, true)
                         })
                     })?;
-                    Ok(Some((chunk.meta().version, state)))
+                    Ok(Some((version, state, Bytes::new())))
                 })
             })?;
             match state {
-                Some(ReadState::Visible(Some((version, state)))) => {
+                Some(ReadState::Visible(Some((version, state, unverified)))) => {
                     let counts = query.selects(&state);
                     selected += usize::from(counts);
                     if audit || counts {
@@ -720,6 +726,7 @@ impl Replica {
                             id: id.clone(),
                             version,
                             state,
+                            unverified,
                         };
                         encoded += row.encoded_len();
                         page.entries.push(row);
@@ -868,6 +875,7 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::SURVEY_BYTES;
     use std::fs;
     use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
@@ -905,12 +913,16 @@ mod tests {
     }
 
     fn update(previous: Option<&Image>, op: crate::Mutation) -> Image {
+        update_from(1, previous, op)
+    }
+
+    fn update_from(channel: u16, previous: Option<&Image>, op: crate::Mutation) -> Image {
         use crate::{RequestId, value};
         use threefs_core::{ChannelId, ChannelSeqNum, ClientId, FeatureFlags};
 
         let request = RequestId {
             client: ClientId(1),
-            channel: ChannelId(1),
+            channel: ChannelId(channel),
             sequence: ChannelSeqNum(previous.map_or(1, |v| u64::from(v.version.get()) + 1)),
         };
         let value::Outcome::Update(image) =
@@ -1648,6 +1660,7 @@ mod tests {
                 limit,
                 tombstones,
                 reverse: false,
+                peek: None,
             },
             audit: false,
         };
@@ -1682,6 +1695,7 @@ mod tests {
                 id,
                 version: ChunkVer(2),
                 state,
+                unverified: Bytes::new(),
             });
         }
         let hot = run(&r, query(9, true))?;
@@ -1709,6 +1723,125 @@ mod tests {
         Ok(())
     }
 
+    /// A survey and an ordinary listing agree on intact values, from memory,
+    /// from block checksums and from disk alone. They differ only in the damage
+    /// that a survey is documented to miss.
+    #[test]
+    fn surveys_read_little_and_agree_with_whole_listings() -> Result<()> {
+        let disk = Disk::new();
+        let config = threefs_chunk::EngineConfig {
+            slot_size: 1 << 20,
+            groups: 1,
+        };
+        let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
+        let r = Replica::new(engine, CHAIN, EPOCH, true);
+        let list = |peek| {
+            let query = ListQuery {
+                prefix: Bytes::new(),
+                after: None,
+                limit: 256,
+                tombstones: true,
+                reverse: false,
+                peek,
+            };
+            let request = Request::List {
+                query: query.clone(),
+                audit: false,
+            };
+            let Reply::Listing(page) = run(&r, request).unwrap() else {
+                panic!("expected a page")
+            };
+            query.check(&page, false).unwrap();
+            page
+        };
+        let small = SURVEY_BYTES - 100;
+        let mut values = Vec::new();
+        for len in [0, 1, 4096, small, SURVEY_BYTES, 90_000, crate::MAX_VALUE] {
+            values.push(Bytes::from_iter((0..len).map(|i| (i % 251) as u8)));
+        }
+        // Ordinary receipts, none at all, and more than a peek covers.
+        let mut keys = 0;
+        let mut sizes = BTreeMap::new();
+        for receipts in [1, 0, 40] {
+            for value in &values {
+                let op = crate::Mutation::Put(value.clone());
+                let image = if receipts == 0 {
+                    let mut bytes = b"3FV\x01\x01\0\0\0".to_vec();
+                    bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                    bytes.extend_from_slice(value);
+                    Image {
+                        version: ChunkVer(1),
+                        bytes: bytes.into(),
+                    }
+                } else {
+                    let mut image = update(None, op.clone());
+                    for channel in 2..=receipts {
+                        image = update_from(channel, Some(&image), op.clone());
+                    }
+                    image
+                };
+                let id = ChunkId::new([keys]);
+                r.engine.put(id.clone(), image.version, &image.bytes)?;
+                sizes.insert(id, value.clone());
+                keys += 1;
+            }
+        }
+        for op in [crate::Mutation::Remove, crate::Mutation::Seal("s".into())] {
+            let image = update(Some(&image(1, b"one")), op);
+            r.engine
+                .put(ChunkId::new([keys]), image.version, &image.bytes)?;
+            keys += 1;
+        }
+        let survey = |peek: u32| {
+            let mut page = list(Some(peek));
+            for row in &mut page.entries {
+                let start = std::mem::take(&mut row.unverified);
+                if let EntryState::Live(len) = row.state {
+                    assert_eq!(start, sizes[&row.id][..len.min(peek) as usize]);
+                }
+            }
+            page
+        };
+        let peeks = [0, 1, 5000, crate::MAX_PEEK];
+        let cold = peeks.map(survey);
+        assert!(r.cache.is_empty(), "a survey leaves the cache alone");
+        let whole = list(None);
+        assert_eq!(whole.entries.len(), usize::from(keys));
+        assert_eq!(cold, [(); 4].map(|()| whole.clone()));
+        for id in sizes.keys() {
+            r.cache.read(&r.engine.get(id)?)?;
+        }
+        assert_eq!(peeks.map(survey), cold);
+        r.cache.forget_images();
+        assert_eq!(peeks.map(survey), cold);
+
+        // Damage at some position of a large value without receipts.
+        let id = ChunkId::new([values.len() as u8 + 5]);
+        assert_eq!(sizes[&id].len(), 90_000);
+        let state = |peek| {
+            let page = list(peek);
+            let row = page.entries.into_iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.version, ChunkVer(1));
+            row.state
+        };
+        let extents = fs::File::options()
+            .write(true)
+            .open(disk.0.join("extents.bin"))?;
+        let slot = u64::from(r.engine.get(&id)?.meta().position.slot) << 20;
+        let live = EntryState::Live(90_000);
+        extents.write_all_at(&[0xff], slot + 100)?;
+        // Block checksums find it, although a survey does not promise that.
+        assert_eq!(state(Some(5000)), EntryState::Damaged);
+        r.clear_cache();
+        assert_eq!(state(Some(5000)), live);
+        assert_eq!(state(None), EntryState::Damaged);
+        // The length must still agree with the index.
+        extents.write_all_at(&[0xff], slot + 11)?;
+        assert_eq!(state(Some(5000)), EntryState::Damaged);
+        assert_eq!(state(Some(0)), EntryState::Damaged);
+        Ok(())
+    }
+
     #[test]
     fn a_page_stops_after_its_share_of_disk_reads() -> Result<()> {
         let disk = Disk::new();
@@ -1733,6 +1866,7 @@ mod tests {
                 limit: 256,
                 tombstones: false,
                 reverse: false,
+                peek: None,
             };
             let list = Request::List {
                 query,
@@ -1748,6 +1882,23 @@ mod tests {
             }
         }
         assert_eq!(sizes, [9, 9, 2]);
+        // A survey gets through all of them at once.
+        let query = ListQuery {
+            prefix: Bytes::new(),
+            after: None,
+            limit: 256,
+            tombstones: false,
+            reverse: false,
+            peek: Some(crate::MAX_PEEK),
+        };
+        let list = Request::List {
+            query,
+            audit: false,
+        };
+        let Reply::Listing(page) = run(&r, list)? else {
+            panic!("expected a page")
+        };
+        assert_eq!((page.entries.len(), page.next), (20, None));
         Ok(())
     }
 
