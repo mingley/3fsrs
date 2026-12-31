@@ -1,0 +1,55 @@
+# KVCache and BlobKV clients
+
+Both clients live in `threefs-client` and talk to chunk chains directly. They
+need only single-key operations from storage: a whole-value replace guarded by
+absence or an exact version, a guarded remove, versioned range reads, and an
+ordered listing by prefix. The `ChunkStore` trait states that contract.
+
+**Status.** The only implementation of the trait today is `MemoryStore`, which
+is volatile and local to one process. An adapter for replicated chains is
+waiting for these operations in `threefs-storage`. Nothing here has been
+benchmarked against DeepSeek 3FS.
+
+## What differs from upstream, and why
+
+Upstream refers to `deepseek-ai/3FS` at `690c46a`.
+
+| Topic | Upstream | Here | Reason |
+| --- | --- | --- | --- |
+| KVCache blob | Metadata and data in two chunks of one chain | One chunk. Larger blobs add immutable parts | One lookup, and a blob cannot tear |
+| Blob larger than a chunk | One larger chunk or EC fragments | Parts spread over the chains of the tree | Images are limited to 1 MiB, and parts load in parallel |
+| Chain choice | Hash modulo table or partition size | Jump hashing | Growing 50 chains to 55 moves about 9% of keys, not nearly all |
+| BlobKV put | Pending record, chunks, key records, closing update | Chunks, key records | No durable intent to write and close |
+| BlobKV garbage | Pending and candidate records drive maintenance | Maintenance scans chunks | Pays for the shorter put with a periodic scan |
+| Chunk directory | Footer | Header | Readable without knowing the chunk length |
+| Location of a value | Chain table and version | Chain ID | Independent of later table changes |
+
+The scan is the main cost of the simpler BlobKV put. It reads each chunk's
+directory and the records it names, even where nothing died.
+
+## Safety of reclamation
+
+A chunk or part that nobody refers to is removed only after a grace period.
+Its name contains its creation time. The writer that created it stops trying
+to publish it after half that period, by whichever of its steady and wall
+clocks advanced further. The other half must cover clock skew and the longest
+time that storage may delay a call. Under that assumption, an old unreferenced
+object stays unreferenced, because relocation only ever refers to new chunks.
+
+Readers have no deadline. A reader that finds a chunk gone reads the head or
+record again. If that has not changed, the client reports missing data.
+
+BlobKV timestamps come from clients. Clock skew between clients can therefore
+order concurrent writes against real time, as it can upstream. Tombstones stay
+until `purge_tombstones` is called with a retention period.
+
+## Not implemented
+
+- Access timestamps, erasure-coded placement, and migration between layouts
+- A named table catalog, table statistics, and dropping a table
+- Streaming reads and writes of a single BlobKV value
+- Command-line access. `threefs kvcache` and `threefs blobkv` fail explicitly
+
+Storage currently keeps a tombstone for every removed chunk forever. Compaction
+names each chunk only once, so those tombstones accumulate until storage can
+reclaim them.

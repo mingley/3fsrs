@@ -10,7 +10,13 @@ publish.workspace = true
 description = "Unified async FS, KVCache, BlobKV, USRBIO, and FUSE client surfaces for 3fsrs"
 
 [dependencies]
+bytes.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 threefs-core.workspace = true
+threefs-storage.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

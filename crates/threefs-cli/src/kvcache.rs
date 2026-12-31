@@ -2,10 +2,11 @@
 
 use std::io::Write;
 
-use threefs_core::Result;
+use threefs_core::{Result, ThreeFsError};
 
 pub fn run(_args: &[String], _out: &mut impl Write) -> Result<()> {
-    threefs_client::KvCacheClient::connect("local").map(|_| ())
+    // The client library needs a chain backend before it can run here.
+    Err(ThreeFsError::unimplemented("threefs kvcache"))
 }
 
 #[cfg(test)]
