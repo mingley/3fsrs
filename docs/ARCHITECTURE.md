@@ -337,6 +337,8 @@ sealed key. Plain reads of it fail. `read_versioned` and
 Pages are not snapshots. If the selected replica has a pending write for any
 key in the page, the tail answers for the whole page. A key whose first write
 has not committed there is left out. Tombstones are skipped unless requested.
+A reverse listing starts at the last key, so a limit of one finds the last
+live key of a prefix.
 A page examines at most 256 keys and returns a cursor even if it skipped them
 all. It stops early after about 1 MiB of rows or 8 MiB of disk reads. The
 engine can only read whole extents, so describing a key whose header is not

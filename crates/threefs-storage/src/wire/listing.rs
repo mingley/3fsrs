@@ -1,6 +1,6 @@
 //! Method 112. After the common key, which is ignored, a query has an ID-sized
-//! prefix, the exclusive start (or zero), a u16 row limit and a byte that asks
-//! for tombstones. A reply starts with a tag. Rows have an ID, a u32 version
+//! prefix, the exclusive start (or zero), a u16 row limit and three flags for
+//! tombstones, reverse order and an audit. A reply starts with a tag. Rows have an ID, a u32 version
 //! and a state byte, then a u32 length and descriptor bytes as required.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -21,33 +21,39 @@ const SEALED: u8 = 2;
 const _: () =
     assert!(LIST_BYTES + 2 * (MAX_KEY + 2) + 16 + MAX_DESCRIPTOR <= threefs_proto::MAX_PAYLOAD_LEN);
 
-pub(super) fn write_query(out: &mut BytesMut, query: &ListQuery) -> Result<()> {
+pub(super) fn write_query(out: &mut BytesMut, query: &ListQuery, audit: bool) -> Result<()> {
     query.validate()?;
     out.put_u16(query.prefix.len() as u16);
     out.extend_from_slice(&query.prefix);
     put_id(out, query.after.as_ref())?;
     out.put_u16(query.limit);
-    out.put_u8(query.tombstones.into());
+    for flag in [query.tombstones, query.reverse, audit] {
+        out.put_u8(flag.into());
+    }
     Ok(())
 }
 
-pub(super) fn read_query(input: &mut Bytes) -> Result<ListQuery> {
+fn flag(input: &mut Bytes) -> Result<bool> {
+    match input.try_get_u8().map_err(|_| invalid())? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
+pub(super) fn read_query(input: &mut Bytes) -> Result<(ListQuery, bool)> {
     let query = ListQuery {
         prefix: get_key_bytes(input)?,
         after: get_id(input)?,
         limit: input.try_get_u16().map_err(|_| invalid())?,
-        tombstones: match input.try_get_u8().map_err(|_| invalid())? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid()),
-        },
+        tombstones: flag(input)?,
+        reverse: flag(input)?,
     };
     query.validate()?;
-    Ok(query)
+    Ok((query, flag(input)?))
 }
 
-pub(super) fn write_page(out: &mut BytesMut, query: &ListQuery, page: &ListPage) -> Result<()> {
-    query.check(page)?;
+pub(super) fn write_page(out: &mut BytesMut, page: &ListPage) -> Result<()> {
     out.put_u8(PAGE);
     out.put_u16(page.entries.len() as u16);
     for row in &page.entries {

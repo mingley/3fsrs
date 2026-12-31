@@ -141,6 +141,7 @@ impl Cluster {
             after,
             limit: MAX_LIST_ROWS,
             tombstones,
+            reverse: false,
         };
         self.chain.list(at, &query).await
     }
@@ -387,6 +388,7 @@ async fn a_dirty_page_shows_committed_versions_only() -> Result<()> {
         after: None,
         limit: 1,
         tombstones: false,
+        reverse: false,
     };
     let page = c.chain.list(HEAD, &query).await?;
     assert_eq!(page.entries[0].id, key(1));
@@ -435,6 +437,7 @@ async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
                 after: None,
                 limit,
                 tombstones,
+                reverse: false,
             };
             let mut sizes = Vec::new();
             let mut seen = Vec::new();
@@ -460,6 +463,7 @@ async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
         after,
         limit,
         tombstones: false,
+        reverse: false,
     };
     for bad in [
         query("p", None, 0),
@@ -478,5 +482,83 @@ async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
         .list(Uid(1), HEAD, &query("", None, MAX_LIST_ROWS))
         .await?;
     assert_eq!(page.entries[0].id, live[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reverse_page_of_one_finds_the_last_live_key_even_when_dirty() -> Result<()> {
+    let c = Cluster::new("reverse", 2)?;
+    let key = |name: &'static str| ChunkId::new(name.as_bytes());
+    for name in ["a9", "b1", "b2", "b3", "b4", "b\u{7f}", "c0"] {
+        c.update(
+            &key(name),
+            request(1, 1),
+            Guard::Any,
+            Mutation::Put("v".into()),
+        )
+        .await?;
+    }
+    for name in ["b3", "b\u{7f}"] {
+        c.update(&key(name), request(1, 2), Guard::Any, Mutation::Remove)
+            .await?;
+    }
+    let mut query = ListQuery {
+        prefix: "b".into(),
+        after: None,
+        limit: 1,
+        tombstones: false,
+        reverse: true,
+    };
+    let ids = |page: &ListPage| {
+        page.entries
+            .iter()
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>()
+    };
+    // Clean, then with a write in flight on a tombstone that sorts behind the
+    // last live key, so that the tail has to skip that tombstone itself.
+    for dirty in [false, true] {
+        if dirty {
+            c.arm(3, false);
+            let lost = c
+                .update(
+                    &key("b\u{7f}"),
+                    request(1, 3),
+                    at(2),
+                    Mutation::Put("x".into()),
+                )
+                .await;
+            assert_eq!(code(lost), StatusCode::TimedOut);
+            c.disarm();
+        }
+        for node in PEERS {
+            query.after = None;
+            let mut seen = Vec::new();
+            loop {
+                let page = c.chain.list(node, &query).await?;
+                seen.extend(ids(&page));
+                let Some(next) = page.next else { break };
+                assert_eq!(Some(&next), seen.last());
+                query.after = Some(next);
+            }
+            assert_eq!(seen, [key("b4"), key("b2"), key("b1")]);
+            // Strictly before the cursor, which need not exist.
+            query.after = Some(key("b3x"));
+            let all = ListQuery {
+                limit: 9,
+                tombstones: true,
+                ..query.clone()
+            };
+            let page = c.chain.list(node, &all).await?;
+            assert_eq!(ids(&page), [key("b3"), key("b2"), key("b1")]);
+            assert_eq!(page.entries[0].state, EntryState::Removed);
+            assert!(page.next.is_none());
+        }
+    }
+    query.after = Some(key("a9"));
+    assert_eq!(
+        code(c.chain.list(HEAD, &query).await),
+        StatusCode::InvalidArgument
+    );
     Ok(())
 }

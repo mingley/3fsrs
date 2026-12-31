@@ -66,7 +66,12 @@ pub enum Request {
     },
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
-    List(ListQuery),
+    List {
+        query: ListQuery,
+        /// Also report tombstones that the query does not select, so that the
+        /// caller can compare versions.
+        audit: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,8 +370,8 @@ impl Request {
             }
             Self::InspectWrite(_) => return Err(invalid()),
             Self::Verify => VERIFY,
-            Self::List(query) => {
-                listing::write_query(&mut out, query)?;
+            Self::List { query, audit } => {
+                listing::write_query(&mut out, query, *audit)?;
                 LIST
             }
             Self::Forward(image) => {
@@ -436,7 +441,10 @@ impl Request {
                 Self::InspectWrite(len)
             }
             VERIFY => Self::Verify,
-            LIST => Self::List(listing::read_query(&mut input)?),
+            LIST => {
+                let (query, audit) = listing::read_query(&mut input)?;
+                Self::List { query, audit }
+            }
             STAGE => Self::Stage(Image::read(&mut input)?),
             FORWARD => Self::Forward(Image::read(&mut input)?),
             PUBLISH => Self::Publish(Image::read(&mut input)?),
@@ -567,10 +575,11 @@ impl Reply {
                 }
                 put_id(&mut out, next.as_ref())?;
             }
-            (Self::Listing(page), Request::List(query)) => {
-                listing::write_page(&mut out, &query, page)?;
+            (Self::Listing(page), Request::List { query, audit }) => {
+                query.check(page, audit)?;
+                listing::write_page(&mut out, page)?;
             }
-            (Self::Unsettled(floors), Request::List(_)) => {
+            (Self::Unsettled(floors), Request::List { .. }) => {
                 listing::write_floors(&mut out, floors)?;
             }
             _ => return Err(invalid()),
@@ -708,12 +717,16 @@ mod tests {
             ids: vec![key.clone()],
             next: Some(ChunkId::new([1])),
         };
-        let list = Request::List(ListQuery {
-            prefix: Bytes::from_static(&[0]),
-            after: Some(ChunkId::new([0])),
-            limit: 3,
-            tombstones: true,
-        });
+        let list = Request::List {
+            query: ListQuery {
+                prefix: Bytes::from_static(&[0]),
+                after: Some(ChunkId::new([0])),
+                limit: 3,
+                tombstones: true,
+                reverse: false,
+            },
+            audit: false,
+        };
         let row = |n, state| crate::ListEntry {
             id: ChunkId::new([0, n]),
             version: ChunkVer(7),

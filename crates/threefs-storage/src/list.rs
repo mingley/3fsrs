@@ -20,13 +20,17 @@ pub(crate) const LIST_LOAD_BYTES: usize = 8 << 20;
 pub struct ListQuery {
     /// Only keys that start with these bytes. Empty selects every key.
     pub prefix: Bytes,
-    /// Only keys strictly after this one, which must start with the prefix.
+    /// Only keys strictly after this one in the direction of the listing. It
+    /// must start with the prefix but need not exist.
     pub after: Option<ChunkId>,
     /// The most rows to return, in 1..=[`MAX_LIST_ROWS`].
     pub limit: u16,
     /// Also report removed keys. They are otherwise skipped, but still have
     /// to be examined and count towards the work of a page.
     pub tombstones: bool,
+    /// From the last key to the first. With a limit of one this finds the last
+    /// key of a prefix, unless a long run of tombstones follows it.
+    pub reverse: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +61,7 @@ impl ListEntry {
     }
 }
 
-/// Rows in ascending key order.
+/// Rows in key order, descending for a reverse listing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ListPage {
     /// Can be short or even empty while `next` is set.
@@ -90,24 +94,39 @@ impl ListQuery {
         Ok(())
     }
 
+    /// Whether a listing in this direction visits `a` before `b`.
+    pub(crate) fn precedes(&self, a: &ChunkId, b: &ChunkId) -> bool {
+        if self.reverse { a > b } else { a < b }
+    }
+
+    /// Whether a row counts towards the limit.
+    pub(crate) fn selects(&self, state: &EntryState) -> bool {
+        self.tombstones || *state != EntryState::Removed
+    }
+
     /// Whether `page` can answer this query. A cursor must make progress and
-    /// not precede any row that it accompanies.
-    pub(crate) fn check(&self, page: &ListPage) -> Result<()> {
+    /// not precede any row that it accompanies. An `audit` also reports all
+    /// tombstones it met, on top of the rows that the query selects.
+    pub(crate) fn check(&self, page: &ListPage, audit: bool) -> Result<()> {
         let mut last = self.after.as_ref();
-        let mut ascending = page.entries.iter().all(|row| {
-            let ok = last.is_none_or(|last| *last < row.id)
+        let mut ordered = page.entries.iter().all(|row| {
+            let ok = last.is_none_or(|last| self.precedes(last, &row.id))
                 && row.id.as_bytes().starts_with(&self.prefix)
                 && row.version.get() != 0
-                && (self.tombstones || row.state != EntryState::Removed);
+                && (audit || self.selects(&row.state));
             last = Some(&row.id);
             ok
         });
         if let Some(next) = &page.next {
-            ascending &= next.as_bytes().starts_with(&self.prefix)
+            ordered &= next.as_bytes().starts_with(&self.prefix)
                 && Some(next) != self.after.as_ref()
-                && last.is_none_or(|last| last <= next);
+                && last.is_none_or(|last| !self.precedes(next, last));
         }
-        if !ascending || page.entries.len() > usize::from(self.limit) {
+        let selected = page.entries.iter().filter(|row| self.selects(&row.state));
+        if !ordered
+            || page.entries.len() > usize::from(MAX_LIST_ROWS)
+            || selected.count() > usize::from(self.limit)
+        {
             return Err(invalid("list page does not match the query"));
         }
         Ok(())

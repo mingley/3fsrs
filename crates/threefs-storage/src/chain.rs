@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use crate::gates::KeyGates;
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
 use crate::wire::{self, Image, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View};
-use crate::{EntryState, ListPage, ListQuery, ReadRange, batch};
+use crate::{ListPage, ListQuery, ReadRange, batch};
 
 /// A single coordinator for an ordered set of durable replicas. Share this
 /// instance between writers. Never attach an empty or stale disk as a serving
@@ -271,12 +271,15 @@ impl<T: Transport> Chain<T> {
         )
     }
 
-    async fn fetch_list(&self, at: NodeId, query: &ListQuery) -> Result<Reply> {
+    async fn fetch_list(&self, at: NodeId, query: &ListQuery, audit: bool) -> Result<Reply> {
         // The common key only has to be valid.
-        let request = Request::List(query.clone());
+        let request = Request::List {
+            query: query.clone(),
+            audit,
+        };
         let reply = self.rpc(at, &ChunkId::new(b"_"), request).await?;
         if let Reply::Listing(page) = &reply {
-            query.check(page)?;
+            query.check(page, audit)?;
         }
         Ok(reply)
     }
@@ -301,30 +304,24 @@ impl<T: Transport> Chain<T> {
         }
         query.validate()?;
         let _serving = self.maintenance.read().await;
-        let floors = match self.fetch_list(at, query).await? {
+        let floors = match self.fetch_list(at, query, false).await? {
             Reply::Listing(page) => return Ok(page),
             Reply::Unsettled(floors) if at != self.tail() => floors,
-            _ => return Err(invalid("expected a listing or a non-tail redirect")),
+            Reply::Unsettled(_) => return Err(conflict("tail cannot contain pending writes")),
+            _ => return Err(invalid("expected a listing")),
         };
-        // Ask for tombstones to check that no version regressed.
-        let all = ListQuery {
-            tombstones: true,
-            ..query.clone()
-        };
-        let Reply::Listing(mut page) = self.fetch_list(self.tail(), &all).await? else {
+        // Audit tombstones as well to check that no version regressed.
+        let Reply::Listing(mut page) = self.fetch_list(self.tail(), query, true).await? else {
             return Err(conflict("tail cannot contain pending writes"));
         };
         for (id, floor) in &floors {
-            if page.next.as_ref().is_none_or(|next| id <= next) {
-                let row = page.entries.binary_search_by(|row| row.id.cmp(id));
-                if row.map_or(true, |i| page.entries[i].version < *floor) {
-                    return Err(diverged());
-                }
+            let examined = page.next.as_ref().is_none_or(|n| !query.precedes(n, id));
+            let row = page.entries.iter().find(|row| row.id == *id);
+            if examined && row.is_none_or(|row| row.version < *floor) {
+                return Err(diverged());
             }
         }
-        if !query.tombstones {
-            page.entries.retain(|row| row.state != EntryState::Removed);
-        }
+        page.entries.retain(|row| query.selects(&row.state));
         Ok(page)
     }
 

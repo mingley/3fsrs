@@ -619,6 +619,27 @@ impl ChunkEngine {
         )
     }
 
+    /// Like [`Self::sync_page`] from the last record to the first. Covers IDs
+    /// strictly before `before`. Resume by passing `next`, which here is the
+    /// last ID of this page.
+    pub fn sync_page_back(
+        &self,
+        prefix: &[u8],
+        before: Option<&ChunkId>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<SyncPage> {
+        let index = self.metadata.index.read().unwrap();
+        scan::scan_back(
+            &index.committed,
+            &index.pending,
+            prefix,
+            before,
+            max_rows,
+            max_bytes,
+        )
+    }
+
     /// Replace the metadata log with one that holds only live entries. The
     /// engine does this by itself once most of the log is obsolete. Reads and
     /// writes keep running. Return after the new log is durable.

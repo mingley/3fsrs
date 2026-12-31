@@ -18,9 +18,7 @@ use crate::wire::{
     BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary,
     View,
 };
-use crate::{
-    Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
-};
+use crate::{Content, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned};
 
 #[derive(Default)]
 struct KeyLocks(Mutex<BTreeMap<ChunkId, Arc<RwLock<()>>>>);
@@ -189,7 +187,7 @@ impl Replica {
                 })?;
                 return Ok(packet.response(body.expect("read from disk")));
             }
-            Request::List(query) => self.list(&query)?,
+            Request::List { query, audit } => self.list(&query, audit)?,
             Request::Inspect => self
                 .locks
                 .run(&id, true, || self.inspect(&id, false, None))?,
@@ -465,25 +463,28 @@ impl Replica {
 
     // The engine index knows the size of an image but not what it holds, and
     // can only return an extent whole. Without a cached header, read it all.
-    fn list(&self, query: &ListQuery) -> Result<Reply> {
-        let start = query.after.as_ref().map(list::successor);
+    fn list(&self, query: &ListQuery, audit: bool) -> Result<Reply> {
         let limit = usize::from(query.limit);
-        let scan = self.engine.sync_page(
-            &query.prefix,
-            start.as_ref(),
-            MAX_LIST_ROWS.into(),
-            LIST_BYTES,
-        )?;
+        let (prefix, rows) = (&query.prefix, usize::from(MAX_LIST_ROWS));
+        let scan = if query.reverse {
+            self.engine
+                .sync_page_back(prefix, query.after.as_ref(), rows, LIST_BYTES)?
+        } else {
+            let start = query.after.as_ref().map(list::successor);
+            self.engine
+                .sync_page(prefix, start.as_ref(), rows, LIST_BYTES)?
+        };
         let settles = self.settles();
         if !settles && scan.entries.iter().take(limit).any(|entry| entry.pending) {
             return self.unsettled(&scan, limit);
         }
         let mut page = ListPage::default();
+        let mut selected = 0;
         let mut encoded = 0;
         let mut loaded = 0;
         for entry in &scan.entries {
             let id = &entry.meta.id;
-            if page.entries.len() == limit || encoded >= LIST_BYTES || loaded >= LIST_LOAD_BYTES {
+            if selected == limit || encoded >= LIST_BYTES || loaded >= LIST_LOAD_BYTES {
                 return Ok(Reply::Listing(page));
             }
             let state = self.locks.run(id, true, || {
@@ -501,7 +502,9 @@ impl Replica {
             })?;
             match state {
                 Some(ReadState::Visible(Some((version, state)))) => {
-                    if query.tombstones || state != EntryState::Removed {
+                    let counts = query.selects(&state);
+                    selected += usize::from(counts);
+                    if audit || counts {
                         let row = ListEntry {
                             id: id.clone(),
                             version,
@@ -636,6 +639,7 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EntryState;
     use std::fs;
     use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
@@ -1308,13 +1312,15 @@ mod tests {
             EPOCH,
             false,
         );
-        let query = |limit, tombstones| {
-            Request::List(ListQuery {
+        let query = |limit, tombstones| Request::List {
+            query: ListQuery {
                 prefix: Bytes::new(),
                 after: None,
                 limit,
                 tombstones,
-            })
+                reverse: false,
+            },
+            audit: false,
         };
         // The cache keeps only the header of a large written image.
         let large = Bytes::from(vec![7; crate::MAX_VALUE]);
@@ -1397,8 +1403,13 @@ mod tests {
                 after,
                 limit: 256,
                 tombstones: false,
+                reverse: false,
             };
-            let Reply::Listing(page) = run(&r, Request::List(query))? else {
+            let list = Request::List {
+                query,
+                audit: false,
+            };
+            let Reply::Listing(page) = run(&r, list)? else {
                 panic!("expected a page")
             };
             sizes.push(page.entries.len());

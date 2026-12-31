@@ -3,6 +3,7 @@
 //! pin extents or hold the guard while waiting on another replica.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use threefs_core::{ChunkId, Result, StatusCode, ThreeFsError};
@@ -23,6 +24,7 @@ pub struct SyncEntry {
 pub struct SyncPage {
     pub entries: Vec<SyncEntry>,
     /// First unconsumed full ID, inclusive on resume. None ends this prefix.
+    /// The last consumed ID, exclusive on resume, for a page in reverse.
     pub next: Option<ChunkId>,
     /// Logical record bytes only. Each row uses u32 ID length, the full ID,
     /// u32 version, u32 data length, u32 CRC32C and one pending byte. A wire
@@ -49,6 +51,26 @@ pub(crate) fn scan(
     )
 }
 
+/// The rows of `prefix` before `before`, from the last to the first.
+pub(crate) fn scan_back(
+    committed: &BTreeMap<ChunkId, Arc<Chunk>>,
+    pending: &BTreeMap<ChunkId, Arc<Chunk>>,
+    prefix: &[u8],
+    before: Option<&ChunkId>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<SyncPage> {
+    merge_back(
+        committed,
+        pending,
+        prefix,
+        before,
+        max_rows,
+        max_bytes,
+        |chunk| chunk.meta(),
+    )
+}
+
 // Seek each index once. One lookahead per index suffices even with duplicates
 // or a long run of pending-only keys. Project only the metadata that will fit.
 fn merge<T>(
@@ -60,32 +82,90 @@ fn merge<T>(
     max_bytes: usize,
     meta: impl Fn(&T) -> &ChunkMeta,
 ) -> Result<SyncPage> {
+    check_cursor(prefix, start)?;
+    let first = ChunkId::new(prefix);
+    let lower = start.unwrap_or(&first);
+    collect(
+        committed.range(lower..),
+        pending.range(lower..),
+        |a, b| a < b,
+        prefix,
+        (max_rows, max_bytes),
+        meta,
+    )
+}
+
+fn merge_back<T>(
+    committed: &BTreeMap<ChunkId, T>,
+    pending: &BTreeMap<ChunkId, T>,
+    prefix: &[u8],
+    before: Option<&ChunkId>,
+    max_rows: usize,
+    max_bytes: usize,
+    meta: impl Fn(&T) -> &ChunkMeta,
+) -> Result<SyncPage> {
+    check_cursor(prefix, before)?;
+    let first = ChunkId::new(prefix);
+    let end = prefix_end(prefix);
+    let upper = before.or(end.as_ref());
+    let bounds = (
+        Bound::Included(&first),
+        upper.map_or(Bound::Unbounded, Bound::Excluded),
+    );
+    let mut page = collect(
+        committed.range(bounds).rev(),
+        pending.range(bounds).rev(),
+        |a, b| a > b,
+        prefix,
+        (max_rows, max_bytes),
+        meta,
+    )?;
+    // No ID is known to directly precede another, so resume from the end of
+    // this page instead of the start of the next.
+    if page.next.is_some() {
+        page.next = page.entries.last().map(|entry| entry.meta.id.clone());
+    }
+    Ok(page)
+}
+
+fn check_cursor(prefix: &[u8], cursor: Option<&ChunkId>) -> Result<()> {
+    if cursor.is_some_and(|id| !id.as_bytes().starts_with(prefix)) {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            "cursor outside prefix",
+        ));
+    }
+    Ok(())
+}
+
+/// The smallest ID after everything that starts with `prefix`, if any.
+fn prefix_end(prefix: &[u8]) -> Option<ChunkId> {
+    let last = prefix.iter().rposition(|&byte| byte != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(ChunkId::new(end))
+}
+
+fn collect<'a, T: 'a>(
+    committed: impl Iterator<Item = (&'a ChunkId, &'a T)>,
+    pending: impl Iterator<Item = (&'a ChunkId, &'a T)>,
+    precedes: impl Fn(&ChunkId, &ChunkId) -> bool,
+    prefix: &[u8],
+    (max_rows, max_bytes): (usize, usize),
+    meta: impl Fn(&T) -> &ChunkMeta,
+) -> Result<SyncPage> {
     if max_rows == 0 || max_bytes == 0 {
         return Err(ThreeFsError::new(
             StatusCode::InvalidArgument,
             "scan limits must be positive",
         ));
     }
-    let first;
-    let lower = match start {
-        Some(id) if id.as_bytes().starts_with(prefix) => id,
-        Some(_) => {
-            return Err(ThreeFsError::new(
-                StatusCode::InvalidArgument,
-                "cursor outside prefix",
-            ));
-        }
-        None => {
-            first = ChunkId::new(prefix);
-            &first
-        }
-    };
-    let mut committed = committed.range(lower..).peekable();
-    let mut pending = pending.range(lower..).peekable();
+    let mut committed = committed.peekable();
+    let mut pending = pending.peekable();
     let mut page = SyncPage::default();
     loop {
         let (id, chunk, staged) = if let Some((id, c)) =
-            committed.next_if(|(k, _)| pending.peek().is_none_or(|(p, _)| k < p))
+            committed.next_if(|(k, _)| pending.peek().is_none_or(|(p, _)| precedes(k, p)))
         {
             (id, c, false)
         } else if let Some((id, p)) = pending.next() {
@@ -196,6 +276,83 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_pages_match_the_reversed_model_at_every_cursor() -> Result<()> {
+        let keys: [&[u8]; 6] = [b"", b"\x01", b"\x01\xff", b"\x02", b"\xff", b"\xff\xff"];
+        for mask in 0..1u32 << (2 * keys.len()) {
+            let mut committed = BTreeMap::new();
+            let mut pending = BTreeMap::new();
+            for (i, bytes) in keys.iter().enumerate() {
+                let id = ChunkId::new(*bytes);
+                if mask & (1 << (2 * i)) != 0 {
+                    committed.insert(id.clone(), row(&id, 1));
+                }
+                if mask & (2 << (2 * i)) != 0 {
+                    pending.insert(id.clone(), row(&id, 2));
+                }
+            }
+            let mut model = committed.clone();
+            model.extend(pending.clone());
+            for prefix in [b"".as_slice(), b"\x01", b"\x01\xff", b"\xff"] {
+                let expected: Vec<_> = model
+                    .values()
+                    .rev()
+                    .filter(|m| m.id.as_bytes().starts_with(prefix))
+                    .map(|m| SyncEntry {
+                        meta: m.clone(),
+                        pending: pending.contains_key(&m.id),
+                    })
+                    .collect();
+                let read = |before: Option<&ChunkId>, rows, budget| {
+                    merge_back(&committed, &pending, prefix, before, rows, budget, |m| m)
+                };
+                // A cursor need not exist. It is exclusive either way.
+                for cursor in keys.iter().filter(|key| key.starts_with(prefix)) {
+                    let cursor = ChunkId::new(*cursor);
+                    let page = read(Some(&cursor), usize::MAX, usize::MAX)?;
+                    let rest: Vec<_> = expected
+                        .iter()
+                        .filter(|entry| entry.meta.id < cursor)
+                        .cloned()
+                        .collect();
+                    assert_eq!(page.entries, rest);
+                    assert!(page.next.is_none());
+                }
+                for (rows, budget) in [(1, usize::MAX), (3, 38), (usize::MAX, usize::MAX)] {
+                    let mut cursor = None;
+                    let mut rest = expected.as_slice();
+                    loop {
+                        let page = read(cursor.as_ref(), rows, budget)?;
+                        let (now, later) = rest.split_at(page.entries.len());
+                        assert_eq!(page.entries, now);
+                        let cost = |e: &SyncEntry| 17 + e.meta.id.as_bytes().len();
+                        assert_eq!(page.encoded_bytes, now.iter().map(cost).sum::<usize>());
+                        assert!(now.len() <= rows && page.encoded_bytes <= budget);
+                        let last = now.last().map(|e| e.meta.id.clone());
+                        assert_eq!(page.next, last.filter(|_| !later.is_empty()));
+                        // Stopping early needs a reason.
+                        assert!(later.first().is_none_or(|next| {
+                            now.len() == rows || page.encoded_bytes + cost(next) > budget
+                        }));
+                        rest = later;
+                        cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(rest.is_empty());
+                }
+            }
+        }
+        let empty = BTreeMap::new();
+        let outside = ChunkId::new(b"x");
+        for (before, rows, budget) in [(Some(&outside), 1, 1), (None, 0, 1), (None, 1, 0)] {
+            let page = merge_back(&empty, &empty, b"p", before, rows, budget, |m| m);
+            assert_eq!(page.unwrap_err().code(), StatusCode::InvalidArgument);
         }
         Ok(())
     }
