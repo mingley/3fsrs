@@ -10,7 +10,13 @@ publish.workspace = true
 description = "Pure-Rust Reed-Solomon erasure coding and CR-to-EC background worker for 3fsrs"
 
 [dependencies]
+bytes.workspace = true
 threefs-core.workspace = true
 
-[lints]
-workspace = true
+# `deny` instead of the workspace's `forbid`, so that the kernel module alone
+# can opt in to vector instructions. See AGENTS.md for the conditions.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

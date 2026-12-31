@@ -19,7 +19,7 @@ tests exist and pass.
 | `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission. Multi-host reconfiguration, online repair and device scheduling are `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `unimplemented` |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
-| `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `unimplemented` |
+| `tests/erasure_coding/` (RS codec, convert, resync scheduling) | `threefs-ec` | Phase 7 | `pass` for the [codec](ERASURE_CODING.md). Conversion and resync are `unimplemented` |
 | `tests/gc_worker/` (scanner, access stats, top-K, eviction rules) | `threefs-gc` | Phase 7 | `unimplemented` |
 | `tests/kvcache/` & `tests/kvcache_lib_inmemory/` | `threefs-client` | Phase 8 | `unimplemented` |
 | `tests/blob_kv/`, `tests/blob_kv_e2e/`, `tests/blobdir/` | `threefs-client` | Phase 8 | `unimplemented` |

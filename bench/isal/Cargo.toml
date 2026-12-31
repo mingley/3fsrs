@@ -1,0 +1,14 @@
+# A separate process that times Intel ISA-L, the C library DeepSeek 3FS calls
+# for erasure coding. It is outside the 3fsrs workspace and no 3fsrs crate
+# depends on it or links with it. See docs/ERASURE_CODING.md to build it.
+[package]
+name = "isal-load"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace]

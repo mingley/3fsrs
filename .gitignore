@@ -4,3 +4,4 @@
 *.swp
 .DS_Store
 /bench/upstream/target/
+/bench/isal/target/

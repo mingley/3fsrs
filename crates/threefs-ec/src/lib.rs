@@ -1,11 +1,18 @@
 //! Pure-Rust Reed-Solomon erasure coding and background CR-to-EC worker for `3fsrs`.
 //!
-//! Planned Phase 7 responsibilities (referencing `src/erasure_coding` and
+//! Phase 7 responsibilities (referencing `src/erasure_coding` and
 //! `src/ec_worker` in upstream `vnext`):
 //! - Reed-Solomon (`k` data + `m` parity fragments over GF(2^8), Cauchy and
 //!   Vandermonde matrices) with scalar reference and differential-tested SIMD;
 //! - background CR-to-EC conversion driven by `CrEcMappingInfo`;
 //! - fragment resync coordination on target failure.
+
+mod codec;
+mod gf;
+mod kernel;
+
+pub use codec::{Recovery, ReedSolomon};
+pub use kernel::Kernel;
 
 use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
 
@@ -47,7 +54,7 @@ pub const fn subsystem_info() -> SubsystemInfo {
         crate_name: "threefs-ec",
         upstream_path: "src/erasure_coding, src/ec_worker",
         target_phase: "Phase 7",
-        state: ImplementationState::BootstrapStub,
+        state: ImplementationState::Partial,
     }
 }
 
