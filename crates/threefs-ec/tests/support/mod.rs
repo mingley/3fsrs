@@ -167,7 +167,12 @@ impl Chains for &Cluster {
         change: Change,
     ) -> Result<ChunkVer> {
         self.operate(chain, |inner| {
-            if Cluster::get(inner, chain, id)?.version != expected {
+            // As in the storage crate, only the exact version of a damaged row
+            // lets it be replaced.
+            let found = inner.tables.get(&chain).and_then(|table| table.get(id));
+            let version = found.map_or(ChunkVer(0), |(version, _)| *version);
+            if version != expected {
+                Cluster::get(inner, chain, id)?;
                 return Err(ThreeFsError::new(
                     StatusCode::PreconditionFailed,
                     "moved on",
@@ -204,16 +209,13 @@ impl Chains for &Cluster {
                     id: id.clone(),
                     version: *version,
                     state: match state {
+                        _ if inner.damaged.contains(&(chain, id.clone())) => RowState::Damaged,
                         State::Absent => RowState::Absent,
                         State::Data(data) => RowState::Data(data.len() as u32),
                         State::Sealed(descriptor) => RowState::Sealed(descriptor.clone()),
                     },
                 })
                 .collect();
-            // As in the storage crate, a listing cannot pass a damaged row.
-            for row in &rows {
-                Cluster::get(inner, chain, &row.id)?;
-            }
             let next = rows.last().map(|row| row.id.clone());
             Ok((rows, next))
         })

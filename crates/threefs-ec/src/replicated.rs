@@ -155,35 +155,21 @@ where
         for &node in &member.peers {
             match member.chain.list(node, &query).await {
                 Ok(page) => {
-                    let rows = page.entries.into_iter().map(|entry| {
-                        let state = match entry.state {
+                    let rows = page.entries.into_iter().map(|entry| Row {
+                        id: entry.id,
+                        version: entry.version,
+                        state: match entry.state {
                             EntryState::Removed => RowState::Absent,
                             EntryState::Live(len) => RowState::Data(len),
                             EntryState::Sealed(descriptor) => RowState::Sealed(descriptor),
-                            EntryState::Damaged => return Err(damaged(&entry.id)),
-                        };
-                        Ok(Row {
-                            id: entry.id,
-                            version: entry.version,
-                            state,
-                        })
+                            EntryState::Damaged => RowState::Damaged,
+                        },
                     });
-                    // Another replica may have an intact copy.
-                    match rows.collect() {
-                        Ok(rows) => return Ok((rows, page.next)),
-                        Err(error) => failure = Some(error),
-                    }
+                    return Ok((rows.collect(), page.next));
                 }
                 Err(error) => failure = Some(error),
             }
         }
         Err(failure.unwrap_or_else(|| ThreeFsError::new(StatusCode::Unavailable, "no replica")))
     }
-}
-
-pub(crate) fn damaged(id: &ChunkId) -> ThreeFsError {
-    ThreeFsError::new(
-        StatusCode::ChecksumMismatch,
-        format!("chunk {:02x?} is damaged", id.as_bytes()),
-    )
 }

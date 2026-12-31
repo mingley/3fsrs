@@ -1,6 +1,7 @@
 //! What erasure coding needs from replicated storage.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result};
@@ -34,6 +35,9 @@ pub enum RowState {
     Absent,
     Data(u32),
     Sealed(Bytes),
+    /// The copy that was listed is unreadable. Another replica may be intact.
+    /// An update that expects this version works all the same.
+    Damaged,
 }
 
 /// Every operation replaces the whole value.
@@ -84,4 +88,34 @@ pub trait Chains: Send + Sync {
         after: Option<&ChunkId>,
         limit: u16,
     ) -> impl Future<Output = Result<(Vec<Row>, Option<ChunkId>)>> + Send;
+}
+
+impl<C: Chains> Chains for Arc<C> {
+    fn available(&self, chain: ChainId) -> bool {
+        (**self).available(chain)
+    }
+
+    async fn read(&self, chain: ChainId, id: &ChunkId, offset: u32, len: u32) -> Result<Versioned> {
+        (**self).read(chain, id, offset, len).await
+    }
+
+    async fn update(
+        &self,
+        chain: ChainId,
+        id: &ChunkId,
+        expected: ChunkVer,
+        change: Change,
+    ) -> Result<ChunkVer> {
+        (**self).update(chain, id, expected, change).await
+    }
+
+    async fn list(
+        &self,
+        chain: ChainId,
+        prefix: &[u8],
+        after: Option<&ChunkId>,
+        limit: u16,
+    ) -> Result<(Vec<Row>, Option<ChunkId>)> {
+        (**self).list(chain, prefix, after, limit).await
+    }
 }

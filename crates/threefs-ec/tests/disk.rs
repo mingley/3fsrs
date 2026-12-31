@@ -160,8 +160,10 @@ async fn stripes_survive_restarts_lost_disks_and_damage() -> Result<()> {
     let mut worker = worker(disks.chains()?, &layout);
     check(worker.store(), &expected).await?;
     let report = worker.maintain(now, true).await;
-    // A damaged row still ends the listing of its chain, which is reported.
-    assert_eq!((report.rewritten, report.failed), (5, 1), "{report:?}");
+    assert_eq!((report.rewritten, report.failed), (5, 0), "{report:?}");
+    let report = worker.maintain(now, true).await;
+    assert_eq!((report.removed, report.failed), (30, 0), "{report:?}");
+    assert_eq!(worker.maintain(now, true).await, Report::default());
     check(worker.store(), &expected).await?;
     for &chain in &layout.chains[1..3] {
         worker.store().chains().set_available(chain, false);

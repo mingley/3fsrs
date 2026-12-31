@@ -23,7 +23,7 @@ mod worker;
 pub use chains::{Chains, Change, Row, RowState, State, Versioned};
 pub use codec::{Recovery, ReedSolomon};
 pub use kernel::Kernel;
-pub use remote::{Directory, RemoteChains};
+pub use remote::RemoteChains;
 pub use replicated::ChainSet;
 pub use schedule::{Plan, Ran, Schedule, Scheduled};
 pub use store::{EcStore, Sealed, Value};

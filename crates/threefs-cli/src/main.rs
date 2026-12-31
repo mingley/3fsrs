@@ -36,7 +36,7 @@ COMMANDS:
     mgmtd        Manage local routing snapshots (see threefs mgmtd --help)
     storage      Run a storage server or three local replicas (see threefs storage --help)
     meta         [partial] Serve file system metadata, not yet connected to storage
-    ec-worker    [unimplemented] Run the CR-to-EC background worker (Phase 7)
+    ec-worker    Turn cold chunks into erasure-coded stripes (see threefs ec-worker --help)
     gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV locally
     fuse         [partial] Mount a local cluster (see threefs fuse --help)
     fs           [partial] Work with files of a local cluster (see threefs fs --help)

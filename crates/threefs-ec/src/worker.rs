@@ -59,7 +59,8 @@ pub struct Report {
     pub superseded: u64,
     /// Fragments written again after a loss.
     pub repaired: u64,
-    /// Stripes written anew because a stored fragment was damaged.
+    /// Stripes written anew because a fragment was damaged, or because its
+    /// chain is gone and no longer part of the layout.
     pub rewritten: u64,
     /// Fragments of dead or cancelled stripes that were removed.
     pub removed: u64,
@@ -317,8 +318,9 @@ impl<C: Chains> EcWorker<C> {
                     listing.take(&id, &mut found);
                 }
                 let present = fragments.iter().filter(|f| f.known).map(|f| f.chain);
-                if verify || suspicious(source, row.as_ref(), &found, &present.collect::<Vec<_>>())
-                {
+                let present: Vec<_> = present.collect();
+                let homeless = |chain| self.homeless(group, chain);
+                if verify || suspicious(source, row.as_ref(), &found, &present, homeless) {
                     batch.push((id, found));
                 }
                 if batch.len() >= usize::from(PAGE) {
@@ -338,6 +340,12 @@ impl<C: Chains> EcWorker<C> {
                 return report;
             }
         }
+    }
+
+    /// Whether a fragment there is lost for good as far as anyone can tell: the
+    /// chain does not serve, and the mapping has replaced it by another.
+    fn homeless(&self, group: &Group, chain: ChainId) -> bool {
+        !group.layout.chains.contains(&chain) && !self.store.chains().available(chain)
     }
 
     /// Listings are not snapshots, so decide from a fresh read of the key.
@@ -393,7 +401,11 @@ impl<C: Chains> EcWorker<C> {
                 }
                 let removals = fragments.iter().map(|fragment| {
                     let key = fragment.name.fragment(fragment.index);
-                    async move { self.store.remove_fragment(fragment.chain, &key).await }
+                    async move {
+                        self.store
+                            .remove_fragment(fragment.chain, &key, Some(fragment.version))
+                            .await
+                    }
                 });
                 for removed in join(usize::MAX, removals).await {
                     match removed {
@@ -484,16 +496,16 @@ impl<C: Chains> EcWorker<C> {
         let missing: Vec<_> = (0..health.len())
             .filter(|&i| health[i] == Health::Missing)
             .collect();
-        let damaged = health.contains(&Health::Damaged);
-        if missing.is_empty() && !damaged {
+        let homeless = |placed: &crate::Placed| self.homeless(group, placed.chain);
+        let moving = health.contains(&Health::Damaged) || stripe.fragments.iter().any(homeless);
+        if missing.is_empty() && !moving {
             return Ok(());
         }
         let gone = |health: &&Health| matches!(health, Health::Missing | Health::Damaged);
         let lost = health.iter().filter(gone).count();
-        if damaged {
-            // A damaged record cannot be replaced under its own name, because
-            // an update starts by reading it. Move the value to a new stripe.
-            // The old one becomes garbage as soon as the key stops naming it.
+        if moving {
+            // Move the value to a new stripe under the current layout. The
+            // old one becomes garbage as soon as the key stops naming it.
             let value = match self.store.read(source, id).await {
                 Ok(value) => value,
                 Err(error) => return self.classify(error, lost, stripe, report),
@@ -503,7 +515,24 @@ impl<C: Chains> EcWorker<C> {
             {
                 let layout = &group.layout;
                 let sealed = self.store.convert(source, id, version, &data, layout);
-                report.rewritten += u64::from(sealed.await? == Sealed::Yes);
+                if sealed.await? != Sealed::Yes {
+                    return Ok(());
+                }
+                report.rewritten += 1;
+                // No later pass lists the chains that left the layout.
+                let left = stripe.fragments.iter().enumerate().filter(|(_, placed)| {
+                    !layout.chains.contains(&placed.chain) && chains.available(placed.chain)
+                });
+                let removals = left.map(|(index, placed)| {
+                    let key = name.fragment(index);
+                    async move { self.store.remove_fragment(placed.chain, &key, None).await }
+                });
+                for removed in join(usize::MAX, removals).await {
+                    match removed {
+                        Ok(()) => report.removed += 1,
+                        Err(error) => report.fail(error),
+                    }
+                }
             }
             return Ok(());
         }
@@ -563,10 +592,21 @@ struct Found {
     name: StripeName,
     index: usize,
     chain: ChainId,
+    version: ChunkVer,
+    damaged: bool,
 }
 
 /// Whether listed fragments differ from what the listed key calls for.
-fn suspicious(source: ChainId, row: Option<&Row>, found: &[Found], known: &[ChainId]) -> bool {
+fn suspicious(
+    source: ChainId,
+    row: Option<&Row>,
+    found: &[Found],
+    known: &[ChainId],
+    homeless: impl Fn(ChainId) -> bool,
+) -> bool {
+    if row.is_some_and(|row| row.state == RowState::Damaged) {
+        return true;
+    }
     let Some(Row {
         id,
         state: RowState::Sealed(bytes),
@@ -580,7 +620,8 @@ fn suspicious(source: ChainId, row: Option<&Row>, found: &[Found], known: &[Chai
     };
     let name = stripe.name(source, id);
     let expected = |fragment: &Found| {
-        fragment.name == name
+        !fragment.damaged
+            && fragment.name == name
             && stripe
                 .fragments
                 .get(fragment.index)
@@ -588,11 +629,9 @@ fn suspicious(source: ChainId, row: Option<&Row>, found: &[Found], known: &[Chai
     };
     let listed = |index: usize| found.iter().any(|fragment| fragment.index == index);
     !found.iter().all(expected)
-        || stripe
-            .fragments
-            .iter()
-            .enumerate()
-            .any(|(index, placed)| known.contains(&placed.chain) && !listed(index))
+        || stripe.fragments.iter().enumerate().any(|(index, placed)| {
+            homeless(placed.chain) || (known.contains(&placed.chain) && !listed(index))
+        })
 }
 
 /// Buffered listing of a source chain.
@@ -673,6 +712,8 @@ impl Fragments {
                             name,
                             index,
                             chain: self.chain,
+                            version: row.version,
+                            damaged: row.state == RowState::Damaged,
                         });
                     }
                     _ => {}

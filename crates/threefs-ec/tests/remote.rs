@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use threefs_core::{ChainId, ChunkId, ChunkVer, NodeId, Result, StatusCode, TargetId};
+use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, TargetId};
 use threefs_ec::{
-    Chains, Change, Config, Directory, EcStore, EcWorker, EncodingArgs, Group, Layout, MatrixKind,
+    Chains, Change, Config, EcStore, EcWorker, EncodingArgs, Group, Layout, MatrixKind,
     RemoteChains, Report, State,
 };
 use threefs_mgmtd::Command;
-use threefs_storage::{RouteSource, Snapshot, format_target};
+use threefs_storage::{ClientConfig, StorageClient, format_target};
 
 #[path = "../../threefs-storage/tests/cluster/mod.rs"]
 mod cluster;
@@ -19,14 +19,6 @@ use cluster::{CHAIN as SOURCE, CLUSTER, Cluster, LEASE, Manager, ManualClock};
 
 const NOW: Duration = Duration::ZERO;
 const COUNT: usize = 5;
-
-struct Managed(Arc<Manager>);
-
-impl Directory for Managed {
-    async fn snapshot(&self) -> Result<Arc<Snapshot>> {
-        RouteSource::snapshot(&*self.0).await
-    }
-}
 
 /// Nodes 1 to 3 replicate the source chain. Nodes 4 to 6 hold one fragment
 /// chain each.
@@ -60,8 +52,11 @@ fn layout() -> Layout {
     Layout::new(encoding, (4..=6).map(ChainId).collect()).unwrap()
 }
 
-async fn connect(cluster: &Cluster) -> Result<RemoteChains<Managed>> {
-    RemoteChains::connect(Managed(Arc::clone(&cluster.manager)), NodeId(50)).await
+async fn connect(cluster: &Cluster) -> Result<RemoteChains<Manager>> {
+    let source = Arc::clone(&cluster.manager);
+    let client = StorageClient::new(Arc::clone(&source), ClientConfig::default())?;
+    let chains = RemoteChains::connect(Arc::new(client), source).await?;
+    Ok(chains.with_budget(Duration::from_millis(500)))
 }
 
 fn worker<C: Chains>(chains: C) -> EcWorker<C> {

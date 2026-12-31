@@ -5,14 +5,23 @@ values, and a worker that turns cold replicated chunks into stripes and keeps th
 stripes healthy.
 
 `ChainSet` connects them to the replicated chains that one process coordinates,
-and `RemoteChains` to networked storage servers. The latter follows routing. It
-repeats an update only if no server can have received or accepted it.
-**Not a daemon yet:** `threefs ec-worker` still reports that it is unimplemented.
+and `RemoteChains` to networked storage servers.
 
-`Scheduled` runs the worker for good: by default it converts every ten minutes,
-repairs every hour and reads every fragment once a week. It renews its groups from
-the mappings before each pass, and keeps the last ones if the managers do not
-answer. The weekly check starts counting again when the process restarts.
+## Running the worker
+
+`threefs ec-worker run MANAGERS` follows the managers and works on every mapping in
+the routing table. By default it converts every ten minutes, repairs every hour and
+reads every fragment once a week. If the managers do not answer, it goes on with
+the last mappings. It can be killed at any time and several can run at once. The
+weekly check and the age of chunks start again when a process restarts.
+`threefs ec-worker once MANAGERS` makes a single pass.
+
+**When a storage server is lost for good**, its fragment chains have no other
+replica. Create new chains elsewhere, then delete the mapping, put the new chains in
+place of the old ones in the erasure-coded table, and create the mapping again. The
+worker then writes each stripe that had a fragment on a lost chain anew under the
+current table. A table change alone moves nothing: stripes on chains that still
+serve stay where they are.
 
 ## Stripes
 
@@ -55,7 +64,8 @@ in the same key order, and compares:
   `k` others, checked against the descriptor's CRC32C and stored again. This is
   how a replaced disk refills.
 * With `verify`, every fragment is also read and checked. A value with a damaged
-  fragment moves to a new stripe.
+  fragment moves to a new stripe. Fragments that storage itself finds unreadable
+  show in the listing and need no `verify`.
 * If more than `m` fragments are gone, the stripe is reported as unrecoverable
   and its survivors are kept, in case a disk returns.
 
@@ -89,11 +99,15 @@ All values must read back exactly each time.
 on loopback. It loses the head of the source chain and a fragment server, goes on
 with the survivors, and completes the work once both are back at new addresses.
 
-Limits: a chunk with damaged bytes stops the listing of its chain, so until storage
-can skip it, leftovers on that chain stay and each pass reports a failure. Values
-are still moved off it by `verify`. Tombstones of removed fragments stay in the chunk store, and a chain with
-1 MiB slots gives each fragment a whole slot, so fragment chains need smaller
-slots before striping saves space on disk.
+`crates/threefs-cli/tests/ec_worker.rs` runs the daemon with a manager and storage
+servers in separate processes. One server is killed and never returns, a new one
+takes over by the steps above, and then a second server is killed. Every value must
+read back exactly after each loss.
+
+Limits: tombstones of removed fragments stay in the chunk store. A chain with 1 MiB
+slots gives each fragment a whole slot, so fragment chains need smaller slots before
+striping saves space on disk. If the worker dies right after it moved a stripe,
+fragments on a chain that has left the table but still serves are not removed.
 
 ## Experiment: stripe new data directly
 

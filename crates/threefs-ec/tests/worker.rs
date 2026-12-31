@@ -371,32 +371,83 @@ async fn an_unreachable_chain_is_neither_repaired_nor_judged() {
 }
 
 #[tokio::test]
-async fn verification_replaces_stripes_with_damaged_fragments() {
+async fn stripes_with_damaged_fragments_are_replaced_and_removed() {
     let cluster = Cluster::default();
     let key = id("key");
     let data = value(1, 100);
     put(&cluster, &key, &data);
     convert(&cluster).await;
-    let fragment =
-        |chain: ChainId| cluster.edit(|inner| inner.tables[&chain].keys().next().unwrap().clone());
-    // One record fails its own checksum. Another passes it with wrong bytes.
-    let (unreadable, altered) = (ChainId(100), ChainId(103));
-    let (first, second) = (fragment(unreadable), fragment(altered));
-    cluster.edit(|inner| {
-        inner.set(altered, &second, State::Data(value(8, 34)));
-        inner.damaged.insert((unreadable, first));
-    });
-    assert_eq!(read(&cluster, &key).await, Some(data.clone()));
+    let fragment = |chain: ChainId| {
+        cluster.edit(|inner| {
+            let live = |(_, (_, state)): &(&ChunkId, &(ChunkVer, State))| *state != State::Absent;
+            inner.tables[&chain].iter().find(live).unwrap().0.clone()
+        })
+    };
     let mut worker = worker(&cluster);
-    assert_eq!(worker.maintain(Duration::ZERO, false).await.rewritten, 0);
-    let report = worker.maintain(Duration::ZERO, true).await;
-    assert_eq!((report.rewritten, report.failed), (1, 1));
+    // Wrong bytes with a valid checksum are only found by reading them.
+    let altered = fragment(ChainId(103));
+    cluster.edit(|inner| inner.set(ChainId(103), &altered, State::Data(value(8, 34))));
     assert_eq!(read(&cluster, &key).await, Some(data.clone()));
-    // The new stripe does not depend on anything from the old one.
-    cluster.edit(|inner| inner.damaged.clear());
-    maintain(&cluster).await;
+    assert_eq!(
+        worker.maintain(Duration::ZERO, false).await,
+        Report::default()
+    );
+    let report = worker.maintain(Duration::ZERO, true).await;
+    assert_eq!((report.rewritten, report.failed), (1, 0));
+    let report = worker.maintain(Duration::ZERO, false).await;
+    assert_eq!((report.removed, report.failed), (TOTAL as u64, 0));
+    assert_tidy(&cluster);
+
+    // An unreadable record already shows in the listing.
+    let unreadable = fragment(ChainId(100));
+    cluster.edit(|inner| inner.damaged.insert((ChainId(100), unreadable)));
+    let report = worker.maintain(Duration::ZERO, false).await;
+    assert_eq!((report.rewritten, report.failed), (1, 0));
+    let report = worker.maintain(Duration::ZERO, false).await;
+    assert_eq!((report.removed, report.failed), (TOTAL as u64, 0));
     assert_tidy(&cluster);
     assert_eq!(worker.maintain(ORPHAN, true).await, Report::default());
+    assert_eq!(read(&cluster, &key).await, Some(data));
+}
+
+#[tokio::test]
+async fn stripes_leave_a_lost_chain_once_the_layout_replaces_it() {
+    let cluster = Cluster::default();
+    let (key, data) = (id("key"), value(1, 100));
+    put(&cluster, &key, &data);
+    convert(&cluster).await;
+    let mut worker = worker(&cluster);
+    let mut replaced = layout();
+    replaced.chains[1] = ChainId(200);
+    replaced.chains[2] = ChainId(201);
+    let group = Group {
+        sources: vec![SOURCE],
+        layout: replaced,
+    };
+    // A new layout alone moves nothing.
+    worker.set_groups(vec![group.clone()]);
+    assert_eq!(
+        worker.maintain(Duration::ZERO, true).await,
+        Report::default()
+    );
+    // One old chain is lost, the other only left the layout.
+    cluster.edit(|inner| inner.down.insert(ChainId(101)));
+    let report = worker.maintain(Duration::ZERO, false).await;
+    assert_eq!((report.rewritten, report.removed, report.failed), (1, 1, 0));
+    let report = worker.maintain(Duration::ZERO, false).await;
+    assert_eq!((report.removed, report.failed), (TOTAL as u64 - 2, 0));
+    assert_eq!(
+        worker.maintain(Duration::ZERO, true).await,
+        Report::default()
+    );
+    cluster.edit(|inner| {
+        for (chain, count) in [(100, 1), (102, 0), (103, 1), (200, 1), (201, 1)] {
+            let rows = inner.tables[&ChainId(chain)].values();
+            let live = rows.filter(|(_, state)| *state != State::Absent).count();
+            assert_eq!(live, count, "chain {chain}");
+        }
+        inner.down.extend([ChainId(100), ChainId(103)]);
+    });
     assert_eq!(read(&cluster, &key).await, Some(data));
 }
 

@@ -145,7 +145,7 @@ impl<C: Chains> EcStore<C> {
         // The worker finds whatever this best effort leaves behind.
         let removals = stripe.fragments.iter().enumerate().map(|(index, placed)| {
             let key = name.fragment(index);
-            async move { self.remove_fragment(placed.chain, &key).await }
+            async move { self.remove_fragment(placed.chain, &key, None).await }
         });
         join(usize::MAX, removals).await;
         Ok(Sealed::Superseded)
@@ -180,15 +180,21 @@ impl<C: Chains> EcStore<C> {
         }
     }
 
-    pub(crate) async fn remove_fragment(&self, chain: ChainId, key: &ChunkId) -> Result<()> {
-        let found = self.chains.read(chain, key, 0, 0).await?;
-        if found.state != State::Absent {
-            let removed = self
-                .chains
-                .update(chain, key, found.version, Change::Remove);
-            removed.await?;
-        }
-        Ok(())
+    /// `listed` is the version to remove if the fragment cannot be read.
+    pub(crate) async fn remove_fragment(
+        &self,
+        chain: ChainId,
+        key: &ChunkId,
+        listed: Option<ChunkVer>,
+    ) -> Result<()> {
+        let version = match self.chains.read(chain, key, 0, 0).await {
+            Ok(found) if found.state == State::Absent => return Ok(()),
+            Ok(found) => found.version,
+            Err(error) if error.code() == StatusCode::ChecksumMismatch => listed.ok_or(error)?,
+            Err(error) => return Err(error),
+        };
+        let removed = self.chains.update(chain, key, version, Change::Remove);
+        removed.await.map(|_| ())
     }
 
     /// The whole value.
