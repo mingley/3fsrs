@@ -13,8 +13,8 @@ the latest report of each. Deleted files, directories and expired sessions are
 not its business. The [metadata service](METADATA.md) collects those itself.
 
 **Status.** `threefs gc-worker` works on a running cluster, as one pass or as a
-daemon, and on a local directory. It evicts by last use on a cluster. The speed
-of a pass was not measured, and no pass was tried on a table larger than a test.
+daemon, and on a local directory. It evicts by last use on a cluster. [Timings](#speed-of-a-pass) exist for
+tables of up to 100,000 blobs on one machine, not for several machines.
 
 ```sh
 export THREEFS_CERTIFICATE_DIR=worker-1    # if the cluster has certificates
@@ -117,6 +117,30 @@ A report has the number and bytes of retained blobs, the oldest and newest use,
 quantiles of idle time and of the time from creation to the last read, and the
 trees with the most reads. The last uses a fixed-size summary. Its counts are
 never too low, and each comes with its largest possible error.
+
+### Speed of a pass
+
+`cargo run --release --locked -p threefs-gc --example gc_pass` starts a manager
+and three storage servers as processes, fills a table and runs `gc-worker` while
+clients read and write at a fixed rate. Everything shared one machine with four
+cores and one disk, and the blobs were in the page cache. Client delays count from
+the moment a call was due.
+
+A pass over 100,000 blobs of 1000 bytes that removes nothing took 1.3 to 1.7 s.
+
+Every removal is a durable write, so eviction takes longer than a scan. Evicting
+30,000 of 60,000 blobs of 1000 bytes, one run each, by removals at once per chain
+(`--concurrency`, four chains):
+
+| Removals at once | Time | Read p50 / p99 | Write p50 / p99 |
+| --- | --- | --- | --- |
+| 4 | 24.9 s | 2.6 / 25.7 ms | 17.0 / 113.6 ms |
+| 16 (default) | 12.3 s | 4.4 / 15.8 ms | 23.5 / 79.1 ms |
+| 64 | 10.8 s | 8.1 / 42.1 ms | 58.0 / 146.6 ms |
+
+Without a collector, the median was 1.4 to 1.9 ms for reads and about 9.3 ms for
+writes. The default halves the time of an eviction, at the cost of a higher median
+delay for clients. Use a lower number where that matters more.
 
 ## File chunks without an inode
 

@@ -89,13 +89,18 @@ enum Fate {
     Kept,
 }
 
+/// Removals wait for a disk, so many of them at once pay off. Scans take the
+/// processor time of the storage servers, so few chains at once are enough.
+pub const MAX_CHAINS: usize = 4;
+
 fn exceeds(age: u64, limit: Option<Duration>) -> bool {
     limit.is_some_and(|limit| u128::from(age) >= limit.as_micros())
 }
 
 impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
-    /// `chains` are all chains that may hold blobs of the table. `concurrency`
-    /// of them are examined at a time, with as many removals on each.
+    /// `chains` are all chains that may hold blobs of the table. Up to
+    /// `concurrency` removals run at once on a chain, and no more than
+    /// [`MAX_CHAINS`] chains are examined at a time.
     pub fn new(
         client: Arc<KvCacheClient<S>>,
         times: A,
@@ -157,7 +162,7 @@ impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
                 done
             }));
         }
-        for done in join_all(self.concurrency, tasks).await {
+        for done in join_all(self.concurrency.min(MAX_CHAINS), tasks).await {
             report.expired += done.expired;
             report.evicted += done.evicted;
             report.removed_bytes += done.removed_bytes;
@@ -270,7 +275,7 @@ impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
                 }
             }));
         }
-        for (removed, failures) in join_all(self.concurrency, tasks).await {
+        for (removed, failures) in join_all(self.concurrency.min(MAX_CHAINS), tasks).await {
             report.parts += removed;
             report.failures.merge(failures);
         }

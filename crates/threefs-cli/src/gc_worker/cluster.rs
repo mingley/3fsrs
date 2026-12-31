@@ -15,7 +15,7 @@ use threefs_gc::{
 use threefs_mgmtd::RoutingInfo;
 use tokio::signal::unix::{SignalKind, signal};
 
-use super::{CONCURRENCY, Work, finish, refused};
+use super::{Options, Work, finish, refused};
 use crate::local::{Remote, Space, TABLE, invalid};
 use crate::{blobkv, kvcache};
 
@@ -117,6 +117,7 @@ fn existing(routing: &RoutingInfo, chains: impl Iterator<Item = ChainId>) -> Vec
 struct Collector {
     cluster: Cluster,
     work: Work,
+    concurrency: usize,
     /// Kept between passes, because it remembers how long inodes are missing.
     files: Option<(Vec<ChainId>, FileCollector<Remote, RemoteMeta>)>,
 }
@@ -142,7 +143,8 @@ impl Collector {
                 let client = Arc::new(kvcache::open(Space::cluster(&self.cluster)?, table)?);
                 let (storage, routes) = (self.cluster.storage(), self.cluster.routes());
                 let times = ReplicaTimes::new(Arc::clone(storage), Arc::clone(routes), BUDGET);
-                let it = CacheCollector::new(client, times, chains, *rules, CONCURRENCY, clock)?;
+                let it =
+                    CacheCollector::new(client, times, chains, *rules, self.concurrency, clock)?;
                 Report::Cache(it.run().await)
             }
             Work::Files { rules } => {
@@ -153,7 +155,7 @@ impl Collector {
                 {
                     let (store, meta) = (self.cluster.store().clone(), self.cluster.metadata());
                     let all = chains.clone();
-                    let it = FileCollector::new(store, meta, all, *rules, CONCURRENCY, clock)?;
+                    let it = FileCollector::new(store, meta, all, *rules, self.concurrency, clock)?;
                     self.files = Some((chains, it));
                 }
                 let (_, it) = self.files.as_ref().expect("just set");
@@ -164,7 +166,7 @@ impl Collector {
                 // Fixed since the table was created, unlike where new data goes.
                 let keys = space.key_chains.clone();
                 let client = Arc::new(blobkv::open(space, table)?);
-                let it = BlobCollector::new(client, chains, keys, *rules, CONCURRENCY)?;
+                let it = BlobCollector::new(client, chains, keys, *rules, self.concurrency)?;
                 Report::Blobs(it.run().await)
             }
         })
@@ -184,12 +186,7 @@ impl Collector {
     }
 }
 
-pub async fn run(
-    managers: &str,
-    work: Work,
-    every: Option<Duration>,
-    out: &mut impl Write,
-) -> Result<()> {
+pub async fn run(managers: &str, options: Options, out: &mut impl Write) -> Result<()> {
     let managers: Vec<_> = managers.split(',').map(str::to_owned).collect();
     if managers.iter().any(String::is_empty) {
         return Err(invalid("expected cluster:ADDR[,ADDR ...]"));
@@ -202,10 +199,11 @@ pub async fn run(
     config.storage.security = crate::auth::security()?;
     let mut collector = Collector {
         cluster: Cluster::connect(managers, config).await?,
-        work,
+        work: options.work,
+        concurrency: options.concurrency,
         files: None,
     };
-    if let Some(every) = every {
+    if let Some(every) = options.every {
         let mut terminate = signal(SignalKind::terminate())?;
         // A pass can be abandoned at any point.
         return tokio::select! {

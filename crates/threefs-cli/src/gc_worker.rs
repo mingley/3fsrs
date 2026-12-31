@@ -21,14 +21,17 @@ use crate::{blobkv, kvcache};
 const USAGE: &str = "\
 Usage: threefs gc-worker cache DIR TABLE [--max-age=SECONDS] [--max-idle=SECONDS]
                                [--max-bytes=BYTES] [--every=SECONDS]
+                               [--concurrency=N]
        threefs gc-worker files DIR [--max-share=SHARE] [--wait=SECONDS]
-                               [--every=SECONDS]
+                               [--every=SECONDS] [--concurrency=N]
        threefs gc-worker blobs DIR TABLE [--min-live=SHARE] [--retention=SECONDS]
-                               [--every=SECONDS]
+                               [--every=SECONDS] [--concurrency=N]
 
 Make one pass and print a report. On a running cluster, --every repeats it until
 SIGINT or SIGTERM, with this pause in between and one line per pass. A worker
-can be killed at any time, and several can run at once.
+can be killed at any time, and several can run at once. --concurrency trades the
+time of a pass against the delay of other clients: removals at once per chain
+for cache (default 16), chains at once for files and blobs (default 4).
 
   cache  Remove KVCache blobs written more than --max-age ago or not read for
          --max-idle, then the least recently read beyond --max-bytes. A DIR does
@@ -40,9 +43,6 @@ can be killed at any time, and several can run at once.
          chunks are missing (default 0.05).
   blobs  Compact BlobKV chunks with less than SHARE of live bytes (default
          0.5), and forget deletions older than --retention (default 7 days).";
-
-/// Chains examined at once.
-const CONCURRENCY: usize = 4;
 
 enum Work {
     Cache { table: String, rules: CacheRules },
@@ -56,8 +56,15 @@ fn number<T: FromStr>(option: &str, value: &str) -> Result<T> {
         .map_err(|_| invalid(format!("invalid {option}")))
 }
 
-/// What to do, and the pause between two passes.
-fn parse(args: &[&str], cluster: bool) -> Result<(Work, Option<Duration>)> {
+struct Options {
+    work: Work,
+    /// The pause between two passes of a daemon.
+    every: Option<Duration>,
+    /// See [`USAGE`].
+    concurrency: usize,
+}
+
+fn parse(args: &[&str], cluster: bool) -> Result<Options> {
     let (mut work, options) = match *args {
         ["cache", _, table, ref options @ ..] => {
             let recency = if cluster {
@@ -87,6 +94,11 @@ fn parse(args: &[&str], cluster: bool) -> Result<(Work, Option<Duration>)> {
         _ => return Err(invalid(USAGE)),
     };
     let mut every = None;
+    let mut concurrency = if matches!(work, Work::Cache { .. }) {
+        16
+    } else {
+        4
+    };
     for option in options {
         let (name, value) = option.split_once('=').ok_or_else(|| invalid(USAGE))?;
         let time = || number(option, value).map(Duration::from_secs);
@@ -95,6 +107,12 @@ fn parse(args: &[&str], cluster: bool) -> Result<(Work, Option<Duration>)> {
                 every = Some(time()?).filter(|every| !every.is_zero());
                 if every.is_none() {
                     return Err(invalid("--every needs at least one second"));
+                }
+            }
+            ("--concurrency", _) => {
+                concurrency = number(option, value)?;
+                if concurrency == 0 {
+                    return Err(invalid("--concurrency needs at least one"));
                 }
             }
             ("--max-age", Work::Cache { rules, .. }) => rules.max_age = Some(time()?),
@@ -112,7 +130,11 @@ fn parse(args: &[&str], cluster: bool) -> Result<(Work, Option<Duration>)> {
             _ => return Err(invalid(USAGE)),
         }
     }
-    Ok((work, every))
+    Ok(Options {
+        work,
+        every,
+        concurrency,
+    })
 }
 
 fn finish(out: &mut impl Write, report: &impl Debug, failures: &Failures) -> Result<()> {
@@ -140,34 +162,35 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     let args = local::strings(args);
     let name = args.get(1).copied().unwrap_or_default();
     let managers = name.strip_prefix("cluster:");
-    let (work, every) = parse(&args, managers.is_some())?;
+    let options = parse(&args, managers.is_some())?;
     local::run(async {
         match managers {
-            Some(managers) => cluster::run(managers, work, every, out).await,
-            None => once(name, work, out).await,
+            Some(managers) => cluster::run(managers, options, out).await,
+            None => once(name, options, out).await,
         }
     })
 }
 
-async fn once(dir: &str, work: Work, out: &mut impl Write) -> Result<()> {
+async fn once(dir: &str, options: Options, out: &mut impl Write) -> Result<()> {
     let (all, clock) = (local::chain_ids, system_clock());
-    match work {
+    let concurrency = options.concurrency;
+    match options.work {
         Work::Cache { table, rules } => {
             let client = Arc::new(kvcache::client(local::chains(dir).await?, &table)?);
-            let it = CacheCollector::new(client, NotTracked, all(), rules, CONCURRENCY, clock)?;
+            let it = CacheCollector::new(client, NotTracked, all(), rules, concurrency, clock)?;
             let report = it.run().await;
             finish(out, &report, &report.failures)
         }
         Work::Files { rules } => {
             let (meta, store, _) = local::files(dir).await?;
-            let it = FileCollector::new(store, meta, all(), rules, CONCURRENCY, clock)?;
+            let it = FileCollector::new(store, meta, all(), rules, concurrency, clock)?;
             let report = it.run().await;
             finish(out, &report, &report.failures)?;
             refused(&report)
         }
         Work::Blobs { table, rules } => {
             let client = Arc::new(blobkv::client(local::chains(dir).await?, &table)?);
-            let it = BlobCollector::new(client, all(), all(), rules, CONCURRENCY)?;
+            let it = BlobCollector::new(client, all(), all(), rules, concurrency)?;
             let report = it.run().await;
             finish(out, &report, &report.failures)
         }
@@ -226,6 +249,14 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_can_be_chosen() {
+        let chosen = |args: &[&str]| parse(args, false).unwrap().concurrency;
+        assert_eq!(chosen(&["cache", "d", "t"]), 16);
+        assert_eq!(chosen(&["files", "d"]), 4);
+        assert_eq!(chosen(&["blobs", "d", "t", "--concurrency=7"]), 7);
+    }
+
+    #[test]
     fn bad_arguments_are_refused_before_anything_is_opened() {
         for args in [
             &[][..],
@@ -237,6 +268,8 @@ mod tests {
             &["files", "/nonexistent/x", "--every=5"],
             &["files", "cluster:127.0.0.1:1", "--every=0"],
             &["cache", "cluster:127.0.0.1:1,", "t"],
+            &["cache", "/nonexistent/x", "t", "--concurrency=0"],
+            &["files", "/nonexistent/x", "--concurrency=many"],
         ] {
             assert_eq!(call(args).unwrap_err().code(), StatusCode::InvalidArgument);
         }

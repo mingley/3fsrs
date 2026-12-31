@@ -22,7 +22,7 @@ mod worker;
 
 pub use access::{AccessTimes, NotTracked, Read, ReplicaTimes};
 pub use blobkv::{BlobCollector, BlobReport, BlobRules};
-pub use cache::{CacheCollector, CacheReport, CacheRules, Recency};
+pub use cache::{CacheCollector, CacheReport, CacheRules, MAX_CHAINS, Recency};
 pub use files::{FileCollector, FileReport, FileRules, Inodes};
 pub use stats::{Ages, HotRoot, TableStats};
 pub use worker::{GcWorker, Job, JobStatus, Summary};
