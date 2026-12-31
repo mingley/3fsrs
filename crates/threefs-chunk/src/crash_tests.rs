@@ -61,6 +61,11 @@ fn run_child(op: &str) -> ! {
         "commit" => {
             db.commit(&key(), ChunkVer(2)).unwrap();
         }
+        "deferred" => {
+            db.commit_deferred(&key(), ChunkVer(2)).unwrap();
+            // Its record precedes the next change of the same key.
+            db.remove(&key()).unwrap();
+        }
         "discard" => db.discard(&key(), ChunkVer(2)).unwrap(),
         "remove" => db.remove(&key()).unwrap(),
         "compact" => {
@@ -94,7 +99,7 @@ fn prepare(root: &Path, op: &str) {
     db.put(key(), ChunkVer(1), OLD).unwrap();
     if op == "compact" {
         db.remove(&ChunkId::new([HOLE])).unwrap();
-    } else if matches!(op, "commit" | "discard") {
+    } else if matches!(op, "commit" | "deferred" | "discard") {
         db.stage(key(), ChunkVer(2), NEW).unwrap();
     }
 }
@@ -116,11 +121,11 @@ fn check_replay(root: &Path, op: &str, point: &str) {
     // A short append must be trimmed back to the last complete transaction.
     let truncated = matches!(point, "truncated" | "truncate_synced");
     let applied = truncated || matches!(point, "wal_written" | "wal_synced" | "published");
-    let removed = op == "remove" && applied;
+    let removed = matches!(op, "remove" | "deferred") && applied;
     let replaced = matches!(op, "put" | "commit") && applied;
     let staged = matches!(
         (op, applied),
-        ("stage", true) | ("commit" | "discard", false)
+        ("stage", true) | ("commit" | "deferred" | "discard", false)
     );
     if op == "rewrite" {
         let renamed = matches!(point, "rewrite_renamed" | "rewrite_durable");
@@ -222,7 +227,7 @@ fn recovered_state_at_each_cut() {
         "rewrite_durable",
     ];
     for op in [
-        "put", "stage", "commit", "discard", "remove", "compact", "rewrite",
+        "put", "stage", "commit", "deferred", "discard", "remove", "compact", "rewrite",
     ] {
         let baseline = scratch.0.join(op);
         prepare(&baseline, op);

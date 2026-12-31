@@ -191,8 +191,10 @@ fn value(key: usize, version: u32) -> Vec<u8> {
 /// Committed and pending versions of one key.
 type State = (Option<u32>, Option<u32>);
 
+/// Each step with its start, its acknowledgement if that promised durability,
+/// and the state it leads to. Then the deferred steps with their returns.
 #[derive(Default)]
-struct History(Vec<(usize, Option<usize>, State)>);
+struct History(Vec<(usize, Option<usize>, State)>, Vec<(usize, usize)>);
 
 /// Run one mutation, noting when it started and when it was acknowledged.
 fn step<T>(
@@ -206,6 +208,24 @@ fn step<T>(
     let end = result.is_ok().then(|| trace.tick());
     history.0.push((begin, end, after));
     result
+}
+
+/// A deferred commit is certain once any change of any key that began after it
+/// was acknowledged. Until then either state may remain.
+fn settle_deferred(histories: &mut BTreeMap<usize, History>) {
+    let durable: Vec<_> = histories
+        .values()
+        .flat_map(|h| {
+            h.0.iter()
+                .filter_map(|&(begin, end, _)| Some((begin, end?)))
+        })
+        .collect();
+    for History(steps, deferred) in histories.values_mut() {
+        for (step, returned) in deferred.drain(..) {
+            let later = durable.iter().filter(|(begin, _)| *begin > returned);
+            steps[step].1 = later.map(|(_, end)| *end).min();
+        }
+    }
 }
 
 fn mutate(
@@ -234,9 +254,19 @@ fn mutate(
                     })?;
                 } else {
                     live = Some(v);
-                    step(trace, history, (live, None), || {
-                        db.commit(&id(key), version)
+                    let deferred = rng.below(3) != 0;
+                    step(trace, history, (live, None), || match deferred {
+                        true => db.commit_deferred(&id(key), version),
+                        false => db.commit(&id(key), version),
                     })?;
+                    if deferred {
+                        let last = history.0.len() - 1;
+                        let returned = history.0[last].1.take().unwrap();
+                        history.1.push((last, returned));
+                    }
+                    if rng.below(8) == 0 {
+                        step(trace, history, (live, None), || db.flush())?;
+                    }
                 }
             }
             _ => {
@@ -363,7 +393,7 @@ fn lose_power(
 fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: &str) {
     let db = ChunkEngine::open_with_config(root, CONFIG)
         .unwrap_or_else(|e| panic!("{context}: recovery failed: {e}"));
-    for (&key, History(history)) in histories {
+    for (&key, History(history, _)) in histories {
         // An acknowledged state, or that of a later operation in progress.
         let acked = history
             .iter()
@@ -415,10 +445,13 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
             }
         });
         for n in 0..CHUNKS_PER_GROUP {
-            histories.insert(FILLER + n, History(vec![(0, Some(0), (Some(1), None))]));
+            histories.insert(
+                FILLER + n,
+                History(vec![(0, Some(0), (Some(1), None))], vec![]),
+            );
         }
         for key in 0..WRITERS {
-            histories.insert(key, History(vec![(0, Some(0), (None, None))]));
+            histories.insert(key, History(vec![(0, Some(0), (None, None))], vec![]));
         }
         let base = fs::read(root.join("extents.bin")).unwrap();
         let log_base = fs::metadata(root.join("metadata.wal")).unwrap().len() as usize;
@@ -468,6 +501,7 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
             });
         });
         drop(db);
+        settle_deferred(&mut histories);
         let log = fs::read(root.join("metadata.wal")).unwrap();
         let mut events = std::mem::take(&mut *trace.events.lock().unwrap());
         events.sort_by_key(|e| e.begin);
@@ -554,4 +588,121 @@ fn the_log_never_has_two_unsynced_pages() {
     })
     .unwrap();
     assert_eq!(replayed, 204);
+}
+
+/// Every slot is in use, and one of them only by a version that a deferred
+/// commit replaced.
+#[test]
+fn a_full_store_writes_deferred_commits_before_giving_up() {
+    let config = EngineConfig {
+        groups: 1,
+        ..CONFIG
+    };
+    let scratch = Scratch::new("full");
+    let db = ChunkEngine::open_with_config(&scratch.0, config).unwrap();
+    for n in 0..CHUNKS_PER_GROUP - 1 {
+        db.put(id(n), ChunkVer(1), &value(n, 1)).unwrap();
+    }
+    let reader = db.get(&id(0)).unwrap();
+    db.stage(id(0), ChunkVer(2), &value(0, 2)).unwrap();
+    db.commit_deferred(&id(0), ChunkVer(2)).unwrap();
+    // A reader keeps the slot after the flush, so the store really is full.
+    let error = db.stage(id(1), ChunkVer(2), &value(1, 2)).unwrap_err();
+    assert_eq!(error.code(), StatusCode::Unavailable);
+    assert_eq!(reader.read().unwrap(), value(0, 1));
+    drop(reader);
+    db.stage(id(1), ChunkVer(2), &value(1, 2)).unwrap();
+    db.commit_deferred(&id(1), ChunkVer(2)).unwrap();
+    db.put(id(2), ChunkVer(2), &value(2, 2)).unwrap();
+    for n in 0..3 {
+        assert_eq!(db.get(&id(n)).unwrap().read().unwrap(), value(n, 2));
+    }
+}
+
+/// Copy the files of a running engine, as an exit without a flush leaves them.
+fn copy(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir(to).unwrap();
+    for name in ["extents.bin", LOG] {
+        fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+}
+
+fn versions(db: &ChunkEngine, key: usize) -> State {
+    let version = |chunk: Arc<crate::Chunk>| {
+        let version = chunk.meta().version.get();
+        assert_eq!(chunk.read().unwrap(), value(key, version));
+        version
+    };
+    (
+        db.get(&id(key)).ok().map(version),
+        db.pending(&id(key)).map(version),
+    )
+}
+
+#[test]
+fn deferred_commits_are_bounded_and_survive_a_log_rewrite_as_pending() {
+    let scratch = Scratch::new("deferred");
+    let (live, dead) = (scratch.0.join("live"), scratch.0.join("dead"));
+    let db = ChunkEngine::open_with_config(&live, CONFIG).unwrap();
+    let count = crate::MAX_DEFERRED;
+    for n in 0..=count {
+        // Even keys replace an older version.
+        if n.is_multiple_of(2) {
+            db.put(id(n), ChunkVer(1), &value(n, 1)).unwrap();
+        }
+        db.stage(id(n), ChunkVer(2), &value(n, 2)).unwrap();
+    }
+    let old = |n: usize| n.is_multiple_of(2).then_some(1);
+    let recovered = || {
+        copy(&live, &dead);
+        ChunkEngine::open_with_config(&dead, CONFIG).unwrap()
+    };
+    for n in 0..count {
+        db.commit_deferred(&id(n), ChunkVer(2)).unwrap();
+        assert_eq!(versions(&db, n), (Some(2), None));
+    }
+    for _ in 0..2 {
+        let copy = recovered();
+        for n in 0..=count {
+            assert_eq!(versions(&copy, n), (old(n), Some(2)), "key {n}");
+        }
+        db.compact_log().unwrap();
+    }
+    // One more than fits is durable at once, together with all others.
+    db.commit_deferred(&id(count), ChunkVer(2)).unwrap();
+    assert_eq!(db.used_slots(), count + 1);
+    db.compact_log().unwrap();
+    let copy = recovered();
+    for n in 0..=count {
+        assert_eq!(versions(&copy, n), (Some(2), None), "key {n}");
+    }
+    drop(copy);
+    // Closing writes what is left.
+    db.stage(id(0), ChunkVer(3), &value(0, 3)).unwrap();
+    db.commit_deferred(&id(0), ChunkVer(3)).unwrap();
+    assert_eq!(versions(&recovered(), 0), (Some(2), Some(3)));
+    drop(db);
+    assert_eq!(versions(&recovered(), 0), (Some(3), None));
+}
+
+#[test]
+fn a_failed_flush_fences_the_engine_and_keeps_replaced_versions() {
+    let scratch = Scratch::new("flush-fault");
+    let db = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap();
+    db.put(id(0), ChunkVer(1), &value(0, 1)).unwrap();
+    db.stage(id(0), ChunkVer(2), &value(0, 2)).unwrap();
+    db.commit_deferred(&id(0), ChunkVer(2)).unwrap();
+    db.metadata.writer.lock().unwrap().fail_next_sync();
+    db.flush().unwrap_err();
+    assert_eq!(db.used_slots(), 2);
+    for error in [
+        db.flush().unwrap_err(),
+        db.compact_once().unwrap_err(),
+        db.put(id(1), ChunkVer(1), &value(1, 1)).unwrap_err(),
+        db.commit_deferred(&id(0), ChunkVer(2)).unwrap_err(),
+    ] {
+        assert_eq!(error.code(), StatusCode::Unavailable);
+    }
+    assert_eq!(db.used_slots(), 2);
 }

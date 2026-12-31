@@ -5,12 +5,15 @@
 //! long. Each page notes the log offset it reflects. Records after a page's
 //! offset that concern keys of that page are then copied from the old log,
 //! first while writers append to it and finally with appends paused. Every
-//! record concerns one key, so each key ends with its exact history.
+//! record concerns one key, so each key ends with its exact history. A page
+//! describes what the log says. A commit that is not in the log yet still
+//! appears there as pending, and its record follows like any other.
 //!
 //! The new log is synced, renamed over the old one, and the directory is
 //! synced before any append can be acknowledged. A crash leaves one complete
 //! log under the real name, and either one describes the same state.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::ops::Bound;
@@ -56,7 +59,8 @@ struct Upkeep {
 }
 
 /// The log and the index that it describes. Lock `writer` before `index`.
-/// While both are free, `index` reflects the log up to `index.applied`.
+/// While both are free, `index` reflects the log up to `index.applied`
+/// and the commits in `index.deferred`.
 pub(crate) struct Metadata {
     root: PathBuf,
     config: EngineConfig,
@@ -382,6 +386,9 @@ impl NextLog {
         );
         let mut committed = index.committed.range::<ChunkId, _>(from).peekable();
         let mut pending = index.pending.range::<ChunkId, _>(from).peekable();
+        let unlogged: HashMap<_, _> = (index.deferred.iter())
+            .map(|commit| (&commit.id, &commit.previous))
+            .collect();
         let mut last = None;
         for _ in 0..PAGE_ENTRIES {
             let id = match (committed.peek(), pending.peek()) {
@@ -393,6 +400,15 @@ impl NextLog {
                 break;
             }
             // A pending version follows the committed one that it replaces.
+            if let Some(previous) = unlogged.get(id) {
+                let (_, chunk) = committed.next().expect("deferred commit");
+                if let Some(previous) = previous {
+                    wal::encode_entry(&previous.meta, false, self.end(), &mut self.buffer)?;
+                }
+                wal::encode_entry(&chunk.meta, true, self.end(), &mut self.buffer)?;
+                last = Some(id.clone());
+                continue;
+            }
             for (entries, staged) in [(&mut committed, false), (&mut pending, true)] {
                 if let Some((_, chunk)) = entries.next_if(|(key, _)| *key == id) {
                     wal::encode_entry(&chunk.meta, staged, self.end(), &mut self.buffer)?;
@@ -550,7 +566,11 @@ mod tests {
                                 0 if old != 0 => db.remove(&id(n)).unwrap(),
                                 1 | 2 => {
                                     db.stage(id(n), next, &data).unwrap();
-                                    db.commit(&id(n), next).unwrap();
+                                    match step % 5 {
+                                        1 => db.commit(&id(n), next),
+                                        _ => db.commit_deferred(&id(n), next),
+                                    }
+                                    .unwrap();
                                 }
                                 3 => {
                                     db.stage(id(n), next, &data).unwrap();

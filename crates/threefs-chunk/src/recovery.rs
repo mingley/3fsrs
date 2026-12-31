@@ -141,6 +141,7 @@ impl Recovery {
             locations: locations.into_iter().collect(),
             live_bytes,
             applied: 0,
+            deferred: Default::default(),
         })
     }
 }

@@ -7,6 +7,13 @@
 //! No index guard spans disk I/O. Readers pin old extents independently,
 //! including across deletes, compaction and engine shutdown.
 //! The log is rewritten in the background once most of it is obsolete.
+//!
+//! A deferred commit is the one change that shows before it is durable. Its
+//! record goes into the next batch of the log, in front of that batch's own
+//! records. So anything that builds on the commit follows it in the log. A
+//! batch already being written may contain neither, but it cannot concern the
+//! same key. Until the record is durable a crash brings back the pending
+//! version and the one before it, so the engine keeps both extents.
 
 mod allocator;
 mod checkpoint;
@@ -20,7 +27,7 @@ mod recovery;
 mod scan;
 mod wal;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, TryLockError};
 #[cfg_attr(test, allow(unused_imports, reason = "tests shadow its methods"))]
 use std::os::unix::fs::FileExt;
@@ -112,7 +119,20 @@ struct Index {
     live_bytes: u64,
     // End of the last log record that the entries reflect.
     applied: u64,
+    // Commits that the entries reflect but the log does not, oldest first. A
+    // key occurs once at most, since its next change writes this one.
+    deferred: VecDeque<Deferred>,
 }
+
+struct Deferred {
+    id: ChunkId,
+    // Still the committed version as far as the log is concerned.
+    previous: Option<Arc<Chunk>>,
+}
+
+/// Bounds the extents held for deferred commits and the work of the batch
+/// that writes them. One more commit is durable and takes the rest with it.
+const MAX_DEFERRED: usize = 64;
 
 impl Record {
     fn id(&self) -> &ChunkId {
@@ -155,7 +175,8 @@ impl Index {
         Ok(chunk.clone())
     }
 
-    fn insert(&mut self, chunk: Arc<Chunk>, pending: bool) {
+    /// Return the entry that `chunk` replaces.
+    fn insert(&mut self, chunk: Arc<Chunk>, pending: bool) -> Option<Arc<Chunk>> {
         let id = chunk.meta.id.clone();
         self.locations.insert(chunk.meta.position, id.clone());
         self.live_bytes += wal::entry_size(&id);
@@ -164,9 +185,11 @@ impl Index {
         } else {
             &mut self.committed
         };
-        if let Some(old) = index.insert(id, chunk) {
+        let old = index.insert(id, chunk);
+        if let Some(old) = &old {
             self.forget(&old.meta);
         }
+        old
     }
 
     fn forget(&mut self, meta: &ChunkMeta) {
@@ -174,13 +197,15 @@ impl Index {
         self.live_bytes -= wal::entry_size(&meta.id);
     }
 
-    fn resolve(&mut self, id: &ChunkId, commit: bool) -> Result<()> {
+    /// Return the committed version that a commit replaces.
+    fn resolve(&mut self, id: &ChunkId, commit: bool) -> Result<Option<Arc<Chunk>>> {
         let staged = self.pending.remove(id).ok_or_else(missing)?;
         self.forget(&staged.meta);
-        if commit {
-            self.insert(staged, false);
-        }
-        Ok(())
+        Ok(if commit {
+            self.insert(staged, false)
+        } else {
+            None
+        })
     }
 
     fn remove(&mut self, id: &ChunkId) -> Result<()> {
@@ -282,7 +307,8 @@ pub struct ChunkEngine {
     rewriter: Mutex<Option<JoinHandle<()>>>,
     keys: KeyGates,
     data_syncs: Group<()>,
-    log_syncs: Group<Publication>,
+    // `None` only waits for the deferred commits.
+    log_syncs: Group<Option<Publication>>,
     // Extents that an ambiguous log write may own after recovery. Holding
     // them keeps a concurrent write from reusing their slots.
     quarantine: Mutex<Vec<Publication>>,
@@ -407,44 +433,78 @@ impl ChunkEngine {
 
     /// Log a validated change and make it visible. The caller owns the key.
     fn publish(&self, record: Record, chunk: Option<Arc<Chunk>>) -> Result<()> {
-        self.log_syncs
-            .submit(Publication { record, chunk }, |batch| {
-                self.ensure_healthy()?;
-                let mut wal = self.metadata.writer.lock().expect("chunk writer poisoned");
-                if let Err(error) = wal.append(batch.iter().map(|p| &p.record)) {
-                    self.metadata.failed.store(true, Ordering::Release);
-                    self.quarantine.lock().unwrap().extend(batch);
-                    return Err(error);
-                }
-                #[cfg(test)]
-                crash_tests::cut("wal_synced");
-                let mut index = self.metadata.index.write().unwrap();
-                for Publication { record, chunk } in batch {
-                    self.apply(&mut index, record, chunk);
-                }
-                index.applied = wal.offset;
-                let due = self.metadata.due(&index);
-                drop(index);
-                drop(wal);
-                if due {
-                    self.rewrite_log_in_background();
-                }
-                #[cfg(test)]
-                crash_tests::cut("published");
-                Ok(())
-            })
+        self.log(Some(Publication { record, chunk }))
+    }
+
+    /// Write every commit deferred before this call. Afterwards they are as
+    /// durable as those of [`Self::commit`], and the versions they replaced no
+    /// longer take up space.
+    pub fn flush(&self) -> Result<()> {
+        self.ensure_healthy()?;
+        if self.metadata.index.read().unwrap().deferred.is_empty() {
+            return Ok(());
+        }
+        self.log(None)
+    }
+
+    fn log(&self, change: Option<Publication>) -> Result<()> {
+        self.log_syncs.submit(change, |batch| {
+            self.ensure_healthy()?;
+            let batch: Vec<_> = batch.into_iter().flatten().collect();
+            let mut wal = self.metadata.writer.lock().expect("chunk writer poisoned");
+            // A change in this batch was validated before the batch began, so
+            // any commit that it builds on is in here.
+            let deferred: Vec<_> = {
+                let index = self.metadata.index.read().unwrap();
+                let ids = index.deferred.iter().map(|d| d.id.clone());
+                ids.map(Record::Commit).collect()
+            };
+            if deferred.is_empty() && batch.is_empty() {
+                return Ok(());
+            }
+            let records = deferred.iter().chain(batch.iter().map(|p| &p.record));
+            if let Err(error) = wal.append(records) {
+                // The deferred commits stay queued and so keep their extents.
+                self.metadata.failed.store(true, Ordering::Release);
+                self.quarantine.lock().unwrap().extend(batch);
+                return Err(error);
+            }
+            #[cfg(test)]
+            crash_tests::cut("wal_synced");
+            let mut index = self.metadata.index.write().unwrap();
+            for Publication { record, chunk } in batch {
+                self.apply(&mut index, record, chunk);
+            }
+            // Others may have queued more meanwhile. Only now can the slots of
+            // the replaced versions be used again.
+            index.deferred.drain(..deferred.len());
+            index.applied = wal.offset;
+            let due = self.metadata.due(&index);
+            drop(index);
+            drop(wal);
+            if due {
+                self.rewrite_log_in_background();
+            }
+            #[cfg(test)]
+            crash_tests::cut("published");
+            Ok(())
+        })
     }
 
     fn apply(&self, index: &mut Index, record: Record, chunk: Option<Arc<Chunk>>) {
         const OWNED: &str = "checked while owning the key";
         match &record {
-            Record::Put(_) | Record::Move(_) => index.insert(chunk.expect(OWNED), false),
-            Record::Stage(_) => index.insert(chunk.expect(OWNED), true),
-            Record::Commit(id) => index.resolve(id, true).expect(OWNED),
-            Record::Discard(id) => index.resolve(id, false).expect(OWNED),
+            Record::Put(_) | Record::Move(_) => drop(index.insert(chunk.expect(OWNED), false)),
+            Record::Stage(_) => drop(index.insert(chunk.expect(OWNED), true)),
+            Record::Commit(id) => drop(index.resolve(id, true).expect(OWNED)),
+            Record::Discard(id) => drop(index.resolve(id, false).expect(OWNED)),
             Record::Remove(id) => index.remove(id).expect(OWNED),
         }
-        let id = record.id();
+        self.show(index, record.id());
+    }
+
+    /// Let `get` see the committed version in `index`.
+    fn show(&self, index: &Index, id: &ChunkId) {
         let mut shard = self.shard(id).0.write().unwrap();
         match index.committed.get(id) {
             Some(chunk) => shard.insert(id.clone(), chunk.clone()),
@@ -520,7 +580,7 @@ impl ChunkEngine {
             .read()
             .unwrap()
             .validate_write(&id, version)?;
-        let lease = self.storage.claim(Allocator::allocate)?;
+        let lease = self.allocate()?;
         let chunk = self.storage.write(id.clone(), version, data, lease)?;
         self.sync_data()?;
         let meta = chunk.meta.clone();
@@ -533,9 +593,54 @@ impl ChunkEngine {
         Ok(chunk)
     }
 
+    /// Claim a slot for a new version. Space held only for deferred commits is
+    /// not lost, so write them before reporting a full disk.
+    fn allocate(&self) -> Result<Lease> {
+        loop {
+            // Look first. Anything released after this is there to be found.
+            let held = !self.metadata.index.read().unwrap().deferred.is_empty();
+            match self.storage.claim(Allocator::allocate) {
+                Err(error) if held && error.code() == StatusCode::Unavailable => self.flush()?,
+                lease => return lease,
+            }
+        }
+    }
+
+    /// Durably make a staged version the committed one.
     pub fn commit(&self, id: &ChunkId, version: ChunkVer) -> Result<Arc<Chunk>> {
         self.ensure_healthy()?;
         let _key = self.keys.lock(id);
+        let staged = self.committable(id, version)?;
+        self.publish(Record::Commit(id.clone()), None)?;
+        Ok(staged)
+    }
+
+    /// Like [`Self::commit`], but return as soon as readers can see the new
+    /// version. The next change of any key also writes this commit, as does
+    /// [`Self::flush`] and closing the engine. A crash before that brings the
+    /// version back as pending, over an intact previous one. So use this only
+    /// if the caller can then find out that the version was decided.
+    pub fn commit_deferred(&self, id: &ChunkId, version: ChunkVer) -> Result<Arc<Chunk>> {
+        self.ensure_healthy()?;
+        let _key = self.keys.lock(id);
+        let staged = self.committable(id, version)?;
+        let mut index = self.metadata.index.write().unwrap();
+        if index.deferred.len() >= MAX_DEFERRED {
+            drop(index);
+            self.publish(Record::Commit(id.clone()), None)?;
+            return Ok(staged);
+        }
+        let previous = index.resolve(id, true)?;
+        self.show(&index, id);
+        index.deferred.push_back(Deferred {
+            id: id.clone(),
+            previous,
+        });
+        Ok(staged)
+    }
+
+    /// The caller owns the key.
+    fn committable(&self, id: &ChunkId, version: ChunkVer) -> Result<Arc<Chunk>> {
         let staged = self.metadata.index.read().unwrap().staged(id, version)?;
         // Catch corruption of a recovered extent before making it visible.
         // One staged by this engine would come straight back from the page
@@ -543,7 +648,6 @@ impl ChunkEngine {
         if !staged.written {
             staged.read()?;
         }
-        self.publish(Record::Commit(id.clone()), None)?;
         Ok(staged)
     }
 
@@ -681,7 +785,8 @@ impl ChunkEngine {
     /// Move committed chunks down into holes. Revalidate each candidate
     /// while owning its key. Foreground writes of other keys keep running.
     pub fn compact_once(&self) -> Result<usize> {
-        self.ensure_healthy()?;
+        // Give back what only deferred commits hold.
+        self.flush()?;
         let mut moved = 0;
         // Visit at most one group per short index read. A large store must
         // not allocate a vector of every live position to start a pass.
@@ -781,6 +886,11 @@ impl ChunkEngine {
 
 impl Drop for ChunkEngine {
     fn drop(&mut self) {
+        // Best effort. Nothing is lost that the caller may rely on.
+        let intact = !self.metadata.writer.is_poisoned() && !self.metadata.index.is_poisoned();
+        if intact && !thread::panicking() {
+            let _ = self.flush();
+        }
         // The next owner of the directory must not see a late rename.
         self.metadata.stop.store(true, Ordering::Release);
         if let Some(rewriter) = self.rewriter.get_mut().unwrap().take() {
