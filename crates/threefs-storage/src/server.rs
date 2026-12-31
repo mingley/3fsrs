@@ -16,7 +16,7 @@ use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, LocalTargetState, NodeId,
     PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
-use threefs_net::{Clock, TcpServer};
+use threefs_net::{Clock, ServerLimits, TcpServer};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
     ChainEpoch, ChunkChange, ChunkContent, ChunkGuard, ChunkMetadata, ChunkRange, ChunkRow,
@@ -37,10 +37,14 @@ use crate::wire::Request;
 use crate::{Content, EntryState, Guard, ListQuery, Mutation, ReadRange, RequestId, value};
 
 /// A forwarded write holds a server slot while it waits for another server,
-/// which may in turn wait for this one on behalf of another chain. Keep well
-/// below the transport's 128 slots and refuse the excess at once. The other
-/// peer requests never wait for the network, so they always find a slot.
-const MAX_RELAYS: usize = 48;
+/// which may in turn wait for this one on behalf of another chain. Limit them
+/// to a part of the slots that idle connections leave, and refuse the excess
+/// at once. The other peer requests never wait for the network, so they
+/// always find a slot.
+fn max_relays(limits: ServerLimits) -> usize {
+    (limits.slots.saturating_sub(limits.connections) / 2).max(1)
+}
+
 const RETRY: Duration = Duration::from_millis(5);
 const MAX_RETRY: Duration = Duration::from_secs(1);
 
@@ -62,6 +66,10 @@ pub struct StorageConfig {
     pub peer: SocketAddr,
     /// Client and peer address to announce, if they differ from the above.
     pub advertise: Option<(SocketAddr, SocketAddr)>,
+    /// Clients and peers use separate slots. Other storage servers open up to
+    /// two connections each.
+    pub client_limits: ServerLimits,
+    pub peer_limits: ServerLimits,
     pub targets: Vec<TargetPath>,
     pub engine: EngineConfig,
     /// Limits each call to another storage server.
@@ -690,23 +698,27 @@ impl<M: Membership> StorageServer<M> {
             active: RwLock::default(),
             heartbeats: tokio::sync::Mutex::default(),
             wake: Notify::new(),
-            relays: Semaphore::new(MAX_RELAYS),
+            relays: Semaphore::new(max_relays(config.peer_limits)),
             closing: AtomicBool::new(false),
             calls: tokio::sync::RwLock::default(),
             updates: Mutex::default(),
             config,
         });
         let service = Arc::clone(&node);
-        let client = TcpServer::bind(node.config.client, move |packet| {
-            let node = Arc::clone(&service);
-            async move {
-                let _call = node.calls.read().await;
-                Client(Arc::clone(&node)).dispatch(&packet).await
-            }
-        })
+        let client = TcpServer::bind_with(
+            node.config.client,
+            node.config.client_limits,
+            move |packet| {
+                let node = Arc::clone(&service);
+                async move {
+                    let _call = node.calls.read().await;
+                    Client(Arc::clone(&node)).dispatch(&packet).await
+                }
+            },
+        )
         .await?;
         let service = Arc::clone(&node);
-        let peer = TcpServer::bind(node.config.peer, move |packet| {
+        let peer = TcpServer::bind_with(node.config.peer, node.config.peer_limits, move |packet| {
             Arc::clone(&service).serve_peer(packet)
         })
         .await?;

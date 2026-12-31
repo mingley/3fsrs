@@ -34,7 +34,7 @@ COMMANDS:
     chunk        Work with a local chunk store (see threefs chunk --help)
     status       Print pinned upstream reference and honest subsystem readiness
     mgmtd        Manage local routing snapshots (see threefs mgmtd --help)
-    storage      Operate three local replicas (see threefs storage --help)
+    storage      Run a storage server or three local replicas (see threefs storage --help)
     meta         [partial] Serve file system metadata, not yet connected to storage
     ec-worker    [unimplemented] Run the CR-to-EC background worker (Phase 7)
     gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV locally

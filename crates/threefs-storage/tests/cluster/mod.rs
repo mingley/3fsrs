@@ -17,7 +17,7 @@ use threefs_core::{
     PublicTargetState, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError,
 };
 use threefs_mgmtd::{Authority, Command, MemoryStore};
-use threefs_net::{Clock, TcpTransport, Transport};
+use threefs_net::{Clock, ServerLimits, TcpTransport, Transport};
 use threefs_proto::services::{
     ChainEpoch, ChunkRange, ReadChunks, RpcRequest, UpdateTag, WriteChunk,
 };
@@ -267,6 +267,8 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
         client: ([127, 0, 0, 1], 0).into(),
         peer: ([127, 0, 0, 1], 0).into(),
         advertise: None,
+        client_limits: ServerLimits::default(),
+        peer_limits: ServerLimits::default(),
         targets: vec![TargetPath {
             id: TargetId(node.into()),
             path: root.join(node.to_string()),

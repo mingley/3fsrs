@@ -1,4 +1,7 @@
-//! Run one operation on a persistent three-replica chain over loopback TCP.
+//! Run one operation on a persistent three-replica chain over loopback TCP,
+//! or a networked storage server.
+
+mod daemon;
 
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
@@ -16,7 +19,9 @@ use threefs_storage::{
 use tokio::runtime::Builder;
 
 const USAGE: &str = "\
-Usage: threefs storage write DIR KEY CLIENT CHANNEL SEQUENCE OFFSET < file
+Three replicas in one directory, for local use:
+
+       threefs storage write DIR KEY CLIENT CHANNEL SEQUENCE OFFSET < file
        threefs storage truncate DIR KEY CLIENT CHANNEL SEQUENCE SIZE
        threefs storage extend DIR KEY CLIENT CHANNEL SEQUENCE SIZE
        threefs storage remove DIR KEY CLIENT CHANNEL SEQUENCE
@@ -176,10 +181,16 @@ fn run_with_input(args: &[String], input: impl Read, stdout: &mut impl Write) ->
     if matches!(args, [flag] if matches!(flag.as_str(), "help" | "-h" | "--help")) {
         writeln!(
             stdout,
-            "{USAGE}\nMaximum key and value sizes are {MAX_KEY} and {MAX_VALUE} bytes.\n\
-             Readv accepts 1 to {MAX_BATCH_READS} ranges totalling at most {MAX_VALUE} requested bytes."
+            "{}\n\n{USAGE}\nMaximum key and value sizes are {MAX_KEY} and {MAX_VALUE} bytes.\n\
+             Readv accepts 1 to {MAX_BATCH_READS} ranges totalling at most {MAX_VALUE} requested bytes.",
+            daemon::USAGE
         )?;
         return Ok(());
+    }
+    match args {
+        [op, rest @ ..] if op == "format" => return daemon::format(rest),
+        [op, rest @ ..] if op == "run" => return daemon::run(rest, stdout),
+        _ => {}
     }
     let [op, dir, rest @ ..] = args else {
         return Err(invalid(USAGE));
