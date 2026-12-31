@@ -358,9 +358,17 @@ async fn a_manager_can_be_replaced_over_the_network() -> Result<()> {
     client.change_manager(new, voter, BUDGET).await?;
     client.change_manager(old, None, BUDGET).await?;
     cluster.running.remove(&old);
-    let managers = client.managers(BUDGET).await?;
-    let ids: Vec<_> = managers.members.iter().map(|m| m.node).collect();
-    assert_eq!(ids.len(), 3);
+    // Any manager may answer, also one that has not heard of the removal yet.
+    let deadline = Instant::now() + BUDGET;
+    let ids = loop {
+        let managers = client.managers(BUDGET).await?;
+        let ids: Vec<_> = managers.members.iter().map(|m| m.node).collect();
+        if ids.len() == 3 {
+            break ids;
+        }
+        assert!(Instant::now() < deadline, "{ids:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert!(ids.contains(&new) && !ids.contains(&old));
 
     // The new member counts: stop one of the two older ones.
