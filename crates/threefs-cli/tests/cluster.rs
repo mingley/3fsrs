@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use threefs_core::{ChainId, ChainVersion, ChunkId, NodeId, Result, StatusCode, ThreeFsError};
 use threefs_mgmtd::ManagerClient;
-use threefs_net::{TcpTransport, Transport};
+use threefs_net::{Protection, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{ChainEpoch, ChunkRange, ReadChunks, RpcRequest, WriteChunk};
 use threefs_storage::{ChainRoute, ClientConfig, ManagedMembership, RouteSource, StorageClient};
 use tokio::task::JoinSet;
@@ -34,15 +34,40 @@ fn cli(args: &[&str]) -> Command {
     command
 }
 
+/// Certificates of a cluster, or none if its processes trust the network.
+struct Certificates(Option<PathBuf>);
+
+impl Certificates {
+    fn issue(&self, role: &str, id: usize) -> Option<PathBuf> {
+        let authority = self.0.as_ref()?;
+        let dir = authority.with_file_name(format!("{role}-{id}"));
+        let paths = [authority, &dir].map(|path| path.to_str().unwrap());
+        format(&["auth", "issue", paths[0], role, &id.to_string(), paths[1]]);
+        Some(dir)
+    }
+
+    fn security(&self, role: &str, id: usize) -> Result<Security> {
+        match self.issue(role, id) {
+            Some(dir) => Security::open(&dir, Protection::Encrypted),
+            None => Ok(Security::trusted_network()),
+        }
+    }
+}
+
 struct Process {
+    certificate: Option<PathBuf>,
     args: Vec<String>,
     child: Option<Child>,
 }
 
 impl Process {
     /// Returns once it listens.
-    fn start(args: Vec<String>) -> Self {
-        let mut process = Self { args, child: None };
+    fn start(args: Vec<String>, certificate: Option<PathBuf>) -> Self {
+        let mut process = Self {
+            certificate,
+            args,
+            child: None,
+        };
         process.restart();
         process
     }
@@ -52,7 +77,11 @@ impl Process {
         let deadline = Instant::now() + BUDGET;
         loop {
             let args: Vec<_> = self.args.iter().map(String::as_str).collect();
-            let mut child = cli(&args).stdout(Stdio::piped()).spawn().unwrap();
+            let mut command = cli(&args);
+            if let Some(dir) = &self.certificate {
+                command.env("THREEFS_CERTIFICATE_DIR", dir);
+            }
+            let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
             let mut line = String::new();
             let output = child.stdout.take().unwrap();
             BufReader::new(output).read_line(&mut line).unwrap();
@@ -103,6 +132,7 @@ struct Site {
     storage: Vec<Process>,
     client: Arc<ManagerClient>,
     routes: Arc<ManagedMembership>,
+    certificates: Certificates,
     // Removed after the processes ended.
     _root: Scratch,
 }
@@ -128,8 +158,8 @@ fn format(args: &[&str]) {
 }
 
 impl Site {
-    fn new() -> Result<Self> {
-        let name = format!("cluster-{}", std::process::id());
+    fn new(certified: bool) -> Result<Self> {
+        let name = format!("cluster-{}-{certified}", std::process::id());
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&root)?;
         let root = Scratch(root);
@@ -142,6 +172,10 @@ impl Site {
             .collect();
         drop(probes);
         let dir = |name: &str| root.0.join(name).to_str().unwrap().to_owned();
+        let certificates = Certificates(certified.then(|| root.0.join("authority")));
+        if certified {
+            format(&["auth", "create", &dir("authority")]);
+        }
         let founders: Vec<_> = (1..=3)
             .map(|id| format!("{id}={}", addrs[id - 1]))
             .collect();
@@ -153,7 +187,8 @@ impl Site {
             args.extend(founders.iter().map(String::as_str));
             format(&args);
             let run = ["mgmtd", "run", &path, &addrs[id - 1]];
-            managers.push(Process::start(run.map(str::to_owned).to_vec()));
+            let certificate = certificates.issue("manager", id);
+            managers.push(Process::start(run.map(str::to_owned).to_vec(), certificate));
         }
         let seeds = addrs[..3].join(",");
         let mut storage = Vec::new();
@@ -172,14 +207,17 @@ impl Site {
                 "--peer",
                 &addrs[2 + 2 * id],
             ];
-            storage.push(Process::start(run.map(str::to_owned).to_vec()));
+            let certificate = certificates.issue("storage", id);
+            storage.push(Process::start(run.map(str::to_owned).to_vec(), certificate));
         }
-        let client = Arc::new(ManagerClient::new(NodeId(0), CLUSTER, addrs[..3].to_vec())?);
+        let client = ManagerClient::new(NodeId(0), CLUSTER, addrs[..3].to_vec())?;
+        let client = Arc::new(client.with_security(certificates.security("admin", 1)?));
         Ok(Self {
             managers,
             storage,
             routes: Arc::new(ManagedMembership::new(Arc::clone(&client))),
             client,
+            certificates,
             _root: root,
         })
     }
@@ -218,10 +256,11 @@ impl Site {
     /// Every replica has exactly the last acknowledged value of each key.
     async fn verify(&self, expected: &BTreeMap<ChunkId, u64>) {
         self.serving(&[1, 2, 3]).await;
+        let security = self.certificates.security("client", 2).unwrap();
         eventually(async || {
             let route = self.route().await?;
             for member in route.serving() {
-                let transport = connect(member.node, member.client).await?;
+                let transport = connect(&security, member.node, member.client).await?;
                 for (chunk, &counter) in expected {
                     let request = read(chunk, route.version);
                     let packet = request.encode_request(1)?;
@@ -238,8 +277,8 @@ impl Site {
     }
 }
 
-async fn connect(node: NodeId, addr: SocketAddr) -> Result<TcpTransport> {
-    TcpTransport::connect(NodeId(0), node, addr).await
+async fn connect(security: &Security, node: NodeId, addr: SocketAddr) -> Result<TcpTransport> {
+    TcpTransport::connect_secure(security, NodeId(0), node, true, Role::Storage, addr, 1).await
 }
 
 fn at(version: ChainVersion) -> ChainEpoch {
@@ -341,11 +380,43 @@ async fn observe(client: Client, progress: Arc<Progress>, reader: u8) -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn killed_processes_lose_no_acknowledged_write() -> Result<()> {
+    survive(Site::new(false)?, &[1, 2, 3]).await
+}
+
+/// The same with certificates for every process, and strangers locked out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certified_processes_survive_the_same_and_refuse_strangers() -> Result<()> {
+    let site = Site::new(true)?;
+    let open = Security::trusted_network();
+    let client = site.certificates.security("client", 3)?;
+    for storage in &site.storage {
+        let at = |flag: &str| storage.args.iter().position(|arg| arg == flag).unwrap() + 1;
+        let node = NodeId(storage.args[4].parse().unwrap());
+        for flag in ["--client", "--peer"] {
+            let addr = storage.args[at(flag)].parse().unwrap();
+            let request = read(&ChunkId::new([0]), ChainVersion(1)).encode_request(1)?;
+            let stranger = connect(&open, node, addr).await?;
+            let answer = stranger.call(node, request.clone()).await;
+            assert_eq!(answer.unwrap_err().code(), StatusCode::PermissionDenied);
+            // A client gets through, but may not replicate.
+            let known = connect(&client, node, addr).await?;
+            let mut private = request;
+            private.header.method_id = 101;
+            let answer = known.call(node, private).await;
+            assert_eq!(answer.unwrap_err().code(), StatusCode::PermissionDenied);
+        }
+    }
+    survive(site, &[2]).await
+}
+
+async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
     let start = Instant::now();
-    let mut site = Site::new()?;
     let create = serde_json::from_str(r#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#);
     site.client.apply(&create.unwrap(), BUDGET).await?;
-    let config = ClientConfig::default();
+    let config = ClientConfig {
+        security: site.certificates.security("client", 1)?,
+        ..ClientConfig::default()
+    };
     let client = Arc::new(StorageClient::new(Arc::clone(&site.routes), config)?);
     let progress = Arc::new(Progress::default());
     let mut tasks = JoinSet::new();
@@ -356,7 +427,7 @@ async fn killed_processes_lose_no_acknowledged_write() -> Result<()> {
     progress.advance().await;
     println!("{:?}: the chain works", start.elapsed());
 
-    for node in [1, 2, 3] {
+    for &node in victims {
         site.storage[node - 1].kill();
         let leader = site.leader().await;
         if node == 2 {

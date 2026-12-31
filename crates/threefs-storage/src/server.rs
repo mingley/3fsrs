@@ -16,7 +16,7 @@ use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, LocalTargetState, NodeId,
     PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
-use threefs_net::{Clock, ServerLimits, TcpServer};
+use threefs_net::{Clock, Role, Security, ServerLimits, TcpServer};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
     AccessesListed, ChainEpoch, ChunkAccess, ChunkChange, ChunkContent, ChunkGuard, ChunkMetadata,
@@ -83,6 +83,8 @@ pub struct StorageConfig {
     /// it the caller drives [`StorageServer::heartbeat`] and
     /// [`StorageServer::advance`], for instance with a simulated clock.
     pub background: bool,
+    /// The certificate of this node, if the cluster uses them.
+    pub security: Security,
 }
 
 /// What a hosted target is doing.
@@ -780,6 +782,7 @@ impl<M: Membership> StorageServer<M> {
         {
             return Err(invalid("expected distinct targets and timeouts above zero"));
         }
+        config.security.expect(Role::Storage, config.node)?;
         let (disks, cluster) = (config.targets.clone(), config.cluster);
         let (engine, limit) = (config.engine, config.disk_timeout);
         let targets = tokio::task::spawn_blocking(move || {
@@ -807,7 +810,11 @@ impl<M: Membership> StorageServer<M> {
             membership,
             addresses: OnceLock::new(),
             lease: Arc::new(Lease::new(clock)),
-            links: Arc::new(Links::new(config.node, config.peer_timeout)),
+            links: Arc::new(Links::new(
+                config.security.clone(),
+                config.node,
+                config.peer_timeout,
+            )),
             hosts,
             routing: Mutex::default(),
             active: RwLock::default(),
@@ -820,10 +827,11 @@ impl<M: Membership> StorageServer<M> {
             config,
         });
         let service = Arc::clone(&node);
-        let client = TcpServer::bind_with(
+        let client = TcpServer::bind_secure(
             node.config.client,
             node.config.client_limits,
-            move |packet| {
+            &node.config.security,
+            move |_, packet| {
                 let node = Arc::clone(&service);
                 async move {
                     let _call = node.calls.read().await;
@@ -833,9 +841,12 @@ impl<M: Membership> StorageServer<M> {
         )
         .await?;
         let service = Arc::clone(&node);
-        let peer = TcpServer::bind_with(node.config.peer, node.config.peer_limits, move |packet| {
-            Arc::clone(&service).serve_peer(packet)
-        })
+        let peer = TcpServer::bind_secure(
+            node.config.peer,
+            node.config.peer_limits,
+            &node.config.security,
+            move |_, packet| Arc::clone(&service).serve_peer(packet),
+        )
         .await?;
         let addresses = node
             .config

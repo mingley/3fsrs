@@ -140,10 +140,16 @@ impl Plan for Mapped {
 }
 
 async fn connect(options: &Options, now: Duration) -> Result<Scheduled<Mapped, Chains>> {
-    let managers = ManagerClient::discover(NodeId(0), options.managers.clone(), BUDGET).await?;
+    let security = crate::auth::security()?;
+    let managers = options.managers.clone();
+    let managers = ManagerClient::discover(security.clone(), NodeId(0), managers, BUDGET).await?;
     let managers = Arc::new(managers);
     let source = Arc::new(ManagedMembership::new(Arc::clone(&managers)));
-    let client = StorageClient::new(Arc::clone(&source), ClientConfig::default())?;
+    let config = ClientConfig {
+        security,
+        ..ClientConfig::default()
+    };
+    let client = StorageClient::new(Arc::clone(&source), config)?;
     let chains = RemoteChains::connect(Arc::new(client), source).await?;
     let chains = Arc::new(chains.in_background());
     let plan = Mapped {

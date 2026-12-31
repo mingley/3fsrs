@@ -9,15 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use threefs_core::{ChainId, LocalTargetState, NodeId, Result, StatusCode, TargetId};
-use threefs_mgmtd::consensus::{FileDisk, Identity, Member, Timing};
+use threefs_mgmtd::consensus::{Envelope, FileDisk, Identity, Member, Request, Timing};
 use threefs_mgmtd::{
     AdminSecret, ClientSession, Command, Fault, LocalTargets, ManagerClient, ManagerServer,
     NodeAgent, NodeConfig, Replica, ReplicaConfig, RoutingInfo, STORAGE_CONFIG, ServerOptions,
     SessionConfig, SteadyClock, initial_snapshot,
 };
+use threefs_net::{CertificateAuthority, Protection, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{
-    Adopted, GroupMember, GroupView, Heartbeat, Label, ListSessions, Manager, Mutate, RegisterNode,
-    RegisterTarget, TagClients, TargetReport,
+    Adopted, Consensus, GroupMember, GroupView, Heartbeat, Label, ListSessions, Manager, Mutate,
+    RegisterNode, RegisterTarget, RpcRequest, TagClients, TargetReport,
 };
 
 const CLUSTER: u64 = 42;
@@ -28,6 +29,7 @@ struct Cluster {
     addrs: BTreeMap<NodeId, SocketAddr>,
     running: BTreeMap<NodeId, ManagerServer>,
     options: ServerOptions,
+    authority: Option<CertificateAuthority>,
 }
 
 fn free_addr() -> SocketAddr {
@@ -41,6 +43,27 @@ impl Cluster {
     }
 
     async fn with(options: ServerOptions) -> Result<Self> {
+        Self::create(options, false).await
+    }
+
+    /// The certificate of a process, if this cluster has any.
+    fn security(&self, role: Role, node: NodeId) -> Result<Security> {
+        let Some(authority) = &self.authority else {
+            return Ok(Security::trusted_network());
+        };
+        let identity = threefs_net::Identity { role, node };
+        let dir = self.root.join(identity.to_string());
+        authority.issue(identity, 1, &dir)?;
+        Security::open(&dir, Protection::Encrypted)
+    }
+
+    fn client_as(&self, role: Role, node: u32) -> Result<Arc<ManagerClient>> {
+        let client = Arc::into_inner(self.client()).unwrap();
+        let security = self.security(role, NodeId(node))?;
+        Ok(Arc::new(client.with_security(security)))
+    }
+
+    async fn create(options: ServerOptions, certified: bool) -> Result<Self> {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "cluster-{}-{}",
@@ -58,11 +81,16 @@ impl Cluster {
                 (id, member)
             })
             .collect();
+        let authority = match certified {
+            true => Some(CertificateAuthority::create(&root.join("authority"))?),
+            false => None,
+        };
         let mut cluster = Self {
             root,
             addrs,
             running: BTreeMap::new(),
             options,
+            authority,
         };
         for id in (1..=3).map(NodeId) {
             cluster.format(id, members.clone())?;
@@ -84,6 +112,11 @@ impl Cluster {
     }
 
     async fn start(&mut self, id: NodeId) -> Result<()> {
+        let security = self.security(Role::Manager, id)?;
+        self.start_with(id, security).await
+    }
+
+    async fn start_with(&mut self, id: NodeId, security: Security) -> Result<()> {
         let config = ReplicaConfig {
             timing: Timing {
                 heartbeat_micros: 50_000,
@@ -92,6 +125,10 @@ impl Cluster {
             node_timeout_micros: 3_000_000,
             compact_entries: 8,
             ..ReplicaConfig::default()
+        };
+        let options = ServerOptions {
+            security,
+            ..self.options.clone()
         };
         // A stopped server may take a moment to release its files.
         let deadline = Instant::now() + BUDGET;
@@ -105,7 +142,7 @@ impl Cluster {
                 result => break result?,
             }
         };
-        let server = ManagerServer::start(replica, self.addrs[&id], self.options.clone()).await?;
+        let server = ManagerServer::start(replica, self.addrs[&id], options).await?;
         self.running.insert(id, server);
         Ok(())
     }
@@ -571,6 +608,7 @@ async fn operators_need_the_admin_secret_if_there_is_one() -> Result<()> {
     let secret = AdminSecret::new(b"correct horse battery")?;
     let mut cluster = Cluster::with(ServerOptions {
         secret: Some(secret.clone()),
+        ..ServerOptions::default()
     })
     .await?;
     let plain = cluster.client();
@@ -594,6 +632,71 @@ async fn operators_need_the_admin_secret_if_there_is_one() -> Result<()> {
     cluster.running.remove(&leader);
     admin.apply(&add, BUDGET).await?;
     until(&node, "admission", |routing| routing.targets.len() == 1).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certificates_decide_who_may_do_what() -> Result<()> {
+    let mut cluster = Cluster::create(ServerOptions::default(), true).await?;
+    let admin = cluster.client_as(Role::Admin, 1)?;
+    let node = agent(&cluster.client_as(Role::Storage, 101)?, 101);
+    until(&node, "registration", |routing| routing.targets.len() == 1).await;
+    let chain = Command::SetChain {
+        id: ChainId(1),
+        targets: vec![TargetId(101)],
+    };
+    let denied = |result: Result<()>| {
+        let code = result.unwrap_err().code();
+        assert_eq!(code, StatusCode::PermissionDenied);
+    };
+    let user = cluster.client_as(Role::Client, 1)?;
+    let other = cluster.client_as(Role::Storage, 102)?;
+    for client in [&user, &other] {
+        denied(client.apply(&chain, BUDGET).await.map(drop));
+    }
+    // One storage node cannot take the lease of another.
+    let claim = RegisterNode {
+        cluster: CLUSTER,
+        node: NodeId(101),
+        addr: "host:1".into(),
+        peer_addr: None,
+        targets: Vec::new(),
+    };
+    denied(other.call(&claim, BUDGET).await.map(drop));
+    // Nor can one manager speak for another.
+    let (leader, liar) = (cluster.leader().await, NodeId(77));
+    let security = cluster.security(Role::Manager, liar)?;
+    let (addr, role) = (cluster.addrs[&leader], Role::Manager);
+    let link = TcpTransport::connect_secure(&security, liar, leader, true, role, addr, 1).await?;
+    for (from, lies) in [(NodeId(1), true), (liar, false)] {
+        let envelope = Envelope {
+            cluster: CLUSTER,
+            from,
+            to: leader,
+            term: 0,
+            request: Request::Heartbeat { commit: 0 },
+        };
+        let body = envelope.encode();
+        let reply = link
+            .call(leader, Consensus { body }.encode_request(1)?)
+            .await;
+        let refused = reply.is_err_and(|error| error.code() == StatusCode::PermissionDenied);
+        assert_eq!(refused, lies);
+    }
+    // Without a certificate there is no answer at all.
+    let stranger = cluster.client().managers(Duration::from_millis(500)).await;
+    assert!(stranger.is_err());
+
+    // Everything goes on after a failover.
+    let leader = cluster.leader().await;
+    cluster.running.remove(&leader);
+    admin.apply(&chain, BUDGET).await?;
+    until(&node, "chain", |routing| routing.chains.len() == 1).await;
+    // A manager does not start with the certificate of another one.
+    let wrong = cluster.security(Role::Manager, NodeId(9))?;
+    let error = cluster.start_with(leader, wrong).await.unwrap_err();
+    assert_eq!(error.code(), StatusCode::InvalidArgument);
+    cluster.start(leader).await?;
     Ok(())
 }
 

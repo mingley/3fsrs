@@ -383,6 +383,17 @@ impl Security {
         Some(files.loaded.lock().unwrap().credentials.identity)
     }
 
+    /// Fail early if other processes would not accept this one in its place.
+    pub fn expect(&self, role: Role, node: NodeId) -> Result<()> {
+        let expected = Identity { role, node };
+        match self.identity() {
+            Some(identity) if identity != expected => Err(invalid(format!(
+                "this process needs the certificate of {expected}, not of {identity}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) async fn call(
         &self,
         stream: TcpStream,

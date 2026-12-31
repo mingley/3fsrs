@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{Clock, TcpTransport, Transport};
+use threefs_net::{Clock, Role, Security, TcpTransport, Transport};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::RpcRequest;
 use tokio::time::{Instant, timeout_at};
@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::wire::Request;
 
 pub(crate) struct Links {
+    security: Security,
     local: NodeId,
     start: Instant,
     /// Applies to calls without a deadline, including connecting.
@@ -30,8 +31,9 @@ fn expired() -> ThreeFsError {
 }
 
 impl Links {
-    pub fn new(local: NodeId, timeout: Duration) -> Self {
+    pub fn new(security: Security, local: NodeId, timeout: Duration) -> Self {
         Self {
+            security,
             local,
             start: Instant::now(),
             timeout,
@@ -61,7 +63,10 @@ impl Links {
         }
         // Racing callers may each connect. The last one is kept, and the
         // others close once their calls finish.
-        let transport = TcpTransport::connect(self.local, peer, address).await?;
+        let (security, role) = (&self.security, Role::Storage);
+        let transport =
+            TcpTransport::connect_secure(security, self.local, peer, true, role, address, 1)
+                .await?;
         self.open
             .lock()
             .unwrap()

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
+use threefs_net::Security;
 use threefs_proto::services::{
     Authorized, ChangeManager, ConfigInfo, GetChallenge, GetConfig, GetGroup, GetManagers,
     GetRoutingInfo, GroupView, Managers, Mutate, ReplaceGroup, RpcRequest, SetConfig,
@@ -18,13 +19,13 @@ use crate::{AdminSecret, Command, NOT_LEADER, RoutingInfo, decode_snapshot};
 
 const ATTEMPT: Duration = Duration::from_secs(2);
 const PAUSE: Duration = Duration::from_millis(50);
-/// The peer ID of a manager that is known only by address.
-const UNKNOWN: NodeId = NodeId(0);
 
 struct Known {
     links: BTreeMap<String, Arc<Link>>,
     /// Addresses to try, best guess first.
     order: Vec<String>,
+    /// Why the latest manager did not answer.
+    failure: Option<ThreeFsError>,
 }
 
 /// Cheap to share behind an `Arc`. All calls reuse one stream per manager.
@@ -33,6 +34,7 @@ pub struct ManagerClient {
     cluster: u64,
     seeds: Vec<String>,
     secret: Option<AdminSecret>,
+    security: Security,
     known: Mutex<Known>,
 }
 
@@ -60,10 +62,20 @@ impl ManagerClient {
             known: Mutex::new(Known {
                 links: BTreeMap::new(),
                 order: managers.clone(),
+                failure: None,
             }),
             seeds: managers,
             secret: None,
+            security: Security::trusted_network(),
         })
+    }
+
+    /// Connect with this certificate, and only to managers that have one. Set
+    /// this before the first call.
+    #[must_use]
+    pub fn with_security(mut self, security: Security) -> Self {
+        self.security = security;
+        self
     }
 
     /// Prove administrative requests with this secret.
@@ -75,17 +87,14 @@ impl ManagerClient {
 
     /// Learn the cluster ID from the first manager that answers. A storage
     /// node should have it configured instead, to notice a wrong address.
-    pub async fn discover(local: NodeId, managers: Vec<String>, budget: Duration) -> Result<Self> {
-        let mut client = Self::new(local, 0, managers)?;
-        client.cluster = within(budget, async {
-            loop {
-                if let Some(managers) = client.survey().await {
-                    return Ok(managers.cluster);
-                }
-                tokio::time::sleep(PAUSE).await;
-            }
-        })
-        .await?;
+    pub async fn discover(
+        security: Security,
+        local: NodeId,
+        managers: Vec<String>,
+        budget: Duration,
+    ) -> Result<Self> {
+        let mut client = Self::new(local, 0, managers)?.with_security(security);
+        client.cluster = client.managers(budget).await?.cluster;
         Ok(client)
     }
 
@@ -95,10 +104,10 @@ impl ManagerClient {
 
     fn link(&self, addr: &str) -> Arc<Link> {
         let mut known = self.known.lock().unwrap();
-        let link = known
-            .links
-            .entry(addr.to_owned())
-            .or_insert_with(|| Arc::new(Link::new(self.local, UNKNOWN, addr.to_owned())));
+        let link = known.links.entry(addr.to_owned()).or_insert_with(|| {
+            let security = self.security.clone();
+            Arc::new(Link::new(security, self.local, None, addr.to_owned()))
+        });
         Arc::clone(link)
     }
 
@@ -139,8 +148,12 @@ impl ManagerClient {
         let mut best: Option<Managers> = None;
         for addr in order {
             // Includes a cluster ID of zero while discovering it.
-            let Ok(managers) = self.ask(&addr, &GetManagers {}, ATTEMPT / 4).await else {
-                continue;
+            let managers = match self.ask(&addr, &GetManagers {}, ATTEMPT / 4).await {
+                Ok(managers) => managers,
+                Err(error) => {
+                    self.known.lock().unwrap().failure = Some(error);
+                    continue;
+                }
             };
             if self.cluster != 0 && managers.cluster != self.cluster {
                 continue;
@@ -179,15 +192,19 @@ impl ManagerClient {
 
     /// The managers as one of them knows them, not necessarily the leader.
     pub async fn managers(&self, budget: Duration) -> Result<Managers> {
-        within(budget, async {
+        let answer = within(budget, async {
             loop {
                 if let Some(managers) = self.survey().await {
                     return Ok(managers);
                 }
                 tokio::time::sleep(PAUSE).await;
             }
+        });
+        answer.await.map_err(|error| {
+            let known = self.known.lock().unwrap();
+            // Says more than that the time is up, such as a bad certificate.
+            known.failure.clone().unwrap_or(error)
         })
-        .await
     }
 
     /// Send to the leader, and again while the outcome is a failover. Only

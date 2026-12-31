@@ -31,6 +31,7 @@ Run `threefs status` for per-crate progress and see the
 | [Write experiment](docs/WRITE_EXPERIMENT.md) | Compare coordinator writes, peer forwarding and compact overwrite replies over loopback TCP |
 | [Engine comparison](docs/ENGINE_COMPARISON.md) | The chunk engine against the pinned DeepSeek engine on one machine, with limits |
 | [Cold reads](docs/COLD_READ_EXPERIMENT.md) | The blocking pool against io_uring with registered buffers, cold and from the page cache |
+| [Certificates and permissions](docs/SECURITY.md) | Set up a secured cluster, who may call what, cost and limits |
 | [File client](docs/FILE_CLIENT.md) | Guarantees, costs and limits of the native client |
 | [KVCache and BlobKV](docs/CACHE_CLIENTS.md) | Client formats, differences from upstream, reclamation safety and limits |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |
@@ -47,7 +48,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | --- | --- |
 | `threefs-core` | Core strong IDs, error/status taxonomy, checksum traits, cluster configuration types |
 | `threefs-proto` | Rust-native RPC framing, versioning, and service trait contracts |
-| `threefs-net` | Transport abstraction: deterministic simulator first, TCP second, opt-in Linux RDMA later |
+| `threefs-net` | Transport abstraction: deterministic simulator first, TCP second, certificates and encryption, opt-in Linux RDMA later |
 | `threefs-chunk` | Pure-Rust chunk engine (256-slot extent groups, atomic metadata store, `Arc<Chunk>` isolation) |
 | `threefs-io` | Extent reads through Linux io_uring, optional and off by default |
 | `threefs-mgmtd` | Cluster manager replicated with Raft: node leases, heartbeats, monotonic `RoutingInfo`, chain tables, CR/EC mappings |
@@ -113,9 +114,9 @@ mounts are still planned.
 
 This starts one manager and three storage servers on one machine. For more
 machines, format [three managers](docs/MANAGEMENT.md) and list all their
-addresses. **There is no authentication or encryption.** Servers refuse to
-listen beyond the loopback interface unless `--allow-remote` states that the
-network is trusted.
+addresses. **Without [certificates](docs/SECURITY.md) there is no authentication
+or encryption.** Storage servers then refuse to listen beyond the loopback
+interface unless `--allow-remote` states that the network is trusted.
 
 ```sh
 site=$(mktemp -d)

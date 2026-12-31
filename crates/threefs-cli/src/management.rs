@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::auth::{security, server_security};
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
 use threefs_mgmtd::{
@@ -56,8 +57,9 @@ for an ID that was in use.
 Set THREEFS_ADMIN_SECRET_FILE to the path of a file with at least 16 random
 bytes of text, for run and for every command that changes something. Managers
 then refuse changes without this secret, and storage nodes that were not added
-with {\"AddNode\":ID} before. All managers need the same secret. Other traffic
-is neither authenticated nor encrypted, so the network must still be trusted.
+with {\"AddNode\":ID} before. All managers need the same secret. It protects
+nothing else. Certificates do, see threefs auth --help. With them, the commands
+that change something, and configs, need an admin certificate.
 
 Show prints the current routing table as JSON. Send applies one JSON command,
 for example {\"SetChain\":{\"id\":1,\"targets\":[1,2,3]}}.
@@ -230,7 +232,7 @@ fn format(dir: &str, cluster: &str, id: &str, founders: &[String]) -> Result<()>
 }
 
 async fn run_manager(dir: &str, listen: &str, stdout: &mut impl Write) -> Result<()> {
-    let listen = listen
+    let listen: SocketAddr = listen
         .parse()
         .map_err(|_| invalid("LISTEN must be a numeric address with a port"))?;
     let replica = Replica::open(
@@ -240,6 +242,7 @@ async fn run_manager(dir: &str, listen: &str, stdout: &mut impl Write) -> Result
     )?;
     let options = ServerOptions {
         secret: admin_secret()?,
+        security: server_security(listen)?,
     };
     let server = ManagerServer::start(replica, listen, options).await?;
     writeln!(stdout, "listening {}", server.local_addr())?;
@@ -255,7 +258,7 @@ fn admin_secret() -> Result<Option<AdminSecret>> {
 
 async fn connect(managers: &str) -> Result<ManagerClient> {
     let managers = managers.split(',').map(str::to_owned).collect();
-    let client = ManagerClient::discover(NodeId(0), managers, BUDGET).await?;
+    let client = ManagerClient::discover(security()?, NodeId(0), managers, BUDGET).await?;
     Ok(match admin_secret()? {
         Some(secret) => client.with_secret(secret),
         None => client,

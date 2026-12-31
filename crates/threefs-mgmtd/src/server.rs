@@ -1,6 +1,7 @@
 //! A manager process on TCP. It drives one [`Replica`] and serves the typed
-//! management RPCs. The network is trusted: an admin secret can protect the
-//! operator's requests, but nothing protects the other messages.
+//! management RPCs. Without a certificate the network is trusted: an admin
+//! secret can protect the operator's requests, but nothing protects the other
+//! messages.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -8,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{Clock, ServerLimits, TcpServer, TcpTransport, Transport};
+use threefs_net::{
+    Clock, Identity, Role, Security, ServerLimits, TcpServer, TcpTransport, Transport,
+};
 use threefs_proto::services::{
     Authorized, AuthorizedReply, Challenge, ChangeManager, ConfigInfo, ConfigKind, ConfigKinds,
     ConfigReply, ConfigVersion, Consensus, ConsensusReply, ExtendSession, GetChallenge, GetConfig,
@@ -44,6 +47,8 @@ pub struct ServerOptions {
     /// Demand proof of this secret for every administrative request, and let
     /// only nodes register that an administrator added before.
     pub secret: Option<AdminSecret>,
+    /// The certificate of this manager, if the cluster uses them.
+    pub security: Security,
 }
 
 fn invalid(message: impl Into<String>) -> ThreeFsError {
@@ -59,17 +64,27 @@ pub(crate) async fn within<T>(
         .map_err(|_| ThreeFsError::new(StatusCode::TimedOut, "management RPC timed out"))?
 }
 
+const UNKNOWN: NodeId = NodeId(0);
+
 /// One reconnecting stream to an address, which may be a host name.
 pub(crate) struct Link {
+    security: Security,
     local: NodeId,
-    peer: NodeId,
+    /// None if only the address is known.
+    peer: Option<NodeId>,
     addr: String,
     current: tokio::sync::Mutex<(u64, Option<TcpTransport>)>,
 }
 
 impl Link {
-    pub(crate) fn new(local: NodeId, peer: NodeId, addr: String) -> Self {
+    pub(crate) fn new(
+        security: Security,
+        local: NodeId,
+        peer: Option<NodeId>,
+        addr: String,
+    ) -> Self {
         Self {
+            security,
             local,
             peer,
             addr,
@@ -84,12 +99,19 @@ impl Link {
         }
         let mut error = invalid("manager address has no IP address");
         for addr in tokio::net::lookup_host(&self.addr).await? {
-            match TcpTransport::connect(self.local, self.peer, addr).await {
+            let (peer, named) = (self.peer.unwrap_or(UNKNOWN), self.peer.is_some());
+            let (security, role) = (&self.security, Role::Manager);
+            match TcpTransport::connect_secure(security, self.local, peer, named, role, addr, 1)
+                .await
+            {
                 Ok(transport) => {
                     *current = (current.0 + 1, Some(transport.clone()));
                     return Ok((current.0, transport));
                 }
-                Err(failed) => error = failed,
+                // Another manager may have a certificate that is in order.
+                Err(failed) => {
+                    error = ThreeFsError::new(StatusCode::Unavailable, failed.message());
+                }
             }
         }
         Err(error)
@@ -103,7 +125,7 @@ impl Link {
         within(budget, async {
             let (serial, transport) = self.connect().await?;
             packet.header.deadline_micros = transport.now_micros() + budget.as_micros() as u64;
-            let result = transport.call(self.peer, packet).await;
+            let result = transport.call(self.peer.unwrap_or(UNKNOWN), packet).await;
             if let Err(error) = &result
                 && matches!(error.code(), StatusCode::Unavailable | StatusCode::TimedOut)
                 && error.message() != crate::NOT_LEADER
@@ -134,6 +156,7 @@ struct Shared {
     peers: Mutex<BTreeMap<NodeId, Arc<Peer>>>,
     failed: watch::Sender<Option<ThreeFsError>>,
     secret: Option<AdminSecret>,
+    security: Security,
     challenges: Challenges,
     sessions: SessionTable,
 }
@@ -181,7 +204,7 @@ impl Shared {
             return Some(Arc::clone(peer));
         }
         let local = self.replica.identity().node;
-        let link = || Link::new(local, id, member.addr.clone());
+        let link = || Link::new(self.security.clone(), local, Some(id), member.addr.clone());
         let peer = Arc::new(Peer {
             addr: member.addr.clone(),
             control: link(),
@@ -257,8 +280,8 @@ impl Shared {
     }
 }
 
-#[derive(Clone)]
-struct Service(Arc<Shared>);
+/// The managers as one caller sees them, if it presented a certificate.
+struct Service(Arc<Shared>, Option<Identity>);
 
 impl Service {
     async fn serve(self, packet: MessagePacket) -> Result<MessagePacket> {
@@ -577,6 +600,12 @@ impl MgmtdService for Service {
 
     async fn consensus(&self, request: Consensus) -> Result<ConsensusReply> {
         let envelope = Envelope::decode(request.body)?;
+        if self.1.is_some_and(|caller| caller.node != envelope.from) {
+            return Err(ThreeFsError::new(
+                StatusCode::PermissionDenied,
+                "a manager cannot speak for another one",
+            ));
+        }
         let shared = Arc::clone(&self.0);
         let (reply, outgoing) =
             blocking(move || shared.note(shared.replica.receive(envelope))).await?;
@@ -614,6 +643,9 @@ impl ManagerServer {
         listen: SocketAddr,
         options: ServerOptions,
     ) -> Result<Self> {
+        options
+            .security
+            .expect(Role::Manager, replica.identity().node)?;
         let replica = Arc::new(replica);
         let shared = Arc::new(Shared {
             routing: RoutingService::new(Arc::clone(&replica)),
@@ -621,12 +653,13 @@ impl ManagerServer {
             peers: Mutex::default(),
             failed: watch::Sender::new(None),
             secret: options.secret,
+            security: options.security.clone(),
             challenges: Challenges::default(),
             sessions: SessionTable::default(),
         });
-        let service = Service(Arc::clone(&shared));
-        let tcp = TcpServer::bind_with(listen, LIMITS, move |packet| service.clone().serve(packet))
-            .await?;
+        let service = Arc::clone(&shared);
+        let handler = move |caller, packet| Service(Arc::clone(&service), caller).serve(packet);
+        let tcp = TcpServer::bind_secure(listen, LIMITS, &options.security, handler).await?;
         let ticker = tokio::spawn({
             let shared = Arc::clone(&shared);
             async move {

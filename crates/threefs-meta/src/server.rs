@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{Result, StatusCode, ThreeFsError};
-use threefs_net::{ServerLimits, TcpServer};
+use threefs_net::{Role, Security, ServerLimits, TcpServer};
 use threefs_proto::services::MetaService;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -48,14 +48,25 @@ async fn maintain<K: TransactionalKv, S: FileStorage>(
 
 impl MetaServer {
     /// Serve a store on `addr`, and run [`MetaStore::collect`] at this
-    /// interval. Needs a Tokio runtime.
+    /// interval. Needs a Tokio runtime. Trusts everyone on the network.
     pub async fn start<K: TransactionalKv, S: FileStorage>(
         addr: SocketAddr,
         store: MetaStore<K, S>,
         interval: Duration,
     ) -> Result<Self> {
+        Self::start_secure(addr, &Security::trusted_network(), store, interval).await
+    }
+
+    /// Like [`Self::start`], for callers with a certificate only, unless
+    /// `security` trusts the network.
+    pub async fn start_secure<K: TransactionalKv, S: FileStorage>(
+        addr: SocketAddr,
+        security: &Security,
+        store: MetaStore<K, S>,
+        interval: Duration,
+    ) -> Result<Self> {
         let service = store.clone();
-        let server = TcpServer::bind_with(addr, LIMITS, move |packet| {
+        let server = TcpServer::bind_secure(addr, LIMITS, security, move |_, packet| {
             let service = service.clone();
             async move { service.dispatch(&packet).await }
         })
@@ -77,6 +88,7 @@ impl MetaServer {
     /// to the store each time that this replica becomes primary.
     pub async fn start_replica<A, N, S, F, Fut>(
         addr: SocketAddr,
+        security: &Security,
         replica: Replica<A, N>,
         open: F,
         interval: Duration,
@@ -88,10 +100,11 @@ impl MetaServer {
         F: Fn(PartitionedKv) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<MetaStore<PartitionedKv, S>>> + Send + 'static,
     {
+        security.expect(Role::Meta, replica.node())?;
         let mut leading = replica.leading();
         let (current, serving) = watch::channel(None::<MetaStore<PartitionedKv, S>>);
         let failure = Some(replica.failure());
-        let server = TcpServer::bind_with(addr, LIMITS, move |packet| {
+        let server = TcpServer::bind_secure(addr, LIMITS, security, move |_, packet| {
             let internal = <Replica<A, N>>::METHODS.contains(&packet.header.method_id);
             let answer = internal.then(|| replica.handle(packet.clone()));
             let store = serving.borrow().clone();
@@ -184,7 +197,7 @@ mod tests {
     use threefs_core::{
         ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, StatusCode, ThreeFsError, Uid,
     };
-    use threefs_net::{TcpTransport, Transport};
+    use threefs_net::{CertificateAuthority, Identity, Protection, TcpTransport, Transport};
     use threefs_proto::services::{
         Caller, Layout, ListDirectory, MakeDirectory, PathAt, RemoveEntry, RemoveKind, RpcRequest,
         StatPath,
@@ -302,13 +315,21 @@ mod tests {
             .zip(held.iter().map(|listener| listener.local_addr().unwrap()))
             .collect();
         drop(held);
+        let authority = CertificateAuthority::create(&base.join("ca")).unwrap();
+        let security = |role, node| {
+            let identity = Identity { role, node };
+            let dir = base.join(identity.to_string());
+            authority.issue(identity, 1, &dir).unwrap();
+            Security::open(&dir, Protection::Encrypted).unwrap()
+        };
         let arbiter = LocalArbiter::new(NODES[0]);
         let mut servers = HashMap::new();
         for node in NODES {
             let mut options = ReplicaOptions::new(node, NODES.to_vec(), 5);
             options.heartbeat = Duration::from_millis(20);
             options.lease = Duration::from_millis(150);
-            let peers = TcpPeers::new(node, addresses.clone());
+            let peers =
+                TcpPeers::new(node, addresses.clone()).with_security(security(Role::Meta, node));
             let root = base.join(node.get().to_string());
             let replica = Replica::start(&root, arbiter.clone(), peers, options)
                 .await
@@ -330,7 +351,9 @@ mod tests {
                 )
             };
             let interval = Duration::from_millis(20);
-            let server = MetaServer::start_replica(addresses[&node], replica, open, interval);
+            let certificate = security(Role::Meta, node);
+            let server =
+                MetaServer::start_replica(addresses[&node], &certificate, replica, open, interval);
             servers.insert(node, server.await.unwrap());
         }
         let caller = |request| Caller {
@@ -341,7 +364,8 @@ mod tests {
             request,
         };
         // Like a client that knows all servers: repeat until one confirms.
-        let peers = TcpPeers::new(NodeId(9), addresses);
+        let peers =
+            TcpPeers::new(NodeId(9), addresses).with_security(security(Role::Client, NodeId(9)));
         let mkdir = async |number: u32| {
             for _ in 0..500 {
                 for node in NODES {

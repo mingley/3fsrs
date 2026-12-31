@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::io::IoSlice;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::Poll;
 
@@ -31,6 +31,8 @@ const MAX_SPARE_BUFFERS: usize = 7;
 /// one for a frame that fills at least a quarter of it.
 const MAX_SPARE_LARGE: usize = 2 * 1024 * 1024;
 const MAX_WASTE: usize = 4;
+/// What a TLS server answers to a plain frame. No valid length looks like it.
+const TLS_ALERT: [u8; 2] = [21, 3];
 /// Two slices per frame. This is far below every platform's vector limit.
 const MAX_SLICES: usize = 64;
 
@@ -87,6 +89,12 @@ impl FrameReader {
             let mut frame = 0;
             if len >= 4 {
                 let body = (&self.buf[..]).get_u32() as usize;
+                if self.buf.starts_with(&TLS_ALERT) {
+                    return Err(ThreeFsError::new(
+                        StatusCode::PermissionDenied,
+                        "the peer only accepts connections with a certificate",
+                    ));
+                }
                 if !(HEADER_LEN - 4..=MAX_FRAME_LEN - 4).contains(&body) {
                     return Err(ThreeFsError::new(
                         StatusCode::InvalidArgument,
@@ -108,14 +116,17 @@ impl FrameReader {
                 if self.buf.capacity() - len < missing && !self.reuse_large(frame) {
                     self.buf.reserve(missing.min(MAX_BUFFERED.max(3 * len)));
                 }
-                reader.read_buf(&mut (&mut self.buf).limit(missing)).await?
+                reader
+                    .read_buf(&mut (&mut self.buf).limit(missing))
+                    .await
+                    .map_err(read_error)?
             } else {
                 self.window = self.window.max(frame);
                 if self.buf.capacity() - len < missing.max(self.window / 4) {
                     self.make_room(self.window - len);
                 }
                 let spare = self.buf.capacity() - len;
-                let read = reader.read_buf(&mut self.buf).await?;
+                let read = reader.read_buf(&mut self.buf).await.map_err(read_error)?;
                 // A quiet connection returns to a small buffer.
                 if read == spare {
                     self.window = self.window.max((self.window * 2).min(MAX_WINDOW));
@@ -167,6 +178,16 @@ impl FrameReader {
         } else {
             self.buf.split_to(frame).freeze()
         }
+    }
+}
+
+/// An encrypted stream reports the end as an error, unless the peer said
+/// goodbye, which a killed process cannot do. Frames carry their length, so
+/// this never hides a missing part of one.
+fn read_error(error: io::Error) -> ThreeFsError {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => disconnected(),
+        _ => error.into(),
     }
 }
 

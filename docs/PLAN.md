@@ -100,8 +100,8 @@ through peers and commits in reverse order. It supports durable retries,
 scrubbing and offline repair. [Vector reads](READ_DESIGN.md) merge ranges
 within one call. An optional per-user dispatcher bounds caller admission.
 [Networked servers](ARCHITECTURE.md#9-networked-storage-servers) fence with
-leases, fail over and repair online. Remaining work includes authentication,
-disk scheduling and measuring latency under contention. Test
+leases, fail over and repair online, with [certificates](SECURITY.md) as an
+option. Remaining work includes disk scheduling and measuring latency under contention. Test
 merging across queued calls separately from explicit vector reads.
 
 Deliverables:

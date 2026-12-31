@@ -86,7 +86,11 @@ With a secret, managers demand proof of it for every command that changes
 routing, managers, configuration or labels: an HMAC-SHA256 over the request and
 a nonce that works once. Nodes must then be added before they can register. The
 secret authenticates requests only. It does not hide them, prove who answered,
-or protect heartbeats and consensus messages. Use a trusted network.
+or protect heartbeats and consensus messages. [Certificates](SECURITY.md) do.
+With them, these requests need an admin certificate, and the secret as well if
+there is one. The certificate of a storage node also admits it, so without a
+secret nobody has to add it first. All roles can read configurations, so keep
+secrets out of them.
 
 ## Tests
 
@@ -130,8 +134,7 @@ the whole table, so commands get slower as it grows. Upstream was not run. Its
 
 ## Not implemented
 
-Compared with [upstream's service][service]: listing orphan targets. Traffic
-other than administrator requests is not authenticated, and none is encrypted.
+Compared with [upstream's service][service]: listing orphan targets.
 Followers do not answer routing reads. A manager accepts up to 4,096
 connections, which was configured but not tested at that number.
 

@@ -14,7 +14,7 @@ use threefs_core::{
     ChannelId, ChannelSeqNum, ClientId, FeatureFlags, NodeId, Result, RoutingInfoVersion,
     StatusCode, ThreeFsError,
 };
-use threefs_net::{Clock, TcpTransport, Transport};
+use threefs_net::{Clock, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{
     ChainEpoch, ExtendChunk, ListChunks, ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk,
     RpcRequest, TruncateChunk, UpdateTag, WriteChunk,
@@ -76,12 +76,14 @@ macro_rules! routed {
 routed!(mutations: WriteChunk, TruncateChunk, ExtendChunk, RemoveChunk, ReplaceChunk);
 routed!(reads: ReadChunks, ReadVersions, ListChunks);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// Longest wait for one server before asking again elsewhere.
     pub attempt: Duration,
     /// Connections to each server. All calls share them.
     pub connections: usize,
+    /// The certificate of this process, if the cluster uses them.
+    pub security: Security,
 }
 
 impl Default for ClientConfig {
@@ -89,6 +91,7 @@ impl Default for ClientConfig {
         Self {
             attempt: Duration::from_secs(3),
             connections: 2,
+            security: Security::trusted_network(),
         }
     }
 }
@@ -403,10 +406,18 @@ impl<S: RouteSource> StorageClient<S> {
             return Ok(transport.clone());
         }
         let count = self.config.connections;
-        let transport = TcpTransport::connect_many(CLIENT, member.node, member.client, count)
-            .await
-            // Whatever the reason, this server cannot be reached.
-            .map_err(|error| unavailable(error.message()))?;
+        let transport = TcpTransport::connect_secure(
+            &self.config.security,
+            CLIENT,
+            member.node,
+            true,
+            Role::Storage,
+            member.client,
+            count,
+        )
+        .await
+        // Whatever the reason, this server cannot be reached.
+        .map_err(|error| unavailable(error.message()))?;
         Ok(open.insert(transport).clone())
     }
 }

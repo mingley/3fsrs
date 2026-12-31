@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use crate::auth::{security, server_security};
 use threefs_core::{
     ChainTableId, ChainTableVersion, NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError,
 };
@@ -16,6 +17,7 @@ use threefs_meta::{
     Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View,
 };
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
+use threefs_net::Role;
 use threefs_proto::services::{DEFAULT_CHUNK, GroupMember, GroupView, Layout};
 use tokio::runtime::Builder;
 
@@ -44,8 +46,9 @@ and the active copies.
 Serve is a single copy for local development, and assumes a table 1 of CHAINS
 chains that never changes.
 
-The service trusts the user in each request and has no encryption. Only expose
-ADDR to trusted clients.
+The service trusts the user in each request. Without certificates it also trusts
+everyone who can reach ADDR, and encrypts nothing, see threefs auth --help. Run
+needs the certificate of its ID, and format that of an admin.
 
 These commands do not connect to chunk storage yet. Names, attributes and
 recorded lengths work. The data of removed files stays in storage, and a request
@@ -131,7 +134,7 @@ impl RoutedChains {
 
 async fn connect(managers: &str) -> Result<Arc<ManagerClient>> {
     let managers = managers.split(',').map(str::to_owned).collect();
-    let client = ManagerClient::discover(NodeId(0), managers, BUDGET).await?;
+    let client = ManagerClient::discover(security()?, NodeId(0), managers, BUDGET).await?;
     Ok(Arc::new(client))
 }
 
@@ -308,7 +311,8 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
             };
             let kv = PartitionedKv::open(Path::new(serve.dir), PARTITIONS, LogOptions::default())?;
             let store = MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options);
-            MetaServer::start(*addr, store.await?, MAINTENANCE).await
+            MetaServer::start_secure(*addr, &server_security(*addr)?, store.await?, MAINTENANCE)
+                .await
         }
         Source::Cluster {
             node,
@@ -316,6 +320,8 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
             managers,
             table,
         } => {
+            let security = server_security(servers[node])?;
+            security.expect(Role::Meta, *node)?;
             let client = connect(managers).await?;
             let chains = RoutedChains::follow(Arc::clone(&client)).await?;
             let Some((_, count @ 1..)) = chains.table(*table) else {
@@ -334,14 +340,14 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
                 servers: servers.clone(),
             };
             view.view().await?;
-            let peers = TcpPeers::new(*node, servers.clone());
+            let peers = TcpPeers::new(*node, servers.clone()).with_security(security.clone());
             let replica = Replica::start(Path::new(serve.dir), view, peers, replica).await?;
             let open = move |kv| {
                 let (chains, layout) = (chains.clone(), layout.clone());
                 let options = options.clone();
                 MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options)
             };
-            MetaServer::start_replica(servers[node], replica, open, MAINTENANCE).await
+            MetaServer::start_replica(servers[node], &security, replica, open, MAINTENANCE).await
         }
     }
 }

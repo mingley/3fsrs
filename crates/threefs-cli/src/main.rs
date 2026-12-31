@@ -4,6 +4,7 @@
 //! and explicitly rejects unimplemented daemon or client operations with a
 //! non-zero exit code.
 
+mod auth;
 mod blobkv;
 mod chunk;
 mod ec_worker;
@@ -33,6 +34,7 @@ USAGE:
 COMMANDS:
     chunk        Work with a local chunk store (see threefs chunk --help)
     status       Print pinned upstream reference and honest subsystem readiness
+    auth         Issue the certificates that secure a cluster (see threefs auth --help)
     mgmtd        Manage local routing snapshots (see threefs mgmtd --help)
     storage      Run a storage server or three local replicas (see threefs storage --help)
     meta         [partial] Serve file system metadata, not yet connected to storage
@@ -78,11 +80,12 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
             0
         }
         Some(
-            cmd @ ("chunk" | "mgmtd" | "storage" | "meta" | "ec-worker" | "gc-worker" | "fuse"
-            | "fs" | "kvcache" | "blobkv"),
+            cmd @ ("auth" | "chunk" | "mgmtd" | "storage" | "meta" | "ec-worker" | "gc-worker"
+            | "fuse" | "fs" | "kvcache" | "blobkv"),
         ) => {
             let args = &args[1..];
             let result = match cmd {
+                "auth" => auth::run(args, stdout),
                 "chunk" => chunk::run(args, stdout),
                 "mgmtd" => management::run(args, stdout),
                 "storage" => storage::run(args, stdout),

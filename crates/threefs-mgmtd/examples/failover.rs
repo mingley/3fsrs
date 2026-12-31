@@ -1,24 +1,53 @@
 //! Time from the loss of the leader to the next committed command, and the
 //! cost of commands and heartbeats, for three managers on this machine with
-//! default timing. Arguments: DIRECTORY [ROUNDS] [CALLERS] [SECONDS].
+//! default timing. Arguments: DIRECTORY [ROUNDS] [CALLERS] [SECONDS]
+//! [CERTIFICATES], where 1 also secures every connection.
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use threefs_core::{NodeId, Result, StatusCode};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
 use threefs_mgmtd::{
-    ManagerClient, ManagerServer, Replica, ReplicaConfig, SteadyClock, initial_snapshot,
+    ManagerClient, ManagerServer, Replica, ReplicaConfig, ServerOptions, SteadyClock,
+    initial_snapshot,
 };
+use threefs_net::{CertificateAuthority, Protection, Role, Security};
 use threefs_proto::services::{Heartbeat, RegisterNode};
 
 const CLUSTER: u64 = 1;
 const BUDGET: Duration = Duration::from_secs(60);
 
-async fn start(root: &Path, id: NodeId, addr: SocketAddr) -> Result<ManagerServer> {
+/// The processes of one cluster, with certificates if there is an authority.
+struct Site {
+    root: PathBuf,
+    addrs: BTreeMap<NodeId, SocketAddr>,
+    authority: Option<CertificateAuthority>,
+}
+
+impl Site {
+    fn security(&self, role: Role, node: NodeId) -> Result<Security> {
+        let Some(authority) = &self.authority else {
+            return Ok(Security::trusted_network());
+        };
+        let identity = threefs_net::Identity { role, node };
+        let dir = self.root.join(identity.to_string());
+        authority.issue(identity, 1, &dir)?;
+        Security::open(&dir, Protection::Encrypted)
+    }
+
+    fn client(&self, node: u32) -> Result<ManagerClient> {
+        let (node, seeds) = (NodeId(node), self.addrs.values());
+        let seeds = seeds.map(SocketAddr::to_string).collect();
+        let security = self.security(Role::Storage, node)?;
+        Ok(ManagerClient::new(node, CLUSTER, seeds)?.with_security(security))
+    }
+}
+
+async fn start(site: &Site, id: NodeId) -> Result<ManagerServer> {
+    let (root, addr) = (&site.root, site.addrs[&id]);
     let dir = root.join(id.get().to_string());
     let replica = loop {
         match Replica::open(&dir, ReplicaConfig::default(), SteadyClock::default()) {
@@ -29,7 +58,11 @@ async fn start(root: &Path, id: NodeId, addr: SocketAddr) -> Result<ManagerServe
             result => break result?,
         }
     };
-    ManagerServer::start(replica, addr, threefs_mgmtd::ServerOptions::default()).await
+    let options = ServerOptions {
+        security: site.security(Role::Manager, id)?,
+        ..ServerOptions::default()
+    };
+    ManagerServer::start(replica, addr, options).await
 }
 
 fn register(node: u32) -> RegisterNode {
@@ -56,17 +89,19 @@ fn report(name: &str, mut samples: Vec<Duration>, elapsed: Duration) {
 }
 
 async fn load(
-    client: &Arc<ManagerClient>,
+    site: &Site,
     callers: u32,
     length: Duration,
     durable: bool,
 ) -> Result<(Vec<Duration>, Duration)> {
+    let clients: Vec<_> = (1000..1000 + callers)
+        .map(|node| Ok((node, site.client(node)?)))
+        .collect::<Result<_>>()?;
     let begin = Instant::now();
-    let tasks: Vec<_> = (0..callers)
-        .map(|caller| {
-            let client = Arc::clone(client);
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .map(|(node, client)| {
             tokio::spawn(async move {
-                let node = 1000 + caller;
                 let first = client.call(&register(node), BUDGET).await?;
                 let mut samples = Vec::new();
                 while begin.elapsed() < length {
@@ -104,6 +139,10 @@ async fn main() -> Result<()> {
             .map_or(default, |value| value.parse().expect("a number"))
     };
     let (rounds, callers, seconds) = (number(15), number(16), number(5));
+    let authority = match number(0) {
+        0 => None,
+        _ => Some(CertificateAuthority::create(&root.join("authority"))?),
+    };
 
     let probes: Vec<_> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0"))
@@ -123,18 +162,22 @@ async fn main() -> Result<()> {
             (id, member)
         })
         .collect();
+    let site = Site {
+        root,
+        addrs,
+        authority,
+    };
     let mut running = BTreeMap::new();
-    for (&node, &addr) in &addrs {
+    for &node in site.addrs.keys() {
         let identity = Identity {
             cluster: CLUSTER,
             node,
         };
-        let dir = root.join(node.get().to_string());
+        let dir = site.root.join(node.get().to_string());
         FileDisk::format(&dir, identity, initial_snapshot(members.clone())?)?;
-        running.insert(node, start(&root, node, addr).await?);
+        running.insert(node, start(&site, node).await?);
     }
-    let seeds = addrs.values().map(SocketAddr::to_string).collect();
-    let client = Arc::new(ManagerClient::new(NodeId(9), CLUSTER, seeds)?);
+    let client = site.client(1)?;
     client.call(&register(1), BUDGET).await?;
 
     let length = Duration::from_secs(seconds);
@@ -143,7 +186,7 @@ async fn main() -> Result<()> {
         ("commands, all callers", callers as u32, true),
         ("heartbeats, all callers", callers as u32, false),
     ] {
-        let (samples, elapsed) = load(&client, count, length, durable).await?;
+        let (samples, elapsed) = load(&site, count, length, durable).await?;
         report(name, samples, elapsed);
     }
 
@@ -155,7 +198,7 @@ async fn main() -> Result<()> {
         let start_time = Instant::now();
         client.call(&register(1), BUDGET).await?;
         samples.push(start_time.elapsed());
-        running.insert(leader, start(&root, leader, addrs[&leader]).await?);
+        running.insert(leader, start(&site, leader).await?);
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     report("failover", samples, begin.elapsed());

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{TcpTransport, Transport};
+use threefs_net::{Security, TcpTransport, Transport};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
     InstallSnapshot, LogBatch, LogState, MetaReplicaService, ProbeLog, RenewLease, RpcRequest,
@@ -109,6 +109,7 @@ pub trait ReplicaNetwork: Send + Sync + 'static {
 
 /// Connects to each replica when needed, and again after an error.
 pub struct TcpPeers {
+    security: Security,
     local: NodeId,
     addresses: HashMap<NodeId, SocketAddr>,
     connections: Mutex<HashMap<NodeId, TcpTransport>>,
@@ -118,10 +119,18 @@ impl TcpPeers {
     #[must_use]
     pub fn new(local: NodeId, addresses: HashMap<NodeId, SocketAddr>) -> Self {
         Self {
+            security: Security::trusted_network(),
             local,
             addresses,
             connections: Mutex::default(),
         }
+    }
+
+    /// Connect with this certificate, and only to replicas that have one.
+    #[must_use]
+    pub fn with_security(mut self, security: Security) -> Self {
+        self.security = security;
+        self
     }
 }
 
@@ -140,7 +149,10 @@ impl ReplicaNetwork for TcpPeers {
                     .addresses
                     .get(&to)
                     .ok_or_else(|| invalid("unknown replica"))?;
-                let new = TcpTransport::connect(self.local, to, *address).await?;
+                let (security, role) = (&self.security, threefs_net::Role::Meta);
+                let new =
+                    TcpTransport::connect_secure(security, self.local, to, true, role, *address, 1)
+                        .await?;
                 self.connections
                     .lock()
                     .expect("connections lock")
@@ -292,6 +304,11 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
         });
         let task = tokio::spawn(Arc::clone(&inner).run());
         Ok(Self { inner, task })
+    }
+
+    #[must_use]
+    pub fn node(&self) -> NodeId {
+        self.inner.options.node
     }
 
     /// The store while this replica is primary. A store from an earlier time

@@ -279,6 +279,7 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
         peer_timeout: Duration::from_secs(10),
         disk_timeout: Duration::from_secs(20),
         background,
+        security: Default::default(),
     }
 }
 

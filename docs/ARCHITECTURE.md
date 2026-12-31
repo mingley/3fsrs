@@ -142,7 +142,7 @@ client, channel and sequence identifiers in §3.2 of the specification.
   correlation ID without another pass over its bytes. Large snapshots can be
   compressed once with LZ4. The receiver caps both encoded and decoded bodies
   at 8 MiB per RPC. Larger objects will need segmentation. CRCs detect
-  corruption and provide no peer authentication.
+  corruption. [Certificates](SECURITY.md) authenticate peers.
 * **Checksums.** [Core](../crates/threefs-core/src/checksum.rs) uses
   CRC32C for frames and durable bytes. The default `accelerated-crc`
   feature checks for SSE4.2 on x86-64 or CRC instructions on AArch64 at
@@ -175,7 +175,8 @@ client, channel and sequence identifiers in §3.2 of the specification.
   chain has two connections from the coordinator to each member, a reserved one
   for forwarded writes to the head and one between neighbors. Each end can
   retain up to about 2.5 MiB of receive buffers per connection after bulk
-  traffic. These endpoints are intended for trusted development networks.
+  traffic. A connection can [demand a certificate and encrypt](SECURITY.md).
+  Without one, use these endpoints on trusted networks only.
 
 The five [typed queries](../crates/threefs-proto/src/services.rs) exercise
 version checking and dispatch without depending on a storage backend.
@@ -271,7 +272,8 @@ the new image to the head, and [the peers forward it](../crates/threefs-storage/
 in routing order. Generic `Chain::new` keeps the coordinator responsible for
 every stage, publish and commit RPC. A raw replica rejects `Forward`. Both
 paths check chain ID, exact epoch and replica role before mutation. These
-private RPCs assume trusted peers and provide no authentication.
+private RPCs assume trusted peers. Between networked servers, only a
+[storage certificate](SECURITY.md) may send them if the cluster uses any.
 
 ### Commit and recovery
 

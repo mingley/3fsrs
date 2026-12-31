@@ -165,13 +165,36 @@ async fn neither_side_accepts_the_wrong_peer() -> Result<()> {
     assert_denied(connect(&cluster.security(USER, Protection::Handshake)?, addr).await);
     // No certificate at all, in either direction.
     let plain = TcpTransport::connect(USER.node, SERVER.node, addr).await?;
-    assert!(plain.call(SERVER.node, read("")).await.is_err());
+    assert_denied(plain.call(SERVER.node, read("")).await);
     let open = serve(&Security::trusted_network()).await?;
     let secured = timeout(PATIENCE, connect(&user, open.local_addr())).await;
     assert!(secured.unwrap().is_err());
     // Strangers that say nothing keep nobody else out.
     let _silent = TcpStream::connect(addr).await?;
     connect(&user, addr).await?;
+    Ok(())
+}
+
+/// Callers retry elsewhere after `Unavailable` only.
+#[tokio::test]
+async fn a_lost_connection_looks_the_same_with_and_without_encryption() -> Result<()> {
+    let cluster = Cluster::new()?;
+    for protection in BOTH {
+        let security = cluster.security(SERVER, protection)?;
+        let addr = ([127, 0, 0, 1], 0).into();
+        let limits = ServerLimits::default();
+        let stuck = |_: Option<Identity>, _| std::future::pending();
+        let server = TcpServer::bind_secure(addr, limits, &security, stuck).await?;
+        let user = cluster.security(USER, protection)?;
+        let link = connect(&user, server.local_addr()).await?;
+        let call = link.call(SERVER.node, read(""));
+        let stop = async {
+            tokio::time::sleep(RECHECK).await;
+            drop(server);
+        };
+        let (reply, ()) = tokio::join!(call, stop);
+        assert_eq!(reply.unwrap_err().code(), StatusCode::Unavailable);
+    }
     Ok(())
 }
 

@@ -30,6 +30,12 @@ Status vocabulary: `pass`, `fail`, `unimplemented`, `blocked`, `not_run`.
 Never collapse `unimplemented` or `blocked` suites into passes or delete rows
 from this table.
 
+### Certificates
+
+`cargo test --locked -p threefs-net` checks the [certificates and permission
+table](SECURITY.md#tests) on loopback sockets. Tests of the managers, the
+replicated metadata servers and a cluster of separate processes use them too.
+
 ### Core primitives
 
 `cargo test --locked -p threefs-core` checks CRC32C dispatch and the portable

@@ -73,6 +73,7 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
             | ReplaceChunk::METHOD_ID
             | ReadVersions::METHOD_ID
             | ListChunks::METHOD_ID => USERS,
+            ListAccesses::METHOD_ID => &[Worker, Admin],
             QueryEpoch::METHOD_ID | FinishSync::METHOD_ID => &[Storage],
             _ if REPLICATION.contains(&method) => &[Storage],
             _ => &[],
@@ -88,12 +89,17 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
     }
 }
 
-/// The node that a request claims to come from, if it names one.
-fn claimed(packet: &MessagePacket) -> Result<Option<NodeId>> {
+/// The node that a request claims to come from, if it names one. The managers
+/// check the sender of `Consensus` themselves, since only they can decode it.
+fn claimed(role: Role, packet: &MessagePacket) -> Result<Option<NodeId>> {
     let header = &packet.header;
     Ok(Some(match (header.service, header.method_id) {
         (ServiceId::Mgmtd, Heartbeat::METHOD_ID) => Heartbeat::decode_request(packet)?.node,
         (ServiceId::Mgmtd, RegisterNode::METHOD_ID) => RegisterNode::decode_request(packet)?.node,
+        // A metadata server only ever makes itself the primary.
+        (ServiceId::Mgmtd, ReplaceGroup::METHOD_ID) if role == Meta => {
+            ReplaceGroup::decode_request(packet)?.view.primary
+        }
         (ServiceId::Meta, ShipLog::METHOD_ID) => ShipLog::decode_request(packet)?.from,
         (ServiceId::Meta, RenewLease::METHOD_ID) => RenewLease::decode_request(packet)?.from,
         (ServiceId::Meta, InstallSnapshot::METHOD_ID) => {
@@ -111,7 +117,7 @@ pub(super) fn check(caller: Identity, packet: &MessagePacket) -> Result<()> {
             header.method_id, header.service
         )));
     }
-    match claimed(packet)? {
+    match claimed(caller.role, packet)? {
         Some(node) if node != caller.node => Err(ThreeFsError::new(
             StatusCode::PermissionDenied,
             format!("{caller} cannot speak for {node}"),
@@ -140,6 +146,7 @@ mod tests {
         };
         let files: Vec<u16> = (1..=19).collect();
         let chunks = vec![12, 20, 21, 22, 23, 24, 25, 26, 27];
+        let chunks_and_times = [&chunks[..], &[28]].concat();
         let peers: Vec<u16> = (100..=121).collect();
         let none = Vec::new;
         let everyone = [5, 34, 39, 46];
@@ -168,7 +175,7 @@ mod tests {
             [
                 session.clone(),
                 files.clone(),
-                chunks.clone(),
+                chunks_and_times.clone(),
                 vec![1],
                 vec![3]
             ]
@@ -179,7 +186,10 @@ mod tests {
         );
         let mut admin = vec![5];
         admin.extend((34..=47).filter(|&method| method != Consensus::METHOD_ID));
-        assert_eq!(reach(Admin), [admin, files, chunks, vec![1], vec![3]]);
+        assert_eq!(
+            reach(Admin),
+            [admin, files, chunks_and_times, vec![1], vec![3]]
+        );
     }
 
     #[test]
@@ -201,13 +211,32 @@ mod tests {
             }
             .encode_request(1)
         };
+        let lead = |node| {
+            ReplaceGroup {
+                cluster: 1,
+                group: 1,
+                view: GroupView {
+                    epoch: 2,
+                    primary: NodeId(node),
+                    members: Vec::new(),
+                },
+            }
+            .encode_request(1)
+        };
         let node = |role| Identity {
             role,
             node: NodeId(7),
         };
         check(node(Storage), &beat(7)?)?;
         check(node(Meta), &lease(7)?)?;
-        for (role, packet) in [(Storage, beat(8)?), (Meta, lease(8)?), (Admin, beat(7)?)] {
+        check(node(Meta), &lead(7)?)?;
+        check(node(Admin), &lead(8)?)?;
+        for (role, packet) in [
+            (Storage, beat(8)?),
+            (Meta, lease(8)?),
+            (Meta, lead(8)?),
+            (Admin, beat(7)?),
+        ] {
             let error = check(node(role), &packet).unwrap_err();
             assert_eq!(error.code(), StatusCode::PermissionDenied);
         }

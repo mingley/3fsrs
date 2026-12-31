@@ -10,7 +10,7 @@ use std::time::Duration;
 use threefs_chunk::{CHUNKS_PER_GROUP, EngineConfig};
 use threefs_core::{NodeId, Result, StatusCode, TargetId, ThreeFsError};
 use threefs_mgmtd::{ManagerClient, SteadyClock};
-use threefs_net::ServerLimits;
+use threefs_net::{Security, ServerLimits};
 use threefs_storage::{
     DISK_THREADS, ManagedMembership, StorageConfig, StorageServer, TargetPath, TargetStatus,
     format_target,
@@ -45,8 +45,8 @@ other storage servers on another (default 127.0.0.1:7801). It prints
 addresses, as others are refused until its last lease has ended. SIGINT or
 SIGTERM finishes current requests and hands over. A second one exits at once.
 
-There is NO authentication or encryption. Anyone who can connect can read and
-change all data. Addresses must therefore be on the loopback interface unless
+Without a certificate, see threefs auth --help, anyone who can connect can read
+and change all data. Addresses must then be on the loopback interface unless
 --allow-remote confirms that the network is trusted. Let clients reach the
 first address only. With 0.0.0.0, advertise addresses that others can use.
 All addresses are numeric.
@@ -104,7 +104,7 @@ fn limits(value: &str) -> Result<ServerLimits> {
     })
 }
 
-fn parse(args: &[String]) -> Result<Options> {
+fn parse(args: &[String], security: Security) -> Result<Options> {
     let mut config = StorageConfig {
         cluster: 0,
         node: NodeId(0),
@@ -119,6 +119,7 @@ fn parse(args: &[String]) -> Result<Options> {
         peer_timeout: PEER_TIMEOUT,
         disk_timeout: DISK_TIMEOUT,
         background: true,
+        security,
     };
     let mut remote = false;
     let mut plain = Vec::new();
@@ -184,10 +185,10 @@ fn parse(args: &[String]) -> Result<Options> {
     let local = [config.client, config.peer, client, peer]
         .iter()
         .all(|addr| addr.ip().is_loopback());
-    if !local && !remote {
+    if !local && !remote && config.security.identity().is_none() {
         return Err(invalid(
-            "storage traffic is not authenticated or encrypted. Use --allow-remote to serve it \
-             beyond this host on a trusted network",
+            "storage needs a certificate to serve beyond this host, see threefs auth --help, or \
+             --allow-remote on a trusted network",
         ));
     }
     Ok(Options {
@@ -238,7 +239,8 @@ impl Stop {
 async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
     let mut stop = Stop::new()?;
     let Options { managers, config } = options;
-    let client = Arc::new(ManagerClient::new(config.node, config.cluster, managers)?);
+    let client = ManagerClient::new(config.node, config.cluster, managers)?;
+    let client = Arc::new(client.with_security(config.security.clone()));
     let membership = Arc::new(ManagedMembership::new(client));
     let server = tokio::select! {
         server = StorageServer::start(config, membership, Arc::new(SteadyClock::default())) => server?,
@@ -272,7 +274,7 @@ async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
 }
 
 pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
-    let options = parse(args)?;
+    let options = parse(args, crate::auth::security()?)?;
     let runtime = Builder::new_multi_thread()
         .max_blocking_threads(DISK_THREADS * (options.config.targets.len() + 1))
         .enable_all()
@@ -289,7 +291,7 @@ mod tests {
 
     fn parsed(line: &str) -> Result<StorageConfig> {
         let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
-        Ok(parse(&args)?.config)
+        Ok(parse(&args, Security::trusted_network())?.config)
     }
 
     #[test]

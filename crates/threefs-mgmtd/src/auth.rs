@@ -1,7 +1,8 @@
 //! Proof that an administrative request comes from someone who knows the
 //! cluster's admin secret. The secret never crosses the network, and a
 //! recorded request cannot be used again. This neither encrypts anything nor
-//! protects traffic between managers and nodes.
+//! protects traffic between managers and nodes. Certificates do both, see
+//! [`threefs_net::Security`], and the secret is then a second factor.
 
 use std::collections::BTreeMap;
 use std::fmt;
