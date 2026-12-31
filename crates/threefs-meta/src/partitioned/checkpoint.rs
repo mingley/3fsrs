@@ -1,7 +1,7 @@
 //! Snapshots of all tables, so that the log before them can go.
 //!
 //! A file `checkpoint.N` covers every commit up to log position N, and can
-//! contain parts of later ones. After a magic, the store identity and N, it is
+//! contain parts of later ones. After a magic, the store identity, N and its epoch, it is
 //! a sequence of blocks, each with a u32 length and a CRC32C. Entries are a u16
 //! key length, a u32 value length, a u64 version, the key and the value. An
 //! empty block and the total entry count end the file. A file only gets its
@@ -10,21 +10,23 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::RwLockReadGuard;
 
 use bytes::{Buf, Bytes};
 use threefs_core::{Result, crc32c};
 
 use super::log::{corrupt, numbered, sync_directory};
-use super::{Entry, Key, Tables};
+use super::{Entry, Key, Table, Tables};
 
-const MAGIC: &[u8; 8] = b"3FMSNP\0\x01";
+const MAGIC: &[u8; 8] = b"3FMSNP\0\x02";
 /// Entries copied under one hold of a partition lock.
 const PAGE: usize = 512;
 
 #[derive(Default)]
 pub(super) struct Loaded {
     pub(super) position: u64,
+    pub(super) epoch: u64,
     pub(super) bytes: u64,
 }
 
@@ -35,30 +37,65 @@ fn block(out: &mut impl std::io::Write, body: &[u8]) -> Result<u64> {
     Ok(body.len() as u64 + 8)
 }
 
-/// Returns the file size. `settle` runs after the last table was read and
-/// before the snapshot can become visible.
+pub(super) fn path(root: &Path, position: u64) -> PathBuf {
+    root.join(format!("checkpoint.{position:020}"))
+}
+
+/// Gives access to one table at a time, or to all at one moment.
+pub(super) enum View<'a> {
+    Changing(&'a Tables),
+    Frozen(Vec<RwLockReadGuard<'a, Table>>),
+}
+
+impl<'a> View<'a> {
+    pub(super) fn frozen(tables: &'a Tables) -> Self {
+        Self::Frozen(
+            (0..tables.partitions.len())
+                .map(|p| tables.read(p))
+                .collect(),
+        )
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Changing(tables) => tables.partitions.len(),
+            Self::Frozen(tables) => tables.len(),
+        }
+    }
+
+    fn with(&self, partition: usize, read: impl FnOnce(&Table)) {
+        match self {
+            Self::Changing(tables) => read(&tables.read(partition)),
+            Self::Frozen(tables) => read(&tables[partition]),
+        }
+    }
+}
+
+/// Returns the file size. `settle` can stop the work after each page. It gets
+/// true once all tables were read, before the snapshot can become visible.
 pub(super) fn store(
     root: &Path,
     store: u64,
     position: u64,
-    tables: &Tables,
-    settle: impl FnOnce() -> Result<()>,
+    epoch: u64,
+    tables: &View<'_>,
+    settle: impl Fn(bool) -> Result<()>,
 ) -> Result<u64> {
     let temporary = root.join("snapshot.new");
     let mut out = BufWriter::with_capacity(1 << 20, File::create(&temporary)?);
     let mut start = MAGIC.to_vec();
     start.extend_from_slice(&store.to_le_bytes());
     start.extend_from_slice(&position.to_le_bytes());
+    start.extend_from_slice(&epoch.to_le_bytes());
     let mut bytes = block(&mut out, &start)?;
     let mut count = 0_u64;
     let mut body = Vec::new();
-    for partition in 0..tables.partitions.len() {
+    for partition in 0..tables.count() {
         let mut after: Option<Key> = None;
         loop {
             body.clear();
             let mut page = 0;
-            {
-                let table = tables.read(partition);
+            tables.with(partition, |table| {
                 let begin = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
                 let mut last = None;
                 for (key, entry) in table
@@ -78,20 +115,21 @@ pub(super) fn store(
                     }
                 }
                 after = last.cloned();
-            }
+            });
             if page == 0 {
                 break;
             }
             count += page;
             bytes += block(&mut out, &body)?;
+            settle(false)?;
         }
     }
     bytes += block(&mut out, &[])?;
     bytes += block(&mut out, &count.to_le_bytes())?;
     let file = out.into_inner().map_err(|error| error.into_error())?;
     file.sync_all()?;
-    settle()?;
-    fs::rename(&temporary, root.join(format!("checkpoint.{position:020}")))?;
+    settle(true)?;
+    fs::rename(&temporary, path(root, position))?;
     sync_directory(root)?;
     Ok(bytes)
 }
@@ -130,9 +168,11 @@ pub(super) fn load(root: &Path, store: u64, tables: &Tables) -> Result<Loaded> {
     let mut start = MAGIC.to_vec();
     start.extend_from_slice(&store.to_le_bytes());
     start.extend_from_slice(&position.to_le_bytes());
-    if next()? != start {
-        return Err(corrupt(&path, 0));
-    }
+    let first = next()?;
+    let epoch = match first.strip_prefix(&start[..]).map(<[u8; 8]>::try_from) {
+        Some(Ok(epoch)) => u64::from_le_bytes(epoch),
+        _ => return Err(corrupt(&path, 0)),
+    };
     let mut count = 0_u64;
     loop {
         let mut body = next()?;
@@ -149,7 +189,11 @@ pub(super) fn load(root: &Path, store: u64, tables: &Tables) -> Result<Loaded> {
     if next()? != count.to_le_bytes()[..] {
         return Err(corrupt(&path, bytes));
     }
-    Ok(Loaded { position, bytes })
+    Ok(Loaded {
+        position,
+        epoch,
+        bytes,
+    })
 }
 
 fn entry(body: &mut Bytes) -> Option<(Key, Entry)> {

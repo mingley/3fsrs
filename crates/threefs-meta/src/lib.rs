@@ -17,7 +17,10 @@ mod server;
 mod store;
 
 pub use kv::{KeyValue, MAX_KEY, MAX_TRANSACTION, MAX_VALUE, Transaction, TransactionalKv};
-pub use partitioned::{LogOptions, PartitionedKv, PartitionedTransaction};
+pub use partitioned::{
+    Arbiter, LocalArbiter, LogOptions, PartitionedKv, PartitionedTransaction, Replica,
+    ReplicaNetwork, ReplicaOptions, TcpPeers, View,
+};
 pub use server::MetaServer;
 pub use store::{
     ChainTables, Collected, FileStorage, FixedChains, MetaStore, NoStorage, StoreOptions,

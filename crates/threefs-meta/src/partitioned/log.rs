@@ -8,11 +8,12 @@
 //! | 0 | 8 | Magic and format version |
 //! | 8 | 8 | Random identity of the store |
 //! | 16 | 8 | Offset of this batch in the file |
-//! | 24 | 8 | Sequence number of the first record |
-//! | 32 | 4 | Number of records |
-//! | 36 | 4 | Body length |
-//! | 40 | 4 | CRC32C of the body |
-//! | 44 | 4 | CRC32C of the 44 bytes before |
+//! | 24 | 8 | Epoch of the primary that wrote it, zero without replication |
+//! | 32 | 8 | Sequence number of the first record |
+//! | 40 | 4 | Number of records |
+//! | 44 | 4 | Body length |
+//! | 48 | 4 | CRC32C of the body |
+//! | 52 | 4 | CRC32C of the 52 bytes before |
 //!
 //! A record is a u32 length and a list of operations, each with a tag, a u16
 //! key length, a u32 value length, the key and the value.
@@ -24,28 +25,36 @@
 //! successor exists. Damage to the final batch of the final segment after its
 //! sync cannot be told from a torn write. Ruling that out needs a second copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes};
-use threefs_core::{Result, StatusCode, ThreeFsError, crc32c};
-use tokio::sync::oneshot;
+use threefs_core::{NodeId, Result, StatusCode, ThreeFsError, crc32c};
+use tokio::sync::{oneshot, watch};
 
 use super::{Key, Tables, Write, checkpoint};
 
-const MAGIC: &[u8; 8] = b"3FMLOG\0\x01";
-const HEADER: usize = 48;
+const MAGIC: &[u8; 8] = b"3FMLOG\0\x02";
+const HEADER: usize = 56;
 const BLOCK: usize = 4096;
 /// Tag and lengths of one operation.
 pub(super) const OPERATION: usize = 7;
 const MAX_BODY: usize = 1 << 30;
+/// Most bytes in one batch, unless its only record is larger. Batches travel to
+/// other replicas in one message.
+const BATCH: usize = 2 << 20;
+/// Batches kept in memory for replicas that follow closely.
+const RECENT: usize = 64 << 20;
+
+/// How long a commit waits for other replicas.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 const SET: u8 = 1;
 const CLEAR: u8 = 2;
@@ -133,6 +142,7 @@ fn decode(mut body: Bytes) -> Option<Vec<(Key, Write)>> {
 }
 
 struct Header {
+    epoch: u64,
     first: u64,
     records: u32,
     body: usize,
@@ -145,12 +155,13 @@ impl Header {
         out[..8].copy_from_slice(MAGIC);
         out[8..16].copy_from_slice(&store.to_le_bytes());
         out[16..24].copy_from_slice(&offset.to_le_bytes());
-        out[24..32].copy_from_slice(&self.first.to_le_bytes());
-        out[32..36].copy_from_slice(&self.records.to_le_bytes());
-        out[36..40].copy_from_slice(&(self.body as u32).to_le_bytes());
-        out[40..44].copy_from_slice(&self.crc.to_le_bytes());
-        let crc = crc32c(&out[..44]);
-        out[44..].copy_from_slice(&crc.to_le_bytes());
+        out[24..32].copy_from_slice(&self.epoch.to_le_bytes());
+        out[32..40].copy_from_slice(&self.first.to_le_bytes());
+        out[40..44].copy_from_slice(&self.records.to_le_bytes());
+        out[44..48].copy_from_slice(&(self.body as u32).to_le_bytes());
+        out[48..52].copy_from_slice(&self.crc.to_le_bytes());
+        let crc = crc32c(&out[..52]);
+        out[52..].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
@@ -158,92 +169,18 @@ impl Header {
     fn decode(bytes: &[u8; HEADER], store: u64, offset: u64) -> Option<Self> {
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let good = u32_at(44) == crc32c(&bytes[..44])
+        let good = u32_at(52) == crc32c(&bytes[..52])
             && bytes[..8] == *MAGIC
             && u64_at(8) == store
             && u64_at(16) == offset;
         good.then(|| Self {
-            first: u64_at(24),
-            records: u32_at(32),
-            body: u32_at(36) as usize,
-            crc: u32_at(40),
+            epoch: u64_at(24),
+            first: u64_at(32),
+            records: u32_at(40),
+            body: u32_at(44) as usize,
+            crc: u32_at(48),
         })
     }
-}
-
-#[derive(Default)]
-struct Pending {
-    /// Encoded records that the writer has not taken yet.
-    body: Vec<u8>,
-    records: u32,
-    /// Sequence number of the last appended record.
-    last: u64,
-    /// The next batch must be the last of its segment.
-    rotate: bool,
-    /// Last sequence number of the most recently completed segment.
-    rotated: u64,
-    /// Bytes logged since the last checkpoint began.
-    logged: u64,
-    checkpoint_after: u64,
-    stop: bool,
-}
-
-struct Shared {
-    root: PathBuf,
-    store: u64,
-    options: LogOptions,
-    pending: Mutex<Pending>,
-    /// Wakes the writer.
-    work: Condvar,
-    /// Signals a completed rotation, a due checkpoint, and the end.
-    changed: Condvar,
-    durable: AtomicU64,
-    failed: AtomicBool,
-    waiters: Mutex<Vec<(u64, oneshot::Sender<()>)>>,
-    /// One checkpoint at a time.
-    checkpoint: Mutex<()>,
-    #[cfg(test)]
-    fault: Mutex<Option<super::tests::Fault>>,
-}
-
-impl Shared {
-    fn pending(&self) -> MutexGuard<'_, Pending> {
-        self.pending.lock().expect("log lock")
-    }
-
-    fn check(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(failed());
-        }
-        Ok(())
-    }
-
-    fn fail(&self) {
-        self.failed.store(true, Ordering::Release);
-        self.waiters.lock().expect("waiters lock").clear();
-        drop(self.pending());
-        self.changed.notify_all();
-    }
-
-    fn acknowledge(&self, position: u64) {
-        self.durable.store(position, Ordering::Release);
-        self.waiters
-            .lock()
-            .expect("waiters lock")
-            .extract_if(.., |(wanted, _)| *wanted <= position)
-            .for_each(|(_, waiter)| {
-                let _ = waiter.send(());
-            });
-    }
-}
-
-pub(super) struct Log {
-    shared: Arc<Shared>,
-    tables: Arc<Tables>,
-    writer: Option<JoinHandle<()>>,
-    checkpointer: Option<JoinHandle<()>>,
-    /// Holds the lock on the directory.
-    _lock: File,
 }
 
 pub(super) fn segment_path(root: &Path, first: u64) -> PathBuf {
@@ -272,15 +209,23 @@ pub(super) fn numbered(root: &Path, prefix: &str) -> Result<Vec<(u64, PathBuf)>>
     Ok(found)
 }
 
-/// Load or create the random identity that ties log batches to this store.
-fn identity(root: &Path) -> Result<u64> {
+/// Load or create the identity that ties log batches to this store. All
+/// replicas of a store have the same one.
+fn identity(root: &Path, group: Option<u64>) -> Result<u64> {
     let path = root.join("identity");
     match fs::read(&path) {
         Ok(bytes) => {
             let fields = bytes.first_chunk::<8>().zip(bytes.get(8..12));
             match fields {
                 Some((id, crc)) if bytes.len() == 12 && crc == crc32c(id).to_le_bytes() => {
-                    Ok(u64::from_le_bytes(*id))
+                    let id = u64::from_le_bytes(*id);
+                    if group.is_some_and(|group| group != id) {
+                        return Err(ThreeFsError::new(
+                            StatusCode::InvalidArgument,
+                            "the directory belongs to another metadata store",
+                        ));
+                    }
+                    Ok(id)
                 }
                 _ => Err(corrupt(&path, 0)),
             }
@@ -293,7 +238,9 @@ fn identity(root: &Path) -> Result<u64> {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();
-            let mixed = now.as_nanos() as u64 ^ u64::from(std::process::id()).rotate_left(40);
+            let mixed = group.unwrap_or_else(|| {
+                now.as_nanos() as u64 ^ u64::from(std::process::id()).rotate_left(40)
+            });
             let mut bytes = mixed.to_le_bytes().to_vec();
             bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
             let temporary = root.join("identity.new");
@@ -307,6 +254,338 @@ fn identity(root: &Path) -> Result<u64> {
     }
 }
 
+/// Commit records that were written and synced together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Batch {
+    pub(super) epoch: u64,
+    pub(super) first: u64,
+    pub(super) records: u32,
+    pub(super) body: Bytes,
+}
+
+impl Batch {
+    pub(super) fn last(&self) -> u64 {
+        self.first + u64::from(self.records) - 1
+    }
+
+    /// The records from `next` on, which this batch must contain. Replicas
+    /// group the same records differently.
+    fn from(mut self, next: u64) -> Option<Self> {
+        while self.first < next {
+            let length = self.body.try_get_u32_le().ok()? as usize;
+            if length > self.body.len() {
+                return None;
+            }
+            self.body.advance(length);
+            self.first += 1;
+            self.records -= 1;
+        }
+        Some(self)
+    }
+}
+
+/// Which epoch wrote each position. A position and its epoch identify the whole
+/// log up to there, because an epoch has one primary, which never writes a
+/// position twice.
+#[derive(Debug, Clone)]
+pub(super) struct Epochs(Vec<(u64, u64)>);
+
+impl Epochs {
+    /// Nothing is known about positions before this one.
+    fn new(position: u64, epoch: u64) -> Self {
+        Self(vec![(position, epoch)])
+    }
+
+    /// Returns false for an epoch that is lower than the last.
+    fn extend(&mut self, first: u64, epoch: u64) -> bool {
+        // Positions before the snapshot are replayed over, but not recorded.
+        let (position, last) = *self.0.last().expect("never empty");
+        if first <= position {
+            return true;
+        }
+        if epoch > last {
+            self.0.push((first, epoch));
+        }
+        epoch >= last
+    }
+
+    pub(super) fn at(&self, position: u64) -> Option<u64> {
+        let found = self.0.iter().rev().find(|(first, _)| *first <= position);
+        found.map(|(_, epoch)| *epoch)
+    }
+
+    fn last(&self) -> u64 {
+        self.0.last().expect("never empty").1
+    }
+}
+
+#[cfg(test)]
+type Faults = Arc<Mutex<Option<super::tests::Fault>>>;
+#[cfg(not(test))]
+type Faults = ();
+
+/// The files of a store, open for appending.
+pub(super) struct Journal {
+    root: PathBuf,
+    pub(super) store: u64,
+    preallocate: u64,
+    segment: Segment,
+    pub(super) last: u64,
+    pub(super) epochs: Epochs,
+    snapshot: checkpoint::Loaded,
+    lock: Arc<File>,
+    fault: Faults,
+}
+
+/// Its presence means that a replacement of all files did not finish.
+const REPLACING: &str = "replacing";
+
+pub(super) fn lock(root: &Path) -> Result<Arc<File>> {
+    fs::create_dir_all(root)?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("lock"))?;
+    lock.try_lock().map_err(|_| {
+        ThreeFsError::new(StatusCode::Unavailable, "metadata store is already open")
+    })?;
+    Ok(Arc::new(lock))
+}
+
+fn remove_data(root: &Path) -> Result<()> {
+    for prefix in ["log", "checkpoint"] {
+        for (_, path) in numbered(root, prefix)? {
+            fs::remove_file(path)?;
+        }
+    }
+    sync_directory(root)?;
+    Ok(())
+}
+
+impl Journal {
+    /// Load everything into empty tables. `group` is the identity that the
+    /// store must have, or gets if it is new.
+    pub(super) fn recover(
+        root: &Path,
+        lock: Arc<File>,
+        group: Option<u64>,
+        tables: &Tables,
+        options: LogOptions,
+    ) -> Result<Self> {
+        let store = identity(root, group)?;
+        if root.join(REPLACING).try_exists()? {
+            remove_data(root)?;
+            fs::remove_file(root.join(REPLACING))?;
+            sync_directory(root)?;
+        }
+        let snapshot = checkpoint::load(root, store, tables)?;
+        let segments = numbered(root, "log")?;
+        // Segments up to the snapshot are only left if their removal was
+        // interrupted. The snapshot covers them.
+        let skip = segments
+            .iter()
+            .rposition(|(first, _)| *first <= snapshot.position + 1)
+            .unwrap_or(0);
+        let mut next = snapshot.position + 1;
+        let mut epochs = Epochs::new(snapshot.position, snapshot.epoch);
+        for (at, (first, path)) in segments.iter().enumerate().skip(skip) {
+            if *first > next || (at > skip && *first != next) {
+                return Err(corrupt(path, 0));
+            }
+            let complete = segments.get(at + 1).map(|(first, _)| *first);
+            let after = snapshot.position;
+            next = replay(path, store, *first, complete, after, tables, &mut epochs)?;
+        }
+        if segments.is_empty() && snapshot.position > 0 || next <= snapshot.position {
+            return Err(corrupt(&segment_path(root, snapshot.position + 1), 0));
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            store,
+            preallocate: options.preallocate_bytes,
+            segment: Segment::create(root, next)?,
+            last: next - 1,
+            epochs,
+            snapshot,
+            lock,
+            fault: Faults::default(),
+        })
+    }
+
+    /// Replace all data with a complete snapshot file, and recover from that.
+    /// An interruption leaves an empty store.
+    pub(super) fn replace(
+        self,
+        file: &Path,
+        position: u64,
+        tables: &Tables,
+        options: LogOptions,
+    ) -> Result<Self> {
+        let Self {
+            root, store, lock, ..
+        } = self;
+        File::create(root.join(REPLACING))?.sync_all()?;
+        sync_directory(&root)?;
+        remove_data(&root)?;
+        fs::rename(file, checkpoint::path(&root, position))?;
+        Segment::create(&root, position + 1)?;
+        fs::remove_file(root.join(REPLACING))?;
+        sync_directory(&root)?;
+        Self::recover(&root, lock, Some(store), tables, options)
+    }
+
+    /// Bytes of log after which the next snapshot is due.
+    pub(super) fn checkpoint_after(&self, options: &LogOptions) -> u64 {
+        options.checkpoint_bytes.max(self.snapshot.bytes)
+    }
+
+    pub(super) fn append(&mut self, batch: &Batch) -> Result<()> {
+        debug_assert_eq!(batch.first, self.last + 1);
+        self.segment
+            .write(self.store, self.preallocate, batch, &self.fault)?;
+        self.epochs.extend(batch.first, batch.epoch);
+        self.last = batch.last();
+        Ok(())
+    }
+
+    /// Append a batch from elsewhere and make it visible.
+    pub(super) fn accept(&mut self, tables: &Tables, batch: &Batch) -> Result<()> {
+        self.append(batch)?;
+        apply(tables, batch.first, batch.records, batch.body.clone(), 0)
+            .ok_or_else(|| corrupt(&self.root, batch.first))
+    }
+
+    pub(super) fn rotate(&mut self) -> Result<()> {
+        self.segment = Segment::create(&self.root, self.last + 1)?;
+        Ok(())
+    }
+}
+
+/// Write out the tables and drop the log through `position`, where a segment
+/// ends. `settle` as in [`checkpoint::store`].
+pub(super) fn snapshot(
+    root: &Path,
+    store: u64,
+    position: u64,
+    epoch: u64,
+    tables: &checkpoint::View<'_>,
+    settle: impl Fn(bool) -> Result<()>,
+) -> Result<u64> {
+    let bytes = checkpoint::store(root, store, position, epoch, tables, settle)?;
+    for (first, path) in numbered(root, "log")? {
+        if first <= position {
+            fs::remove_file(path)?;
+        }
+    }
+    for (old, path) in numbered(root, "checkpoint")? {
+        if old < position {
+            fs::remove_file(path)?;
+        }
+    }
+    sync_directory(root)?;
+    Ok(bytes)
+}
+
+/// Reads batches back from the segments, also while they grow.
+pub(super) struct Reader {
+    root: PathBuf,
+    store: u64,
+    file: File,
+    offset: u64,
+    next: u64,
+    /// Skip records before this one.
+    wanted: u64,
+}
+
+impl Reader {
+    /// `None` if the log on disk starts later.
+    pub(super) fn seek(root: &Path, store: u64, next: u64) -> Result<Option<Self>> {
+        let segments = numbered(root, "log")?;
+        let Some((first, path)) = segments.into_iter().rfind(|(first, _)| *first <= next) else {
+            return Ok(None);
+        };
+        let mut reader = Self {
+            root: root.to_owned(),
+            store,
+            file: File::open(path)?,
+            offset: 0,
+            next: first,
+            wanted: next,
+        };
+        loop {
+            let before = (reader.offset, reader.next);
+            let Some(batch) = reader.here()? else {
+                // At the end of what exists, which can be exactly right.
+                return Ok((reader.next == next).then_some(reader));
+            };
+            if batch.last() >= next {
+                (reader.offset, reader.next) = before;
+                return Ok(Some(reader));
+            }
+        }
+    }
+
+    pub(super) fn next(&self) -> u64 {
+        self.next.max(self.wanted)
+    }
+
+    /// The next batch, or `None` at the end of what was written so far.
+    pub(super) fn read(&mut self) -> Result<Option<Batch>> {
+        let wanted = self.wanted;
+        let split = |batch: Option<Batch>| batch.and_then(|batch| batch.from(wanted));
+        let mut found = split(self.here()?);
+        if found.is_none() {
+            // An empty segment and its successor would have the same name.
+            match File::open(segment_path(&self.root, self.next)) {
+                Ok(file) => {
+                    (self.file, self.offset) = (file, 0);
+                    found = split(self.here()?);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(found)
+    }
+
+    fn here(&mut self) -> Result<Option<Batch>> {
+        let len = self.file.metadata()?.len();
+        let Some((header, body)) = read_batch(&self.file, self.store, self.offset, len)? else {
+            return Ok(None);
+        };
+        if header.first != self.next || header.records == 0 {
+            return Ok(None);
+        }
+        self.offset += (HEADER + body.len()).next_multiple_of(BLOCK) as u64;
+        self.next += u64::from(header.records);
+        Ok(Some(Batch {
+            epoch: header.epoch,
+            first: header.first,
+            records: header.records,
+            body,
+        }))
+    }
+}
+
+/// Apply the records of one batch, except those up to `after`. `None` if they
+/// are malformed.
+fn apply(tables: &Tables, first: u64, records: u32, mut body: Bytes, after: u64) -> Option<()> {
+    for position in first..first + u64::from(records) {
+        let length = body.try_get_u32_le().ok()? as usize;
+        if length > body.len() {
+            return None;
+        }
+        let record = body.split_to(length);
+        if position > after {
+            for (key, write) in decode(record)? {
+                tables.write(tables.index(&key)).apply(position, key, write);
+            }
+        }
+    }
+    body.is_empty().then_some(())
+}
+
 /// Replay one segment and return the sequence number after its last record.
 /// `complete` is the first number of the next segment, if there is one.
 fn replay(
@@ -316,6 +595,7 @@ fn replay(
     complete: Option<u64>,
     after: u64,
     tables: &Tables,
+    epochs: &mut Epochs,
 ) -> Result<u64> {
     let file = File::options().read(true).write(true).open(path)?;
     let len = file.metadata()?.len();
@@ -328,27 +608,12 @@ fn replay(
         let Some((header, body)) = batch else {
             break;
         };
-        if header.first != next {
+        if header.first != next || !epochs.extend(next, header.epoch) {
             return Err(corrupt(path, offset));
         }
         let size = (HEADER + body.len()).next_multiple_of(BLOCK);
-        let mut body = body;
-        for _ in 0..header.records {
-            let record = match body.try_get_u32_le() {
-                Ok(length) if length as usize <= body.len() => body.split_to(length as usize),
-                _ => return Err(corrupt(path, offset)),
-            };
-            if next > after {
-                let writes = decode(record).ok_or_else(|| corrupt(path, offset))?;
-                for (key, write) in writes {
-                    tables.write(tables.index(&key)).apply(next, key, write);
-                }
-            }
-            next += 1;
-        }
-        if !body.is_empty() {
-            return Err(corrupt(path, offset));
-        }
+        apply(tables, next, header.records, body, after).ok_or_else(|| corrupt(path, offset))?;
+        next += u64::from(header.records);
         offset += size as u64;
     }
     if complete.is_some() {
@@ -414,22 +679,24 @@ impl Segment {
         })
     }
 
-    fn write(&mut self, shared: &Shared, first: u64, records: u32, body: &[u8]) -> Result<()> {
+    fn write(&mut self, store: u64, preallocate: u64, batch: &Batch, fault: &Faults) -> Result<()> {
+        let body = &batch.body[..];
         let header = Header {
-            first,
-            records,
+            epoch: batch.epoch,
+            first: batch.first,
+            records: batch.records,
             body: body.len(),
             crc: crc32c(body),
         };
         let size = (HEADER + body.len()).next_multiple_of(BLOCK);
         let mut frame = Vec::with_capacity(size);
-        frame.extend_from_slice(&header.encode(shared.store, self.offset));
+        frame.extend_from_slice(&header.encode(store, self.offset));
         frame.extend_from_slice(body);
         frame.resize(size, 0);
 
         let end = self.offset + size as u64;
-        if end > self.allocated && shared.options.preallocate_bytes > 0 {
-            let target = end.next_multiple_of(shared.options.preallocate_bytes);
+        if end > self.allocated && preallocate > 0 {
+            let target = end.next_multiple_of(preallocate);
             let zeros = vec![0; (target - self.allocated).min(1 << 20) as usize];
             while self.allocated < target {
                 let part = (target - self.allocated).min(zeros.len() as u64) as usize;
@@ -438,8 +705,10 @@ impl Segment {
             }
             self.file.sync_all()?;
         }
+        #[cfg(not(test))]
+        let () = fault;
         #[cfg(test)]
-        if let Some(fault) = shared.fault.lock().unwrap().take() {
+        if let Some(fault) = fault.lock().unwrap().take() {
             return Err(fault.strike(&self.file, self.offset, &frame));
         }
         self.file.write_all_at(&frame, self.offset)?;
@@ -449,38 +718,335 @@ impl Segment {
     }
 }
 
-fn write_batches(shared: &Shared, mut segment: Segment) -> Result<()> {
-    let mut body = Vec::new();
+#[derive(Default)]
+struct Pending {
+    /// Encoded records that the writer has not taken yet.
+    body: Vec<u8>,
+    records: u32,
+    /// Sequence number of the last appended record.
+    last: u64,
+    /// The next batch must be the last of its segment.
+    rotate: bool,
+    /// Last sequence number of the most recently completed segment.
+    rotated: u64,
+    /// Bytes logged since the last checkpoint began.
+    logged: u64,
+    checkpoint_after: u64,
+    stop: bool,
+}
+
+/// State of the log that other replicas are compared with.
+struct Written {
+    epochs: Epochs,
+    /// End of what the writer took. It may not be on this disk yet.
+    last: u64,
+    recent: VecDeque<Arc<Batch>>,
+    bytes: usize,
+}
+
+pub(super) struct Shared {
+    root: PathBuf,
+    store: u64,
+    options: LogOptions,
+    pending: Mutex<Pending>,
+    /// Wakes the writer.
+    work: Condvar,
+    /// Signals a completed rotation, a due checkpoint, and the end.
+    changed: Condvar,
+    epoch: AtomicU64,
+    written: Mutex<Written>,
+    /// Follows `written.last`, for tasks that send the log.
+    progress: watch::Sender<u64>,
+    quorum: Option<Mutex<Quorum>>,
+    durable: AtomicU64,
+    failed: AtomicBool,
+    waiters: Mutex<Vec<(u64, oneshot::Sender<()>)>>,
+    /// One checkpoint at a time.
+    checkpoint: Mutex<()>,
+    /// Set while a snapshot blocks commits.
+    frozen: AtomicBool,
+    /// Replicas that need the current snapshot and log to stay.
+    pins: AtomicUsize,
+    #[cfg(test)]
+    fault: Faults,
+}
+
+/// Keeps the snapshot and log files on disk.
+pub(super) struct Pin(Arc<Shared>);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.0.pins.fetch_sub(1, Ordering::SeqCst);
+        // The next batch looks at the size again.
+    }
+}
+
+/// Which replicas have to confirm a commit, and what they confirmed.
+pub(super) struct Quorum {
+    pub(super) min_copies: usize,
+    pub(super) lease: Duration,
+    /// Position on this replica's disk.
+    pub(super) synced: u64,
+    pub(super) peers: BTreeMap<NodeId, Peer>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Peer {
+    /// Commits and reads need this replica.
+    pub(super) required: bool,
+    /// It has the same log up to here, on disk.
+    pub(super) matched: u64,
+    /// Its log has commits that this one does not have.
+    pub(super) diverged: bool,
+    /// Send time of the latest message that it answered in this epoch.
+    pub(super) answered: Option<Instant>,
+}
+
+impl Quorum {
+    fn is_short(&self) -> bool {
+        1 + self.peers.values().filter(|peer| peer.required).count() < self.min_copies
+    }
+
+    fn position(&self) -> Option<u64> {
+        if self.is_short() {
+            return None;
+        }
+        let required = self.peers.values().filter(|peer| peer.required);
+        Some(required.fold(self.synced, |least, peer| least.min(peer.matched)))
+    }
+
+    /// No other replica can be primary before every one of these leases ended.
+    fn leased(&self, now: Instant) -> bool {
+        self.peers
+            .values()
+            .filter(|peer| peer.required)
+            .all(|peer| {
+                peer.answered
+                    .is_some_and(|sent| now.saturating_duration_since(sent) < self.lease)
+            })
+    }
+}
+
+impl Shared {
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().expect("log lock")
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.waiters.lock().expect("waiters lock").clear();
+        drop(self.pending());
+        self.work.notify_all();
+        self.changed.notify_all();
+    }
+
+    fn acknowledge(&self, position: u64) {
+        // The caller might not be the one with the latest news.
+        if self.durable.fetch_max(position, Ordering::AcqRel) >= position {
+            return;
+        }
+        self.waiters
+            .lock()
+            .expect("waiters lock")
+            .extract_if(.., |(wanted, _)| *wanted <= position)
+            .for_each(|(_, waiter)| {
+                let _ = waiter.send(());
+            });
+    }
+
+    /// Change what is known about the replicas, and confirm what follows.
+    pub(super) fn quorum<T>(&self, change: impl FnOnce(&mut Quorum) -> T) -> T {
+        let mut quorum = self
+            .quorum
+            .as_ref()
+            .expect("replicated log")
+            .lock()
+            .expect("quorum lock");
+        let result = change(&mut quorum);
+        let position = quorum.position();
+        drop(quorum);
+        // A failed log must not confirm anything any more.
+        if let Some(position) = position
+            && self.check().is_ok()
+        {
+            self.acknowledge(position);
+        }
+        result
+    }
+
+    fn synced(&self, position: u64) {
+        if self.quorum.is_some() {
+            self.quorum(|quorum| quorum.synced = position);
+        } else {
+            self.acknowledge(position);
+        }
+    }
+
+    /// Whether no commit can count before another replica joins.
+    fn is_short(&self) -> bool {
+        self.quorum.is_some() && self.quorum(|quorum| quorum.is_short())
+    }
+
+    pub(super) fn durable_position(&self) -> u64 {
+        self.durable.load(Ordering::Acquire)
+    }
+
+    /// Stamp later batches with this epoch.
+    pub(super) fn set_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::Release);
+    }
+
+    pub(super) fn progress(&self) -> watch::Receiver<u64> {
+        self.progress.subscribe()
+    }
+
+    /// Whether this log contains exactly the log that ends there.
+    pub(super) fn contains(&self, last: u64, epoch: u64) -> bool {
+        let written = self.written.lock().expect("written lock");
+        last <= written.last && written.epochs.at(last) == Some(epoch)
+    }
+
+    pub(super) fn epoch_at(&self, position: u64) -> Option<u64> {
+        self.written
+            .lock()
+            .expect("written lock")
+            .epochs
+            .at(position)
+    }
+
+    /// Consecutive batches from `next` on that are still in memory. `None` if
+    /// they have to come from disk.
+    pub(super) fn recent(&self, next: u64, bytes: usize) -> Option<Vec<Arc<Batch>>> {
+        let written = self.written.lock().expect("written lock");
+        if next > written.last {
+            return Some(Vec::new());
+        }
+        let after = written.recent.partition_point(|batch| batch.first <= next);
+        let start = after.checked_sub(1)?;
+        let mut left = bytes;
+        let mut found = Vec::new();
+        for batch in written.recent.range(start..) {
+            if batch.first < next {
+                found.push(Arc::new((**batch).clone().from(next)?));
+                continue;
+            }
+            if !found.is_empty() && batch.body.len() > left {
+                break;
+            }
+            left = left.saturating_sub(batch.body.len());
+            found.push(Arc::clone(batch));
+        }
+        Some(found)
+    }
+
+    pub(super) fn reader(&self, next: u64) -> Result<Option<Reader>> {
+        Reader::seek(&self.root, self.store, next)
+    }
+
+    pub(super) fn pin(self: &Arc<Self>) -> Pin {
+        self.pins.fetch_add(1, Ordering::SeqCst);
+        // Wait for one that did not see the pin.
+        drop(self.checkpoint.lock().expect("checkpoint lock"));
+        Pin(Arc::clone(self))
+    }
+
+    /// The newest snapshot, after writing one if there is none. The log after
+    /// it is on disk too while the pin exists.
+    pub(super) fn latest(&self, _pin: &Pin, tables: &Tables) -> Result<(u64, PathBuf)> {
+        if let Some(found) = numbered(&self.root, "checkpoint")?.pop() {
+            return Ok(found);
+        }
+        checkpoint(self, tables, true)?;
+        numbered(&self.root, "checkpoint")?
+            .pop()
+            .ok_or_else(|| super::invalid("the log is empty"))
+    }
+}
+
+pub(super) struct Log {
+    pub(super) shared: Arc<Shared>,
+    tables: Arc<Tables>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Take a prefix of whole records, at least one and at most [`BATCH`] bytes.
+fn split(pending: &mut Pending) -> (Vec<u8>, u32) {
+    if pending.body.len() <= BATCH {
+        pending.records = 0;
+        return (std::mem::take(&mut pending.body), 0);
+    }
+    let (mut end, mut taken) = (0, 0);
+    while end < pending.body.len() {
+        let length = u32::from_le_bytes(pending.body[end..end + 4].try_into().unwrap());
+        let next = end + 4 + length as usize;
+        if taken > 0 && next > BATCH {
+            break;
+        }
+        end = next;
+        taken += 1;
+    }
+    let rest = pending.body.split_off(end);
+    pending.records -= taken;
+    (std::mem::replace(&mut pending.body, rest), pending.records)
+}
+
+fn write_batches(shared: &Shared, mut journal: Journal) -> Result<()> {
     loop {
-        let (records, last, rotate) = {
+        let (batch, rotate) = {
             let mut pending = shared.pending();
             while pending.records == 0 && !pending.rotate && !pending.stop {
+                shared.check()?;
                 pending = shared.work.wait(pending).expect("log lock");
             }
+            shared.check()?;
             if pending.records == 0 && !pending.rotate {
                 return Ok(());
             }
-            body.clear();
-            std::mem::swap(&mut body, &mut pending.body);
+            let records = pending.records;
+            let (body, left) = split(&mut pending);
             let size = (HEADER + body.len()).next_multiple_of(BLOCK) as u64;
             pending.logged += size;
             if pending.logged >= pending.checkpoint_after {
                 shared.changed.notify_all();
             }
-            (
-                std::mem::take(&mut pending.records),
-                pending.last,
-                std::mem::take(&mut pending.rotate),
-            )
+            let batch = Batch {
+                epoch: shared.epoch.load(Ordering::Acquire),
+                first: journal.last + 1,
+                records: records - left,
+                body: body.into(),
+            };
+            let rotate = left == 0 && std::mem::take(&mut pending.rotate);
+            (batch, rotate)
         };
-        if records > 0 {
-            let first = last + 1 - u64::from(records);
-            segment.write(shared, first, records, &body)?;
-            shared.acknowledge(last);
+        if batch.records > 0 {
+            let batch = Arc::new(batch);
+            if shared.quorum.is_some() {
+                // The others can write it at the same time.
+                let mut written = shared.written.lock().expect("written lock");
+                written.epochs.extend(batch.first, batch.epoch);
+                written.last = batch.last();
+                written.bytes += batch.body.len();
+                written.recent.push_back(Arc::clone(&batch));
+                while written.bytes > RECENT && written.recent.len() > 1 {
+                    let old = written.recent.pop_front().expect("not empty");
+                    written.bytes -= old.body.len();
+                }
+                drop(written);
+                shared.progress.send_replace(batch.last());
+            }
+            journal.append(&batch)?;
+            shared.synced(journal.last);
         }
         if rotate {
-            segment = Segment::create(&shared.root, last + 1)?;
-            shared.pending().rotated = last;
+            journal.rotate()?;
+            shared.pending().rotated = journal.last;
             shared.changed.notify_all();
         }
     }
@@ -488,62 +1054,63 @@ fn write_batches(shared: &Shared, mut segment: Segment) -> Result<()> {
 
 impl Log {
     pub(super) fn open(root: &Path, tables: Arc<Tables>, options: LogOptions) -> Result<Self> {
-        fs::create_dir_all(root)?;
-        let lock = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join("lock"))?;
-        lock.try_lock().map_err(|_| {
-            ThreeFsError::new(StatusCode::Unavailable, "metadata store is already open")
-        })?;
-        let store = identity(root)?;
+        let journal = Journal::recover(root, lock(root)?, None, &tables, options)?;
+        let epoch = journal.epochs.last();
+        Self::lead(journal, tables, options, epoch, None)
+    }
 
-        let snapshot = checkpoint::load(root, store, &tables)?;
-        let segments = numbered(root, "log")?;
-        // Segments up to the snapshot are only left if their removal was
-        // interrupted. The snapshot covers them.
-        let skip = segments
-            .iter()
-            .rposition(|(first, _)| *first <= snapshot.position + 1)
-            .unwrap_or(0);
-        let mut next = snapshot.position + 1;
-        for (at, (first, path)) in segments.iter().enumerate().skip(skip) {
-            if *first > next || (at > skip && *first != next) {
-                return Err(corrupt(path, 0));
-            }
-            let complete = segments.get(at + 1).map(|(first, _)| *first);
-            next = replay(path, store, *first, complete, snapshot.position, &tables)?;
+    /// Start to accept commits.
+    pub(super) fn lead(
+        journal: Journal,
+        tables: Arc<Tables>,
+        options: LogOptions,
+        epoch: u64,
+        mut quorum: Option<Quorum>,
+    ) -> Result<Self> {
+        let last = journal.last;
+        if let Some(quorum) = &mut quorum {
+            quorum.synced = last;
         }
-        if segments.is_empty() && snapshot.position > 0 || next <= snapshot.position {
-            return Err(corrupt(&segment_path(root, snapshot.position + 1), 0));
-        }
-
-        let last = next - 1;
-        let segment = Segment::create(root, next)?;
+        let confirmed = match &quorum {
+            // The others may not have all of it.
+            Some(quorum) => quorum.position().unwrap_or(0),
+            None => last,
+        };
         let shared = Arc::new(Shared {
-            root: root.to_owned(),
-            store,
+            root: journal.root.clone(),
+            store: journal.store,
             options,
             pending: Mutex::new(Pending {
                 last,
-                rotated: snapshot.position,
-                checkpoint_after: options.checkpoint_bytes.max(snapshot.bytes),
+                rotated: journal.snapshot.position,
+                checkpoint_after: journal.checkpoint_after(&options),
                 ..Pending::default()
             }),
             work: Condvar::new(),
             changed: Condvar::new(),
-            durable: AtomicU64::new(last),
+            epoch: AtomicU64::new(epoch),
+            written: Mutex::new(Written {
+                epochs: journal.epochs.clone(),
+                last,
+                recent: VecDeque::new(),
+                bytes: 0,
+            }),
+            progress: watch::Sender::new(last),
+            quorum: quorum.map(Mutex::new),
+            durable: AtomicU64::new(confirmed),
             failed: AtomicBool::new(false),
             waiters: Mutex::default(),
             checkpoint: Mutex::default(),
+            frozen: AtomicBool::new(false),
+            pins: AtomicUsize::new(0),
             #[cfg(test)]
-            fault: Mutex::default(),
+            fault: Arc::clone(&journal.fault),
         });
+        let lock = Arc::clone(&journal.lock);
         let writer = std::thread::Builder::new().name("meta-log".into()).spawn({
             let shared = Arc::clone(&shared);
             move || {
-                if write_batches(&shared, segment).is_err() {
+                if write_batches(&shared, journal).is_err() {
                     shared.fail();
                 }
             }
@@ -553,35 +1120,30 @@ impl Log {
             .spawn({
                 let (shared, tables) = (Arc::clone(&shared), Arc::clone(&tables));
                 move || {
-                    loop {
-                        let mut pending = shared.pending();
-                        while pending.logged < pending.checkpoint_after
-                            && !pending.stop
-                            && shared.check().is_ok()
-                        {
-                            pending = shared.changed.wait(pending).expect("log lock");
-                        }
-                        if pending.stop || shared.check().is_err() {
-                            return;
-                        }
-                        drop(pending);
-                        // The log keeps everything, so a failed snapshot is
-                        // not fatal. Try again after as much new log.
-                        let _ = checkpoint(&shared, &tables);
-                    }
+                    checkpoint_when_due(&shared, &tables);
+                    drop(lock);
                 }
             })?;
         Ok(Self {
             shared,
             tables,
-            writer: Some(writer),
-            checkpointer: Some(checkpointer),
-            _lock: lock,
+            threads: Mutex::new(vec![writer, checkpointer]),
         })
     }
 
     pub(super) fn check(&self) -> Result<()> {
         self.shared.check()
+    }
+
+    /// Fail early instead of waiting for a lock.
+    pub(super) fn check_writable(&self) -> Result<()> {
+        if self.shared.frozen.load(Ordering::Acquire) {
+            return Err(ThreeFsError::new(
+                StatusCode::Unavailable,
+                "too few metadata replicas, one is getting a snapshot",
+            ));
+        }
+        Ok(())
     }
 
     /// Queue one record. The caller holds the locks of all its partitions.
@@ -603,15 +1165,16 @@ impl Log {
         Ok(position)
     }
 
+    /// Wait until no failure that the store tolerates can undo this position.
     pub(super) async fn durable(&self, position: u64) -> Result<()> {
         let shared = &self.shared;
-        if shared.durable.load(Ordering::Acquire) >= position {
+        if shared.durable_position() >= position {
             return Ok(());
         }
         let receiver = {
             let mut waiters = shared.waiters.lock().expect("waiters lock");
-            // The writer publishes its state before it takes this lock.
-            if shared.durable.load(Ordering::Acquire) >= position {
+            // The position is published before this lock is taken.
+            if shared.durable_position() >= position {
                 return Ok(());
             }
             shared.check()?;
@@ -619,16 +1182,72 @@ impl Log {
             waiters.push((position, sender));
             receiver
         };
-        receiver.await.map_err(|_| failed())
+        if shared.quorum.is_none() {
+            return receiver.await.map_err(|_| failed());
+        }
+        match tokio::time::timeout(PATIENCE, receiver).await {
+            Ok(result) => result.map_err(|_| failed()),
+            Err(_) => Err(ThreeFsError::new(
+                StatusCode::TimedOut,
+                "too few metadata replicas confirmed the change, its outcome is unknown",
+            )),
+        }
+    }
+
+    /// Like `durable`, and make sure that reads up to here were current.
+    pub(super) async fn current(&self, position: u64) -> Result<()> {
+        self.durable(position).await?;
+        self.shared.check()?;
+        if self.shared.quorum.is_some()
+            && !self.shared.quorum(|quorum| quorum.leased(Instant::now()))
+        {
+            return Err(ThreeFsError::new(
+                StatusCode::Unavailable,
+                "this metadata replica might not be the primary any more",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn checkpoint(&self) -> Result<()> {
-        checkpoint(&self.shared, &self.tables)
+        checkpoint(&self.shared, &self.tables, false)
+    }
+
+    /// Stop with an error for everyone who still waits, and close the files.
+    pub(super) fn halt(&self) {
+        self.shared.fail();
+        self.join();
+    }
+
+    fn join(&self) {
+        for thread in std::mem::take(&mut *self.threads.lock().expect("threads lock")) {
+            let _ = thread.join();
+        }
     }
 
     #[cfg(test)]
     pub(super) fn inject(&self, fault: super::tests::Fault) {
         *self.shared.fault.lock().unwrap() = Some(fault);
+    }
+}
+
+fn checkpoint_when_due(shared: &Shared, tables: &Tables) {
+    loop {
+        let mut pending = shared.pending();
+        while pending.logged < pending.checkpoint_after && !pending.stop && shared.check().is_ok() {
+            pending = shared.changed.wait(pending).expect("log lock");
+        }
+        if pending.stop || shared.check().is_err() {
+            return;
+        }
+        drop(pending);
+        if shared.pins.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        // The log keeps everything, so a failed snapshot is not fatal. Try
+        // again after as much new log.
+        let _ = checkpoint(shared, tables, false);
     }
 }
 
@@ -638,8 +1257,27 @@ impl Log {
 /// the later log over it in order still gives the exact state. For each key
 /// the last operation since the segment boundary decides, and `Max` on a value
 /// that already includes it changes nothing.
-fn checkpoint(shared: &Shared, tables: &Tables) -> Result<()> {
+///
+/// Such a snapshot must not contain commits that never count, because it can
+/// go to a replica that later follows another primary. While no commit can
+/// count, nobody loses much by blocking them. The snapshot then is exact, and
+/// the epoch of its position tells whether it belongs to a log.
+fn checkpoint(shared: &Shared, tables: &Tables, pinned: bool) -> Result<()> {
     let _one = shared.checkpoint.lock().expect("checkpoint lock");
+    if !pinned && shared.pins.load(Ordering::SeqCst) > 0 {
+        return Err(ThreeFsError::new(
+            StatusCode::Unavailable,
+            "another replica is copying the current snapshot",
+        ));
+    }
+    let exact = shared.is_short();
+    let _thaw = Thaw(&shared.frozen);
+    let view = if exact {
+        shared.frozen.store(true, Ordering::Release);
+        checkpoint::View::frozen(tables)
+    } else {
+        checkpoint::View::Changing(tables)
+    };
     let position = {
         let mut pending = shared.pending();
         pending.logged = 0;
@@ -648,32 +1286,44 @@ fn checkpoint(shared: &Shared, tables: &Tables) -> Result<()> {
         shared.work.notify_one();
         while pending.rotate || pending.rotated < floor {
             shared.check()?;
+            if pending.stop {
+                return Err(failed());
+            }
             pending = shared.changed.wait(pending).expect("log lock");
         }
         pending.rotated
     };
-    let bytes = checkpoint::store(&shared.root, shared.store, position, tables, || {
+    let epoch = match shared.quorum {
+        Some(_) => shared.epoch_at(position),
+        None => Some(shared.epoch.load(Ordering::Acquire)),
+    };
+    let epoch = epoch.ok_or_else(failed)?;
+    let bytes = snapshot(&shared.root, shared.store, position, epoch, &view, |read| {
+        shared.check()?;
+        if !read || exact {
+            return Ok(());
+        }
         // The tables run ahead of the disk. Publish only durable commits.
         let written = shared.pending().last;
-        while shared.durable.load(Ordering::Acquire) < written {
+        while shared.durable_position() < written {
             shared.check()?;
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            if shared.is_short() {
+                return Err(failed());
+            }
+            std::thread::sleep(Duration::from_micros(200));
         }
         Ok(())
     })?;
     shared.pending().checkpoint_after = shared.options.checkpoint_bytes.max(bytes);
-    for (first, path) in numbered(&shared.root, "log")? {
-        if first <= position {
-            fs::remove_file(path)?;
-        }
-    }
-    for (old, path) in numbered(&shared.root, "checkpoint")? {
-        if old < position {
-            fs::remove_file(path)?;
-        }
-    }
-    sync_directory(&shared.root)?;
     Ok(())
+}
+
+struct Thaw<'a>(&'a AtomicBool);
+
+impl Drop for Thaw<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Log {
@@ -681,8 +1331,6 @@ impl Drop for Log {
         self.shared.pending().stop = true;
         self.shared.work.notify_all();
         self.shared.changed.notify_all();
-        for thread in [self.writer.take(), self.checkpointer.take()] {
-            let _ = thread.map(JoinHandle::join);
-        }
+        self.join();
     }
 }

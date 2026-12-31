@@ -17,8 +17,8 @@
 //! the log and wait for it before they report a result. No answer can
 //! therefore depend on data that a crash takes away.
 //!
-//! All data must fit in memory. The store belongs to one process. It is not
-//! replicated.
+//! All data must fit in memory. A store belongs to one process. See [`Replica`]
+//! for copies on other servers.
 
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
@@ -34,12 +34,15 @@ use crate::kv::{
 };
 
 mod checkpoint;
+mod follower;
 mod log;
+mod replica;
 #[cfg(test)]
 mod tests;
 
 use log::Log;
 pub use log::LogOptions;
+pub use replica::{Arbiter, LocalArbiter, Replica, ReplicaNetwork, ReplicaOptions, TcpPeers, View};
 
 type Key = Box<[u8]>;
 
@@ -186,9 +189,16 @@ impl PartitionedKv {
 
     #[cfg(test)]
     fn dump(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        (0..self.tables.partitions.len())
+        self.tables.dump()
+    }
+}
+
+#[cfg(test)]
+impl Tables {
+    fn dump(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..self.partitions.len())
             .flat_map(|partition| {
-                let table = self.tables.read(partition);
+                let table = self.read(partition);
                 let pairs: Vec<_> = table
                     .entries
                     .iter()
@@ -439,6 +449,13 @@ impl PartitionedTransaction {
         }
     }
 
+    async fn current(&self) -> Result<()> {
+        match &self.kv.log {
+            Some(log) => log.current(self.observed).await,
+            None => Ok(()),
+        }
+    }
+
     /// Returns the log position to wait for.
     fn apply(&mut self) -> Result<u64> {
         let tables = Arc::clone(&self.kv.tables);
@@ -446,6 +463,11 @@ impl PartitionedTransaction {
             Some(_) if !self.writes.is_empty() => log::encode(&self.writes, self.size),
             _ => Vec::new(),
         };
+        if let Some(log) = &self.kv.log
+            && !self.writes.is_empty()
+        {
+            log.check_writable()?;
+        }
         let mut guards = self.lock(&tables);
         self.check(&tables, &guards)?;
         if self.writes.is_empty() {
@@ -506,15 +528,20 @@ impl Transaction for PartitionedTransaction {
             let guards = self.lock(&tables);
             self.check(&tables, &guards)?;
         }
-        self.durable(self.observed).await
+        self.current().await
     }
 
     async fn settle(&mut self) -> Result<()> {
-        self.durable(self.observed).await
+        self.current().await
     }
 
     async fn commit(mut self) -> Result<()> {
+        let writes = !self.writes.is_empty();
         let position = self.apply()?;
-        self.durable(position).await
+        if writes {
+            self.durable(position).await
+        } else {
+            self.current().await
+        }
     }
 }

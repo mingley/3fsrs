@@ -943,6 +943,10 @@ async fn repeated_requests_take_effect_once() {
     let first = f.touch_as(&me(1), "/f").await.unwrap();
     assert_eq!(f.touch_as(&me(1), "/f").await.unwrap(), first);
     fails(f.touch_as(&me(2), "/f").await, StatusCode::AlreadyExists);
+    // Another client can use the same number.
+    let mut other = me(1);
+    other.client = ClientId(8);
+    fails(f.touch_as(&other, "/f").await, StatusCode::AlreadyExists);
     f.mkdir_as(&me(3), "/d", 0o755).await.unwrap();
     f.mkdir_as(&me(3), "/d", 0o755).await.unwrap();
 

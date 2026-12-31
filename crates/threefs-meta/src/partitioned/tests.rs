@@ -59,10 +59,10 @@ fn wait<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-struct Directory(PathBuf);
+pub(super) struct Directory(pub(super) PathBuf);
 
 impl Directory {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "threefs-meta-{}-{}",
@@ -93,14 +93,21 @@ impl Directory {
 
 impl Drop for Directory {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        // A replica that just stopped may still close its files.
+        for _ in 0..100 {
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        eprintln!("left {} behind", self.0.display());
     }
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -108,7 +115,7 @@ impl Random {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, end: u64) -> u64 {
+    pub(super) fn below(&mut self, end: u64) -> u64 {
         self.next() % end
     }
 }
@@ -304,7 +311,7 @@ fn damage_before_the_last_batch_is_never_skipped() {
     let original = std::fs::read(&path).unwrap();
     for at in (0..3 * 4096_usize).filter(|at| at % 4096 < 80) {
         // Padding is not covered, it carries nothing.
-        let used = 48 + 4 + 7 + 3 + 1;
+        let used = 56 + 4 + 7 + 3 + 1;
         if at % 4096 >= used {
             continue;
         }
@@ -323,7 +330,7 @@ fn damage_before_the_last_batch_is_never_skipped() {
     // The first segment is complete now, so its end is no longer negotiable.
     assert_eq!(directory.logs().len(), 2);
     let mut damaged = original;
-    damaged[3 * 4096 + 50] ^= 1;
+    damaged[3 * 4096 + 58] ^= 1;
     std::fs::write(&path, &damaged).unwrap();
     assert!(directory.open().is_err());
 }
@@ -355,15 +362,15 @@ fn missing_files_are_detected() {
 /// One attempted transaction on lists. Every write appends the transaction's
 /// own number to the list it read, so a list names all its writers in order.
 #[derive(Debug, Clone)]
-struct Attempt {
-    reads: Vec<(u8, Vec<u32>)>,
-    writes: BTreeSet<u8>,
-    begun: u64,
+pub(super) struct Attempt {
+    pub(super) reads: Vec<(u8, Vec<u32>)>,
+    pub(super) writes: BTreeSet<u8>,
+    pub(super) begun: u64,
     /// Time of a definite success. `None` if the outcome is unknown.
-    ended: Option<u64>,
+    pub(super) ended: Option<u64>,
 }
 
-fn list(value: Option<Bytes>) -> Vec<u32> {
+pub(super) fn list(value: Option<Bytes>) -> Vec<u32> {
     value
         .unwrap_or_default()
         .chunks(4)
@@ -373,7 +380,7 @@ fn list(value: Option<Bytes>) -> Vec<u32> {
 
 /// Panics unless the history is strictly serializable and `last` holds every
 /// acknowledged write. All attempts read each key before they write it.
-fn verify(history: &HashMap<u32, Attempt>, last: &BTreeMap<u8, Vec<u32>>) {
+pub(super) fn verify(history: &HashMap<u32, Attempt>, last: &BTreeMap<u8, Vec<u32>>) {
     let mut present: HashMap<u32, BTreeSet<u8>> = HashMap::new();
     for (key, writers) in last {
         for writer in writers {
@@ -557,11 +564,14 @@ fn clients(
     })
 }
 
-fn lists(kv: &PartitionedKv) -> BTreeMap<u8, Vec<u32>> {
-    kv.dump()
-        .into_iter()
+pub(super) fn lists_of(dump: Vec<(Vec<u8>, Vec<u8>)>) -> BTreeMap<u8, Vec<u32>> {
+    dump.into_iter()
         .map(|(key, value)| (key[0], list(Some(value.into()))))
         .collect()
+}
+
+fn lists(kv: &PartitionedKv) -> BTreeMap<u8, Vec<u32>> {
+    lists_of(kv.dump())
 }
 
 #[test]
