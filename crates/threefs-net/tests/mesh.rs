@@ -11,6 +11,7 @@ use tokio::time::timeout;
 const CLIENT: NodeId = NodeId(1);
 const FIRST: NodeId = NodeId(2);
 const SECOND: NodeId = NodeId(3);
+const SLOW: u16 = 9;
 
 fn request(deadline: u64) -> MessagePacket {
     let mut packet = MessagePacket::request(ServiceId::Storage, 1, 42, "ping");
@@ -144,5 +145,107 @@ async fn private_pairs_do_not_accept_additional_clients() -> Result<()> {
             b"paired"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn several_private_connections_close_the_listener_and_share_a_peer() -> Result<()> {
+    for count in [0, 33] {
+        let result =
+            TcpServer::pair_many(
+                CLIENT,
+                FIRST,
+                count,
+                |p| async move { Ok(p.response("unused")) },
+            )
+            .await;
+        assert_eq!(
+            result.err().expect("accepted a bad count").code(),
+            StatusCode::InvalidArgument
+        );
+    }
+    let (client, server) = TcpServer::pair_many(CLIENT, FIRST, 3, |p| async move {
+        Ok(p.response(p.payload.clone()))
+    })
+    .await?;
+    assert!(
+        tokio::net::TcpStream::connect(server.local_addr())
+            .await
+            .is_err()
+    );
+    let mesh = TcpMesh::from_connections([client])?;
+    let mut calls = tokio::task::JoinSet::new();
+    for id in 0..48_u8 {
+        let mesh = mesh.clone();
+        calls.spawn(async move {
+            let mut packet = request(0);
+            packet.payload = vec![id; 300_000].into();
+            let expected = packet.response(packet.payload.clone());
+            assert_eq!(mesh.call(FIRST, packet).await?, expected);
+            Ok::<_, threefs_core::ThreeFsError>(())
+        });
+    }
+    while let Some(call) = calls.join_next().await {
+        call.unwrap()?;
+    }
+    // Dropping the server closes all of its connections.
+    drop(server);
+    let closed = timeout(Duration::from_secs(5), async {
+        while mesh.call(FIRST, request(0)).await.is_ok() {}
+        mesh.call(FIRST, request(0)).await.unwrap_err()
+    })
+    .await
+    .expect("a connection outlived its server");
+    assert_eq!(closed.code(), StatusCode::Unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reserved_requests_cannot_exhaust_the_slots_of_other_requests() -> Result<()> {
+    let handler = |p: MessagePacket| async move {
+        if p.header.method_id == SLOW {
+            std::future::pending::<()>().await;
+        }
+        let mut body = BytesMut::new();
+        body.put_u64(p.header.trace_micros);
+        Ok(p.response(body.freeze()))
+    };
+    let slow = |p: &MessagePacket| p.header.method_id == SLOW;
+    let (first, _a) = TcpServer::pair(CLIENT, FIRST, handler).await?;
+    let (second, _b) = TcpServer::pair(CLIENT, SECOND, handler).await?;
+    std::thread::sleep(Duration::from_millis(15));
+    let (reserved, _c) = TcpServer::pair(CLIENT, FIRST, handler).await?;
+    let (stranger, _d) = TcpServer::pair(CLIENT, NodeId(9), handler).await?;
+    let (foreign, _e) = TcpServer::pair(SECOND, FIRST, handler).await?;
+    let mesh = TcpMesh::from_connections([first, second])?;
+    for wrong in [stranger, foreign] {
+        assert!(mesh.clone().with_reserved(wrong, slow).is_err());
+    }
+    let mesh = mesh.with_reserved(reserved.clone(), slow)?;
+    assert!(mesh.clone().with_reserved(reserved, slow).is_err());
+
+    // More than the in-flight limit of one connection.
+    let deadline = mesh.now_micros() + 400_000;
+    let mut blocked = tokio::task::JoinSet::new();
+    for _ in 0..200 {
+        let mesh = mesh.clone();
+        let mut packet = request(deadline);
+        packet.header.method_id = SLOW;
+        blocked.spawn(async move { mesh.call(FIRST, packet).await });
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for peer in [FIRST, SECOND] {
+        let before = mesh.now_micros();
+        let reply = mesh.call(peer, request(deadline)).await?;
+        let sent = reply.payload.as_bytes().get_u64();
+        assert!((before..=mesh.now_micros()).contains(&sent));
+    }
+    assert!(mesh.now_micros() < deadline);
+    assert_eq!(blocked.len(), 200);
+    // The reserved connection uses the mesh's clock for its deadlines too.
+    while let Some(call) = blocked.join_next().await {
+        assert_eq!(call.unwrap().unwrap_err().code(), StatusCode::TimedOut);
+    }
+    assert!(mesh.now_micros() >= deadline);
     Ok(())
 }

@@ -1,4 +1,5 @@
 //! A fixed set of multiplexed connections in a common deadline domain.
+//! Requests that occupy a peer for long can have connections of their own.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -15,6 +16,13 @@ pub struct TcpMesh {
     local: NodeId,
     start: Instant,
     peers: BTreeMap<NodeId, TcpTransport>,
+    reserved: Option<Reserved>,
+}
+
+#[derive(Clone)]
+struct Reserved {
+    applies: fn(&MessagePacket) -> bool,
+    peer: TcpTransport,
 }
 
 impl TcpMesh {
@@ -41,7 +49,34 @@ impl TcpMesh {
             local,
             start,
             peers,
+            reserved: None,
         })
+    }
+
+    /// Send matching requests for one member over `connection` only. They no
+    /// longer compete with the member's other requests for in-flight or server
+    /// slots, nor delay them behind large frames. If this connection is lost,
+    /// matching requests fail instead of moving to the remaining ones.
+    pub fn with_reserved(
+        mut self,
+        mut connection: TcpTransport,
+        applies: fn(&MessagePacket) -> bool,
+    ) -> Result<Self> {
+        if connection.local != self.local
+            || !self.peers.contains_key(&connection.peer)
+            || self.reserved.is_some()
+        {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "inconsistent reserved TCP connection",
+            ));
+        }
+        connection.start = self.start;
+        self.reserved = Some(Reserved {
+            applies,
+            peer: connection,
+        });
+        Ok(self)
     }
 
     /// Connect once to each peer. Callers rebuild the mesh after disconnection.
@@ -74,6 +109,7 @@ impl TcpMesh {
             local,
             start,
             peers: connections,
+            reserved: None,
         })
     }
 }
@@ -94,6 +130,12 @@ impl Transport for TcpMesh {
     }
 
     async fn call(&self, dst: NodeId, msg: MessagePacket) -> Result<MessagePacket> {
+        if let Some(reserved) = &self.reserved
+            && reserved.peer.peer == dst
+            && (reserved.applies)(&msg)
+        {
+            return reserved.peer.call(dst, msg).await;
+        }
         self.peers
             .get(&dst)
             .ok_or_else(|| ThreeFsError::new(StatusCode::Unavailable, "unknown TCP peer"))?

@@ -167,8 +167,14 @@ client, channel and sequence identifiers in §3.2 of the specification.
   clock for admission, queueing and response time. The server can derive a
   relative budget from the sender's timestamp and deadline, but transit time
   and scheduling prevent a guarantee of remote cancellation. Per-connection
-  limits and a shared server semaphore bound outstanding work. These endpoints
-  are intended for trusted development networks.
+  limits and a shared server semaphore bound outstanding work. A peer can have
+  several connections. Small overlapping calls share the first one, bulk calls
+  spread by estimated bytes, and there is no ordering between calls. A mesh can
+  reserve a connection for requests that hold their slots for long. A local
+  chain has two connections from the coordinator to each member, a reserved one
+  for forwarded writes to the head and one between neighbors. Each end can
+  retain up to about 2.5 MiB of receive buffers per connection after bulk
+  traffic. These endpoints are intended for trusted development networks.
 
 The five [typed queries](../crates/threefs-proto/src/services.rs) exercise
 version checking and dispatch without depending on a storage backend.
@@ -345,10 +351,11 @@ a prefix. Keep the disk out of service until the retry succeeds.
 ### Local chain lifecycle
 
 `LocalChain` owns three independent engines. Each [session](../crates/threefs-storage/src/session.rs)
-uses five private loopback TCP pairs. Three connect the coordinator directly
-to A, B and C. The other two carry A → B and B → C forwarding traffic.
-Each server accepts the matching client socket only.
-The listener closes before dispatch, so there is no public mutation port.
+uses nine private loopback TCP connections. Six connect the coordinator
+directly to A, B and C, two each. One more carries writes to A, which hold
+their slots until C has answered. The other two carry A → B and B → C
+forwarding traffic. Each server accepts the matching client sockets only.
+Its listener closes before dispatch, so there is no public mutation port.
 The cluster lock excludes other CLI invocations and each engine also holds
 its own store lock. Each store uses sixteen groups of 256 one-MiB slots.
 Keep space for copy-on-write replacement and tombstones.

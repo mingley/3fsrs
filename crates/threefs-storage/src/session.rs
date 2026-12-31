@@ -12,7 +12,12 @@ use threefs_proto::MessagePacket;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::forward::{self, Successor};
+use crate::wire::Request;
 use crate::{Chain, LocalRoute, Replica};
+
+/// Connections from the coordinator to each member. The second one is idle
+/// and without receive buffers until enough bulk calls overlap.
+const CONNECTIONS: usize = 2;
 
 pub(crate) type Disks = BTreeMap<NodeId, Arc<ChunkEngine>>;
 type Members = BTreeMap<NodeId, Replica>;
@@ -96,6 +101,7 @@ impl Session {
         let mut endpoints = Vec::new();
         // Bind from the tail backwards. Each predecessor gets a dedicated
         // link so the coordinator's connections remain available for reads.
+        let mut forwards = None;
         let mut next: Option<Successor<TcpTransport>> = None;
         for (i, &node) in route.peers.iter().enumerate().rev() {
             let target = Arc::downgrade(&gate);
@@ -109,10 +115,17 @@ impl Session {
                     .await
                 }
             };
-            let (endpoint, server) = TcpServer::pair(NodeId(4), node, handler.clone()).await?;
+            let (endpoint, server) =
+                TcpServer::pair_many(NodeId(4), node, CONNECTIONS, handler.clone()).await?;
             endpoints.push(endpoint);
             servers.push(server);
             if i == 0 {
+                // A forward holds its slots for the whole trip along the
+                // chain. Give it a connection of its own, so that neither
+                // these slots nor large images delay reads at the head.
+                let (transport, server) = TcpServer::pair(NodeId(4), node, handler).await?;
+                forwards = Some(transport);
+                servers.push(server);
                 break;
             }
             let (transport, server) = TcpServer::pair(route.peers[i - 1], node, handler).await?;
@@ -123,7 +136,10 @@ impl Session {
                 transport,
             });
         }
-        let mesh = TcpMesh::from_connections(endpoints)?;
+        let mut mesh = TcpMesh::from_connections(endpoints)?;
+        if let Some(forwards) = forwards {
+            mesh = mesh.with_reserved(forwards, Request::is_forward)?;
+        }
         Ok(Self {
             chain: Chain::new(ChainId(1), route.epoch, route.peers.to_vec(), mesh)?
                 .with_forwarding(),
@@ -132,8 +148,9 @@ impl Session {
         })
     }
 
-    /// The writer drains all admitted handlers. Tokio queues future readers
-    /// behind it. A delayed frame on this session can never join the next one.
+    /// The writer drains all admitted handlers. Those of every connection go
+    /// through this one gate. Tokio queues future readers behind it. A delayed
+    /// frame on this session can never join the next one.
     pub(crate) async fn retire(&self) -> Result<()> {
         self.gate.write().await.take().ok_or_else(retired)?;
         Ok(())
@@ -143,7 +160,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Mutation, RequestId, value, wire::Request};
+    use crate::{Mutation, RequestId, value};
     use std::fs;
     use std::path::PathBuf;
     use threefs_core::{ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, FeatureFlags};
@@ -157,9 +174,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancelled_rpc_cannot_cross_an_epoch_transition() -> Result<()> {
-        let dir = Scratch(std::env::temp_dir().join(format!("fence-{}", std::process::id())));
+    fn prepare(name: &str) -> Result<(Scratch, Disks, LocalRoute)> {
+        let dir = Scratch(std::env::temp_dir().join(format!("{name}-{}", std::process::id())));
         fs::create_dir(&dir.0)?;
         fs::write(dir.0.join("chain.lock"), b"3fsrs-local-chain-v1\n")?;
         let mut disks = Disks::new();
@@ -168,6 +184,92 @@ mod tests {
             disks.insert(NodeId(id), Arc::new(engine));
         }
         let route = LocalRoute::load(&dir.0, None)?;
+        Ok((dir, disks, route))
+    }
+
+    fn key(lane: u16) -> ChunkId {
+        ChunkId::new(lane.to_be_bytes())
+    }
+
+    async fn overwrite(chain: &Chain<TcpMesh>, lane: u16, sequence: u32) -> Result<u32> {
+        let req = RequestId {
+            client: ClientId(1),
+            channel: ChannelId(lane),
+            sequence: ChannelSeqNum(sequence.into()),
+        };
+        let op = Mutation::Write {
+            offset: 0,
+            data: vec![sequence as u8; 60_000].into(),
+        };
+        let id = key(lane);
+        let version = chain.update(&id, req, op, FeatureFlags::DEFAULT).await?;
+        Ok(version.get())
+    }
+
+    /// Bulk reads and writes occupy all connections when the session retires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retirement_fences_every_connection_under_load() -> Result<()> {
+        const LANES: u16 = 24;
+        let (_dir, disks, route) = prepare("lanes")?;
+        let session = Arc::new(Session::start(&disks, route).await?);
+        for lane in 0..LANES {
+            assert_eq!(overwrite(&session.chain, lane, 1).await?, 1);
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for lane in 0..LANES {
+            let writer = Arc::clone(&session);
+            tasks.spawn(async move {
+                let mut acknowledged = 1;
+                loop {
+                    match overwrite(&writer.chain, lane, acknowledged + 1).await {
+                        Ok(_) => acknowledged += 1,
+                        Err(error) => return (Some((lane, acknowledged)), error),
+                    }
+                }
+            });
+            let reader = Arc::clone(&session);
+            tasks.spawn(async move {
+                loop {
+                    let at = NodeId(u32::from(lane) % 3 + 1);
+                    if let Err(error) = reader.chain.read(at, &key(lane)).await {
+                        return (None, error);
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        session.retire().await?;
+        let state = || {
+            let page = |disk: &Arc<ChunkEngine>| disk.sync_page(&[], None, 256, 1 << 20);
+            disks
+                .values()
+                .map(|disk| Ok(format!("{:?}", page(disk)?.entries)))
+                .collect::<Result<Vec<_>>>()
+        };
+        // Delayed frames keep arriving on all connections but change nothing.
+        let fenced = state()?;
+        let mut acknowledged = BTreeMap::new();
+        while let Some(result) = tasks.join_next().await {
+            let (last, error) = result.expect("load task panicked");
+            assert_eq!(error.code(), StatusCode::Unavailable);
+            acknowledged.extend(last);
+        }
+        assert_eq!(state()?, fenced);
+
+        let recovery = Session::start(&disks, route).await?;
+        for lane in 0..LANES {
+            recovery.chain.recover(&key(lane)).await?;
+            // The write in flight at the fence may or may not have a record.
+            let next = acknowledged[&lane] + 1;
+            assert_eq!(overwrite(&recovery.chain, lane, next).await?, next);
+        }
+        assert_eq!(recovery.chain.verify().await?, usize::from(LANES));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_cannot_cross_an_epoch_transition() -> Result<()> {
+        let (dir, disks, route) = prepare("fence")?;
         let session = Session::start(&disks, route).await?;
         let head = route.peers[0];
         let id = ChunkId::new(b"key");
