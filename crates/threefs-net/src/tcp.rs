@@ -1,9 +1,10 @@
-//! A persistent bi-directional TCP stream for one peer. Exactly one task
-//! writes complete frames in each direction, combining those already waiting.
-//! RPCs may finish in any order.
+//! Persistent bi-directional TCP streams for one peer. Exactly one task per
+//! stream writes complete frames in each direction, combining those already
+//! waiting. RPCs may start and finish in any order.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,12 @@ pub use mesh::TcpMesh;
 
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_CONNECTIONS: usize = 32;
+/// Overlapping calls share a connection up to this many estimated bytes.
+/// Small frames gain more from joining one write than from a second stream.
+const SHARED_BYTES: usize = 256 * 1024;
+/// Every call counts for at least this much, so that calls move on to another
+/// connection before they would have to wait for an in-flight slot.
+const MIN_LOAD: usize = SHARED_BYTES / MAX_IN_FLIGHT;
 // Includes connections waiting for their next frame. Leave capacity for
 // busy peers even when all the other connections are idle.
 const MAX_SERVER_SLOTS: usize = 128;
@@ -88,10 +95,96 @@ struct Connection {
     outgoing: mpsc::Sender<Outgoing>,
     slots: Semaphore,
     waiters: Arc<Mutex<Waiters>>,
+    /// Estimated bytes of the calls assigned here, including those that still
+    /// wait for a slot.
+    load: AtomicUsize,
 }
 
-/// Clones share a connection and a bounded number of in-flight calls. The
-/// wire request ID belongs to the connection and is never reused, even if
+impl Connection {
+    fn open(stream: TcpStream) -> Result<Self> {
+        stream.set_nodelay(true)?;
+        let (outgoing, queue) = mpsc::channel(MAX_IN_FLIGHT);
+        let waiters = Arc::new(Mutex::new(Waiters::default()));
+        tokio::spawn(drive_connection(stream, queue, Arc::clone(&waiters)));
+        Ok(Self {
+            outgoing,
+            slots: Semaphore::new(MAX_IN_FLIGHT),
+            waiters,
+            load: AtomicUsize::new(0),
+        })
+    }
+}
+
+struct Assigned<'a> {
+    connection: &'a Connection,
+    load: usize,
+}
+
+impl Drop for Assigned<'_> {
+    fn drop(&mut self) {
+        self.connection.load.fetch_sub(self.load, Ordering::Relaxed);
+    }
+}
+
+struct Group {
+    connections: Box<[Connection]>,
+    /// Payload size of a recent reply, to estimate the size of the next one.
+    reply: AtomicUsize,
+}
+
+impl Group {
+    /// Use the first live connection that is idle or has room for this call,
+    /// otherwise the least loaded one. The estimate and the choice can race
+    /// with other calls, which only affects the balance.
+    fn assign(&self, request: usize) -> Result<Assigned<'_>> {
+        let load = request
+            .max(self.reply.load(Ordering::Relaxed))
+            .max(MIN_LOAD);
+        let mut best: Option<(usize, &Connection)> = None;
+        for connection in &self.connections {
+            if connection.outgoing.is_closed() {
+                continue;
+            }
+            let current = connection.load.load(Ordering::Relaxed);
+            if current == 0 || current + load <= SHARED_BYTES {
+                best = Some((current, connection));
+                break;
+            }
+            if best.is_none_or(|(least, _)| current < least) {
+                best = Some((current, connection));
+            }
+        }
+        let (_, connection) = best.ok_or_else(disconnected)?;
+        connection.load.fetch_add(load, Ordering::Relaxed);
+        Ok(Assigned { connection, load })
+    }
+
+    fn observe(&self, reply: usize) {
+        // Avoid contention on the cache line while the size does not change.
+        if self.reply.load(Ordering::Relaxed) != reply {
+            self.reply.store(reply, Ordering::Relaxed);
+        }
+    }
+}
+
+fn check_count(connections: usize) -> Result<()> {
+    if (1..=MAX_CONNECTIONS).contains(&connections) {
+        return Ok(());
+    }
+    Err(ThreeFsError::new(
+        StatusCode::InvalidArgument,
+        "unsupported number of TCP connections",
+    ))
+}
+
+/// Clones share one or more connections, each with a bounded number of
+/// in-flight calls. Sequential calls and moderate numbers of small ones stay
+/// on the first connection. Overlapping bulk calls spread by estimated load.
+/// Until then the others keep no receive buffers. There is no ordering
+/// between calls. A lost connection fails the calls assigned to it.
+/// Later calls use the remaining ones, or fail when none is left.
+///
+/// The wire request ID belongs to a connection and is never reused, even if
 /// the caller immediately retries with the same application request ID.
 /// The sender stamps the wire timestamp from its local clock to let a peer
 /// derive a relative timeout. Both fields are restored before returning.
@@ -101,30 +194,44 @@ pub struct TcpTransport {
     local: NodeId,
     peer: NodeId,
     start: Instant,
-    connection: Arc<Connection>,
+    group: Arc<Group>,
 }
 
 impl TcpTransport {
     pub async fn connect(local: NodeId, peer: NodeId, addr: SocketAddr) -> Result<Self> {
-        let stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| expired())??;
-        Self::from_stream(local, peer, stream)
+        Self::connect_many(local, peer, addr, 1).await
     }
 
-    fn from_stream(local: NodeId, peer: NodeId, stream: TcpStream) -> Result<Self> {
-        stream.set_nodelay(true)?;
-        let (outgoing, queue) = mpsc::channel(MAX_IN_FLIGHT);
-        let waiters = Arc::new(Mutex::new(Waiters::default()));
-        tokio::spawn(drive_connection(stream, queue, Arc::clone(&waiters)));
+    /// Open several connections to one peer. Each of them counts against the
+    /// server's connection limit and occupies one of its slots while idle.
+    pub async fn connect_many(
+        local: NodeId,
+        peer: NodeId,
+        addr: SocketAddr,
+        connections: usize,
+    ) -> Result<Self> {
+        check_count(connections)?;
+        let mut streams = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(addr))
+                .await
+                .map_err(|_| expired())??;
+            streams.push(stream);
+        }
+        Self::from_streams(local, peer, streams)
+    }
+
+    fn from_streams(local: NodeId, peer: NodeId, streams: Vec<TcpStream>) -> Result<Self> {
         Ok(Self {
             local,
             peer,
             start: Instant::now(),
-            connection: Arc::new(Connection {
-                outgoing,
-                slots: Semaphore::new(MAX_IN_FLIGHT),
-                waiters,
+            group: Arc::new(Group {
+                connections: streams
+                    .into_iter()
+                    .map(Connection::open)
+                    .collect::<Result<_>>()?,
+                reply: AtomicUsize::new(0),
             }),
         })
     }
@@ -134,7 +241,8 @@ impl TcpTransport {
         mut packet: MessagePacket,
         deadline: Instant,
     ) -> Result<MessagePacket> {
-        let connection = &self.connection;
+        let assigned = self.group.assign(packet.payload.wire_bytes().len())?;
+        let connection = assigned.connection;
         let _slot = connection
             .slots
             .acquire()
@@ -168,6 +276,7 @@ impl TcpTransport {
             .map_err(|_| disconnected())?;
         let mut response = reply.await.map_err(|_| disconnected())??;
         validate_response(&header, &response.header)?;
+        self.group.observe(response.payload.wire_bytes().len());
         response.header.request_id = original.request_id;
         response.header.trace_micros = original.trace_micros;
         response.into_result()
@@ -304,25 +413,51 @@ impl TcpServer {
         F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
     {
+        Self::pair_many(local, peer, 1, handler).await
+    }
+
+    /// Like [`TcpServer::pair`] with several verified connections. They share
+    /// the handler and one set of server slots.
+    pub async fn pair_many<F, Fut>(
+        local: NodeId,
+        peer: NodeId,
+        connections: usize,
+        handler: F,
+    ) -> Result<(TcpTransport, Self)>
+    where
+        F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
+    {
+        check_count(connections)?;
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = listener.local_addr()?;
-        let (client, (server, remote)) = timeout(DEFAULT_TIMEOUT, async {
-            tokio::try_join!(TcpStream::connect(addr), listener.accept())
-        })
-        .await
-        .map_err(|_| expired())??;
-        drop(listener);
-        if remote != client.local_addr()? || server.local_addr()? != client.peer_addr()? {
-            return Err(ThreeFsError::new(
-                StatusCode::PermissionDenied,
-                "unexpected loopback peer",
-            ));
+        let mut clients = Vec::with_capacity(connections);
+        let mut accepted = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let (client, (server, remote)) = timeout(DEFAULT_TIMEOUT, async {
+                tokio::try_join!(TcpStream::connect(addr), listener.accept())
+            })
+            .await
+            .map_err(|_| expired())??;
+            if remote != client.local_addr()? || server.local_addr()? != client.peer_addr()? {
+                return Err(ThreeFsError::new(
+                    StatusCode::PermissionDenied,
+                    "unexpected loopback peer",
+                ));
+            }
+            clients.push(client);
+            accepted.push(server);
         }
-        let transport = TcpTransport::from_stream(local, peer, client)?;
+        drop(listener);
+        let transport = TcpTransport::from_streams(local, peer, clients)?;
         let slots = Arc::new(Semaphore::new(MAX_SERVER_SLOTS));
-        let task = tokio::spawn(async move {
-            let _ = serve(server, Arc::new(handler), slots).await;
-        });
+        let handler = Arc::new(handler);
+        let mut streams = JoinSet::new();
+        for stream in accepted {
+            streams.spawn(serve(stream, Arc::clone(&handler), Arc::clone(&slots)));
+        }
+        // Aborting this task drops the set and with it every connection.
+        let task = tokio::spawn(async move { while streams.join_next().await.is_some() {} });
         Ok((transport, Self { addr, task }))
     }
 

@@ -350,3 +350,83 @@ async fn blocked_responses_keep_the_server_receiving_and_are_not_cut_off() -> Re
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn bulk_calls_spread_and_survive_the_loss_of_another_connection() -> Result<()> {
+    let listener = TcpListener::bind(loopback()).await?;
+    let addr = listener.local_addr()?;
+    let client = TcpTransport::connect_many(CLIENT, PEER, addr, 2).await?;
+    let mut first = listener.accept().await?.0;
+    let mut second = listener.accept().await?.0;
+    let start = |size: usize| {
+        let client = client.clone();
+        tokio::spawn(async move { client.call(PEER, request(vec![1; size])).await })
+    };
+    timeout(TEST_TIMEOUT, async {
+        // Calls that do not overlap stay on one connection.
+        for size in [MAX_PAYLOAD_LEN, 10] {
+            let call = start(size);
+            let msg = read_packet(&mut first).await?;
+            first.write_all(&msg.response("ok").encode()?).await?;
+            call.await.unwrap()?;
+        }
+        // Overlapping small ones do not need another.
+        let small = [start(20), start(20)];
+        for _ in &small {
+            read_packet(&mut first).await?;
+        }
+        for call in small {
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+        }
+        // The cancelled calls no longer count, so bulk starts on the first.
+        let bulk = start(MAX_PAYLOAD_LEN);
+        let waiting = read_packet(&mut first).await?;
+        let other = start(MAX_PAYLOAD_LEN);
+        read_packet(&mut second).await?;
+        drop(second);
+        let error = other.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), StatusCode::Unavailable);
+
+        // The lost connection has the least load but gets no more calls.
+        let next = start(MAX_PAYLOAD_LEN);
+        for msg in [waiting, read_packet(&mut first).await?] {
+            first.write_all(&msg.response("ok").encode()?).await?;
+        }
+        for call in [bulk, next] {
+            assert_eq!(call.await.unwrap()?.payload.as_bytes(), b"ok");
+        }
+        drop(first);
+        for _ in 0..2 {
+            let error = start(10).await.unwrap().unwrap_err();
+            assert_eq!(error.code(), StatusCode::Unavailable);
+        }
+        Ok::<_, ThreeFsError>(())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn small_calls_move_on_before_they_wait_for_a_slot() -> Result<()> {
+    let server = TcpServer::bind(loopback(), |msg| async move {
+        if msg.payload.as_bytes() == b"block" {
+            return std::future::pending().await;
+        }
+        Ok(msg.response(msg.payload.clone()))
+    })
+    .await?;
+    let client = TcpTransport::connect_many(CLIENT, PEER, server.local_addr(), 2).await?;
+    let mut blocked = JoinSet::new();
+    for _ in 0..100 {
+        let client = client.clone();
+        blocked.spawn(async move { client.call(PEER, request("block")).await });
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let reply = timeout(TEST_TIMEOUT, client.call(PEER, request("quick")))
+        .await
+        .expect("waited for a slot while another connection had some")?;
+    assert_eq!(reply.payload.as_bytes(), b"quick");
+    assert_eq!(blocked.len(), 100);
+    Ok(())
+}

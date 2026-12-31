@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{Clock, SimNetwork, TcpServer, TcpTransport, Transport};
+use threefs_net::{SimNetwork, TcpServer, TcpTransport, Transport};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{EcEcho, EcEchoResponse, RpcRequest};
 use tokio::task::JoinSet;
@@ -92,27 +92,6 @@ async fn measure(
     Ok(())
 }
 
-/// Assign each call to a connection in turn. All of them reach one server.
-#[derive(Clone)]
-struct Spread(Vec<TcpTransport>);
-
-impl Clock for Spread {
-    fn now_micros(&self) -> u64 {
-        self.0[0].now_micros()
-    }
-}
-
-impl Transport for Spread {
-    fn local_node(&self) -> NodeId {
-        CLIENT
-    }
-
-    async fn call(&self, dst: NodeId, msg: MessagePacket) -> Result<MessagePacket> {
-        let connection = msg.header.request_id as usize % self.0.len();
-        self.0[connection].call(dst, msg).await
-    }
-}
-
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut param = |default| {
@@ -170,10 +149,7 @@ async fn bench(
         |packet| async move { echo(packet) },
     )
     .await?;
-    let mut tcp = Vec::with_capacity(connections);
-    for _ in 0..connections {
-        tcp.push(TcpTransport::connect(CLIENT, SERVER, server.local_addr()).await?);
-    }
-    measure("loopback", Spread(tcp), concurrency, count, size).await?;
+    let tcp = TcpTransport::connect_many(CLIENT, SERVER, server.local_addr(), connections).await?;
+    measure("loopback", tcp, concurrency, count, size).await?;
     Ok(())
 }
