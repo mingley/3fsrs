@@ -300,7 +300,8 @@ real network changes the numbers.
 - A server takes at most 4096 connections. More clients than that could also keep
   the other servers from reaching it.
 - One primary makes all changes. More servers add safety and faster reads, not
-  faster changes. `RemoteMeta` does not send reads to backups yet.
+  faster changes. The file client [spreads its reads](FILE_CLIENT.md#metadata-from-every-server)
+  while the primary is busy.
 - All metadata has to fit in memory. A file with a short name takes
   about 550 bytes, so 64 GiB hold roughly 120 million files.
 - `threefs meta run` places new files by the cluster's current chain table. It

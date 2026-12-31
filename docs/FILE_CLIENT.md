@@ -139,6 +139,32 @@ machine, one run of 2 seconds each:
 
 Scattered small overwrites gain nothing from this: each still rewrites its chunk.
 
+### Metadata from every server
+
+Backups of the metadata service can answer reads. A backup asks the primary how
+current it has to be, so a read there takes longer unless the primary is busy.
+The client compares the time to an answer from the primary with the time to open
+a connection. The difference is the queue there. While that is over 250 us, it
+moves more of its reads to backups, up to an equal share for each server, and
+back once it is under 80 us. If a backup fails, the primary answers the read.
+
+`meta_load`, on one machine: primary on one processor, both backups on a second,
+the load on the other two. Requests for `stat` per second, medians of the last
+three of five rounds of 1 or 2 seconds, or of all five for the eight clients:
+
+| Load | Primary only | With backups |
+| --- | ---: | ---: |
+| 1 task | 24,280 | 24,425 |
+| 4 tasks | 63,421 | 64,551 |
+| 16 tasks | 91,329 | 90,879 |
+| 64 tasks | 99,799 | 178,792 |
+| 8 clients with 8 tasks each | 93,672 | 140,724 |
+
+Choosing the server with the shortest expected wait was tried first. It gained
+as much for one client with 64 tasks and nothing for the eight clients. A read
+through a backup waits for the busy primary as well, so none of them had a reason
+to move.
+
 ### Through a mount
 
 `cargo run --release -p threefs-client --example mount_load -- DIR` puts file

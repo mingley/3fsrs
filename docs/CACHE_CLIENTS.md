@@ -56,7 +56,6 @@ written again.
   between layouts. Values that the erasure coding worker converted read normally
 - A named table catalog, table statistics, and dropping a table
 - Streaming reads and writes of a single BlobKV value
-- Command-line access to anything but a local cluster in one directory
 
 Storage currently keeps a tombstone for every removed chunk forever. Compaction
 names each chunk only once, so those tombstones accumulate until storage can

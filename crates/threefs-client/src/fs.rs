@@ -10,6 +10,7 @@ mod data;
 mod file;
 mod migrate;
 mod remote;
+mod spread;
 mod storage;
 
 use std::collections::HashMap;

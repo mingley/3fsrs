@@ -6,11 +6,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use threefs_client::{ChunkStore, Cluster, ClusterConfig};
-use threefs_core::{ChainId, ChunkId};
+use threefs_core::{ChainId, ChunkId, ClientId, Gid, Result, StatusCode, Uid};
 use threefs_net::{Protection, Security};
+use threefs_proto::services::{Caller, MakeDirectory, MetaService, PathAt, StatPath};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -47,11 +50,11 @@ fn cli(certificate: Option<&str>, args: &[&str], input: &[u8]) -> Output {
 }
 
 impl Site {
-    fn new(name: &str, certified: bool) -> Self {
+    fn new(name: &str, certified: bool, metadata_servers: usize) -> Self {
         let name = format!("client-{name}-{}", std::process::id());
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&root).unwrap();
-        let probes: Vec<_> = (0..8)
+        let probes: Vec<_> = (0..7 + metadata_servers)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let addrs: Vec<_> = probes
@@ -111,30 +114,26 @@ impl Site {
         site.manage(r#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#);
         site.manage(r#"{"SetChain":{"id":2,"targets":[4,5,6]}}"#);
         site.manage(r#"{"SetTable":{"id":1,"chains":[1]}}"#);
-        let metadata = format!("1={}", addrs[7]);
+        let first = format!("1={}", addrs[7]);
         site.eventually(
             admin.as_deref(),
-            &["meta", "format", &managers, &metadata],
+            &["meta", "format", &managers, &first],
             b"",
         );
-        let dir = site.dir("meta");
-        // Small chunks, so that a file has several.
-        site.serve(
-            "meta-1",
-            &[
-                "meta",
-                "run",
-                "1",
-                &dir,
-                &metadata,
-                &managers,
-                "1",
-                "1",
-                "32768",
-                "--removal-delay",
-                "0",
-            ],
-        );
+        let members = (1..=metadata_servers).map(|id| format!("{id}={}", addrs[6 + id]));
+        let members = members.collect::<Vec<_>>().join(",");
+        for id in 1..=metadata_servers {
+            let (dir, id) = (site.dir(&format!("meta{id}")), id.to_string());
+            let run = ["meta", "run", &id, &dir, &members, &managers, "1"];
+            // Small chunks, so that a file has several. One site has defaults.
+            let layout = ["1", "32768", "--removal-delay", "0"];
+            let layout = if metadata_servers == 1 {
+                &layout[..]
+            } else {
+                &[]
+            };
+            site.serve("meta-1", &[&run[..], layout].concat());
+        }
         site
     }
 
@@ -211,7 +210,7 @@ impl Site {
 
 #[test]
 fn tables_keep_their_keys_when_the_cluster_grows() {
-    let site = Site::new("grown", false);
+    let site = Site::new("grown", false, 1);
     let cluster = format!("cluster:{}", site.managers);
     let run = |op: &str, rest: &[&str], input: &[u8]| {
         let args = [&["blobkv", op, &cluster, "t"], rest].concat();
@@ -243,6 +242,111 @@ fn tables_keep_their_keys_when_the_cluster_grows() {
     assert_eq!(listed.iter().filter(|&&byte| byte == b'\n').count(), 12);
 }
 
+/// Repeat a request while no server can answer it, as the file client does.
+async fn patiently<T, F: Future<Output = Result<T>>>(call: impl Fn() -> F) -> T {
+    let start = Instant::now();
+    loop {
+        match call().await {
+            Err(error)
+                if matches!(error.code(), StatusCode::Unavailable | StatusCode::TimedOut)
+                    && start.elapsed() < LIMIT =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
+/// Backups answer some of the reads. Each has to include what this client did
+/// before, also while a backup fails.
+#[test]
+fn reads_see_earlier_changes_on_every_metadata_server() {
+    let mut site = Site::new("spread", false, 3);
+    let managers = vec![site.managers.clone()];
+    let caller = |request: u64| Caller {
+        uid: Uid(0),
+        gid: Gid(0),
+        groups: vec![],
+        client: ClientId(1),
+        request: request.into(),
+    };
+    let work = async move {
+        let cluster = Cluster::connect(managers, ClusterConfig::default()).await;
+        let meta = Arc::new(cluster.unwrap().metadata());
+        let serial = Arc::new(AtomicU64::new(1));
+        let changes = async |count: u64| {
+            let workers = (0..64).map(|_| {
+                let (meta, serial) = (meta.clone(), serial.clone());
+                tokio::spawn(async move {
+                    for _ in 0..count {
+                        let n = serial.fetch_add(1, Ordering::Relaxed);
+                        let path = PathAt::root(format!("{n}"));
+                        let make = MakeDirectory {
+                            caller: caller(n),
+                            path: path.clone(),
+                            mode: 0o755,
+                            recursive: false,
+                            layout: None,
+                        };
+                        let made = patiently(|| meta.make_directory(make.clone())).await;
+                        for _ in 0..8 {
+                            let stat = StatPath {
+                                caller: caller(0),
+                                path: path.clone(),
+                                follow: true,
+                            };
+                            let found = patiently(|| meta.stat_path(stat.clone())).await;
+                            assert_eq!(found.id, made.id);
+                        }
+                    }
+                })
+            });
+            for worker in workers.collect::<Vec<_>>() {
+                worker.await.unwrap();
+            }
+        };
+        let start = Instant::now();
+        // They only help while the primary has a queue.
+        while meta.spread_reads() < 1000 {
+            assert!(start.elapsed() < LIMIT, "backups do not answer");
+            changes(2).await;
+        }
+        let mut backup = site.servers.pop().unwrap();
+        let kill = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            backup.kill().unwrap();
+            backup.wait().unwrap();
+        });
+        changes(30).await;
+        kill.await.unwrap();
+        let before = meta.spread_reads();
+        changes(10).await;
+        assert!(meta.spread_reads() > before, "the other backup stopped");
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(work);
+}
+
+#[test]
+fn files_with_default_chunks_fit_default_targets() {
+    let site = Site::new("defaults", false, 3);
+    let cluster = format!("cluster:{}", site.managers);
+    let data: Vec<u8> = (0..1_300_000_u32).map(|i| (i ^ (i >> 9)) as u8).collect();
+    for (command, name) in [("fs", vec!["f"]), ("kvcache", vec!["t", "k"])] {
+        let (put, get) = match command {
+            "fs" => ("write", "read"),
+            _ => ("put", "get"),
+        };
+        for (op, input) in [(put, &data[..]), (get, &[])] {
+            let args = [&[command, op, &cluster], &name[..]].concat();
+            let output = cli(None, &args, input);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert!(op == put || output.stdout == data, "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn client_commands_outlive_a_storage_server() {
     outlive_a_storage_server(false);
@@ -254,7 +358,7 @@ fn client_commands_with_certificates_outlive_a_storage_server() {
 }
 
 fn outlive_a_storage_server(certified: bool) {
-    let mut site = Site::new(if certified { "secure" } else { "plain" }, certified);
+    let mut site = Site::new(if certified { "secure" } else { "plain" }, certified, 1);
     let certificate = site.certificate("client-1");
     let cluster = format!("cluster:{}", site.managers);
     let run = |args: &[&str], input: &[u8]| -> Vec<u8> {
