@@ -14,11 +14,10 @@ not its business. The [metadata service](METADATA.md) collects those itself.
 
 **Status.** It works on chains that the same process coordinates.
 `threefs gc-worker` makes one pass over a local cluster. **There is no daemon for
-storage servers yet**, because the storage service does not offer guarded updates
-and listings over the network. **Storage does not record reads yet either.** Rules
-that depend on them fail with `Unimplemented` on real chains and are tested
-against simulated read times. Eviction by creation time works today. No speed was
-measured.
+storage servers yet.** Storage servers record reads, but the collector does not ask
+them yet. Rules that depend on reads fail with `Unimplemented` on real chains and
+are tested against simulated read times. Eviction by creation time works today.
+The speed of a pass was not measured.
 
 ```sh
 threefs gc-worker cache DIR TABLE --max-age=86400 --max-bytes=100000000000
