@@ -3,7 +3,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, NodeId, Result, RoutingInfoVersion,
-    StatusCode, ThreeFsError,
+    StatusCode, TargetId, ThreeFsError,
 };
 
 use crate::{MAX_PAYLOAD_LEN, invalid};
@@ -83,7 +83,8 @@ id!(
     ChunkVer,
     InodeId,
     NodeId,
-    RoutingInfoVersion
+    RoutingInfoVersion,
+    TargetId
 );
 
 impl Body for Bytes {

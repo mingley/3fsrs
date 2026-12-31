@@ -3,7 +3,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use threefs_core::{
-    ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, NodeId, RoutingInfoVersion, StatusCode,
+    ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, LocalTargetState, NodeId,
+    RoutingInfoVersion, StatusCode, TargetId,
 };
 
 use super::*;
@@ -44,6 +45,78 @@ fn all_methods_round_trip_and_reject_each_truncation() {
         RoutingInfo {
             version: RoutingInfoVersion(4),
             snapshot: Bytes::from_static(b"cached"),
+        },
+    );
+    round_trip(
+        RegisterNode {
+            cluster: 8,
+            node: NodeId(1),
+            addr: "10.0.0.1:80".into(),
+            targets: vec![TargetId(9), TargetId(10)],
+        },
+        Registration {
+            version: RoutingInfoVersion(4),
+            incarnation: 4,
+        },
+    );
+    let report = |state| TargetReport {
+        target: TargetId(1),
+        chain: ChainId(2),
+        chain_version: ChainVersion(3),
+        state,
+    };
+    round_trip(
+        Heartbeat {
+            cluster: 8,
+            node: NodeId(1),
+            incarnation: 4,
+            targets: vec![
+                report(LocalTargetState::Online),
+                report(LocalTargetState::Offline),
+                report(LocalTargetState::UpToDate),
+            ],
+        },
+        HeartbeatReply {
+            version: RoutingInfoVersion(5),
+            lease_micros: 1,
+        },
+    );
+    round_trip(
+        Mutate {
+            cluster: 8,
+            expected: Some(RoutingInfoVersion(5)),
+            command: Bytes::from_static(b"{}"),
+        },
+        Revision {
+            version: RoutingInfoVersion(6),
+        },
+    );
+    let manager = Manager {
+        node: NodeId(1),
+        addr: "10.0.0.2:80".into(),
+        voter: true,
+    };
+    let managers = Managers {
+        cluster: 8,
+        term: 2,
+        leader: Some(NodeId(1)),
+        members: vec![manager.clone()],
+    };
+    round_trip(GetManagers {}, managers.clone());
+    round_trip(
+        ChangeManager {
+            cluster: 8,
+            node: NodeId(1),
+            member: Some(manager),
+        },
+        managers,
+    );
+    round_trip(
+        Consensus {
+            body: Bytes::from_static(b"ask"),
+        },
+        ConsensusReply {
+            body: Bytes::from_static(b"answer"),
         },
     );
     round_trip(

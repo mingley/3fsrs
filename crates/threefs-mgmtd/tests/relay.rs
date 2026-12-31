@@ -6,7 +6,7 @@ use threefs_mgmtd::{
     Authority, Command, MemoryStore, RoutingInfo, RoutingService, decode_snapshot,
 };
 use threefs_net::{Clock, SimNetwork, TcpServer, TcpTransport, Transport};
-use threefs_proto::services::{GetRoutingInfo, MgmtdService, RpcRequest};
+use threefs_proto::services::{GetRoutingInfo, RpcRequest};
 use threefs_proto::{MAX_PAYLOAD_LEN, MessagePacket};
 
 const PRIMARY: NodeId = NodeId(1);
@@ -136,17 +136,12 @@ async fn typed_and_loopback_dispatch_reject_newer_hints_and_return_valid_snapsho
     let authority = Arc::new(Authority::new(MemoryStore::default(), net)?);
     let lease = authority.acquire(PRIMARY, 10_000)?;
     let service = RoutingService::new(authority.clone());
-    let initial = service
-        .get_routing_info(GetRoutingInfo {
-            known_version: REFRESH,
-        })
-        .await?;
-    assert_eq!(decode_snapshot(&initial.snapshot)?, *authority.snapshot());
+    let initial = service.handle(request(4, REFRESH)?)?;
+    assert_eq!(snapshot(4, &initial)?, *authority.snapshot());
 
     authority.apply(lease, Command::Register(NodeId(10)))?;
     let server = TcpServer::bind(([127, 0, 0, 1], 0).into(), move |packet| {
-        let service = service.clone();
-        async move { service.dispatch(&packet).await }
+        std::future::ready(service.handle(packet))
     })
     .await?;
     let client = TcpTransport::connect(CLIENT, PRIMARY, server.local_addr()).await?;

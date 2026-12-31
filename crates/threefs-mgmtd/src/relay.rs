@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use threefs_core::{Result, RoutingInfoVersion, StatusCode, ThreeFsError};
-use threefs_proto::services::{GetRoutingInfo, MgmtdService, RoutingInfo as Reply, RpcRequest};
+use threefs_proto::services::{GetRoutingInfo, RoutingInfo as Reply, RpcRequest};
 use threefs_proto::{MAX_PAYLOAD_LEN, MessagePacket, RawPayload};
 
 use crate::{Authority, RoutingInfo};
@@ -87,17 +87,29 @@ impl Cache {
     }
 }
 
+/// Where confirmed routing comes from. An implementation must fail unless it
+/// can currently rule out a newer committed snapshot elsewhere.
+pub trait RoutingSource: Send + Sync {
+    fn confirmed_snapshot(&self) -> Result<Arc<RoutingInfo>>;
+}
+
+impl RoutingSource for Authority {
+    fn confirmed_snapshot(&self) -> Result<Arc<RoutingInfo>> {
+        Self::confirmed_snapshot(self)
+    }
+}
+
 /// A primary or follower endpoint for a single shared authority. Cloning
 /// shares its cache. Distinct relays can maintain independent caches.
 #[derive(Clone)]
 pub struct RoutingService {
-    authority: Arc<Authority>,
+    authority: Arc<dyn RoutingSource>,
     cache: Arc<Cache>,
 }
 
 impl RoutingService {
     #[must_use]
-    pub fn new(authority: Arc<Authority>) -> Self {
+    pub fn new(authority: Arc<impl RoutingSource + 'static>) -> Self {
         Self {
             authority,
             cache: Arc::default(),
@@ -143,20 +155,6 @@ impl RoutingService {
             return Err(superseded());
         }
         Ok(packet.response(payload))
-    }
-}
-
-impl MgmtdService for RoutingService {
-    async fn get_routing_info(&self, query: GetRoutingInfo) -> Result<Reply> {
-        let response = self.answer(&query.encode_request(0)?, query)?;
-        GetRoutingInfo::decode_response(0, &response)
-    }
-
-    async fn dispatch(&self, packet: &MessagePacket) -> Result<MessagePacket> {
-        let query = GetRoutingInfo::decode_request(packet)?;
-        Ok(self
-            .answer(packet, query)
-            .unwrap_or_else(|err| packet.error_response(&err)))
     }
 }
 

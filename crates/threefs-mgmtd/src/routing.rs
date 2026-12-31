@@ -20,9 +20,15 @@ pub struct RoutingInfo {
     pub mappings: BTreeMap<CrEcMappingId, CrEcMappingInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub online: bool,
+    /// Where clients and peers reach this process. Unknown until it joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    /// Routing version at which this process joined. Fences its predecessors.
+    #[serde(default)]
+    pub incarnation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,11 +77,37 @@ pub struct CrEcMappingInfo {
     pub encoding: EncodingArgs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub target: TargetId,
+    pub chain: ChainId,
+    pub version: ChainVersion,
+    pub state: Local,
+}
+
+/// Longest node address in a routing table.
+pub const MAX_ADDR_BYTES: usize = 255;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Register(NodeId),
     Heartbeat(NodeId),
     Timeout(NodeId),
+    /// Start a new incarnation of a node and create its missing targets.
+    Join {
+        node: NodeId,
+        addr: String,
+        targets: Vec<TargetId>,
+    },
+    /// Bring a node back online and record what it reports about its targets,
+    /// all in one revision. Stale or inapplicable reports have no effect.
+    Observe {
+        node: NodeId,
+        incarnation: u64,
+        reports: Vec<Observation>,
+    },
+    /// Take every listed node that is still online offline in one revision.
+    Expire(Vec<NodeId>),
     AddTarget {
         id: TargetId,
         node: NodeId,
@@ -155,6 +187,26 @@ impl RoutingInfo {
         {
             return Ok(None);
         }
+        if let Command::Expire(ids) = &cmd {
+            let live: BTreeSet<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.nodes.get(id).is_some_and(|node| node.online))
+                .collect();
+            if live.is_empty() {
+                return Ok(None);
+            }
+            return self.expire(&Vec::from_iter(live)).map(Some);
+        }
+        if let Command::Observe {
+            node,
+            incarnation,
+            reports,
+        } = &cmd
+            && !self.observes(*node, *incarnation, reports)?
+        {
+            return Ok(None);
+        }
         let mut next = self.clone();
         next.edit(cmd)?;
         if *self == next {
@@ -217,17 +269,51 @@ impl RoutingInfo {
                 if matches!(cmd, Command::Heartbeat(_)) && !self.nodes.contains_key(&id) {
                     return Err(missing());
                 }
-                self.nodes.insert(id, Node { online: true });
-                // Assigned targets need a separate version-fenced report.
-                for target in self
-                    .targets
-                    .values_mut()
-                    .filter(|t| t.node == id && t.chain.is_none())
-                {
-                    target.local = Local::Online;
-                    target.public = Public::Waiting;
+                self.set_online(id);
+            }
+            Command::Join {
+                node: id,
+                addr,
+                targets,
+            } => {
+                if addr.is_empty() || addr.len() > MAX_ADDR_BYTES {
+                    return Err(invalid("invalid node address"));
+                }
+                self.set_online(id);
+                let incarnation = self.version.0.checked_add(1).ok_or_else(exhausted)?;
+                let node = self.nodes.get_mut(&id).ok_or_else(missing)?;
+                node.addr = Some(addr);
+                node.incarnation = incarnation;
+                for target in targets {
+                    let owned = self.targets.entry(target).or_insert(Target {
+                        node: id,
+                        chain: None,
+                        local: Local::Online,
+                        public: Public::Waiting,
+                    });
+                    if owned.node != id {
+                        return Err(ThreeFsError::new(
+                            StatusCode::AlreadyExists,
+                            "target belongs to another node",
+                        ));
+                    }
                 }
             }
+            Command::Observe { node, reports, .. } => {
+                self.set_online(node);
+                // One chain may have several reports. All refer to the version
+                // before this revision, so apply them before advancing it.
+                for report in reports {
+                    if self.changes(node, &report) {
+                        self.targets
+                            .get_mut(&report.target)
+                            .ok_or_else(missing)?
+                            .local = report.state;
+                        self.reconcile(report.chain)?;
+                    }
+                }
+            }
+            Command::Expire(_) => unreachable!("handled as a whole-graph update"),
             Command::Timeout(id) => {
                 self.nodes.get_mut(&id).ok_or_else(missing)?.online = false;
                 let mut affected = BTreeSet::new();
@@ -354,6 +440,56 @@ impl RoutingInfo {
         Ok(())
     }
 
+    fn set_online(&mut self, id: NodeId) {
+        let node = self.nodes.entry(id).or_default();
+        if std::mem::replace(&mut node.online, true) {
+            return;
+        }
+        // Assigned targets need a separate version-fenced report.
+        for target in self
+            .targets
+            .values_mut()
+            .filter(|t| t.node == id && t.chain.is_none())
+        {
+            target.local = Local::Online;
+            target.public = Public::Waiting;
+        }
+    }
+
+    /// Whether the report is current, permitted and says something new.
+    fn changes(&self, node: NodeId, report: &Observation) -> bool {
+        let Some(target) = self.targets.get(&report.target) else {
+            return false;
+        };
+        target.node == node
+            && target.chain == Some(report.chain)
+            && target.local != report.state
+            && self
+                .chains
+                .get(&report.chain)
+                .is_some_and(|chain| chain.version == report.version)
+            && (report.state != Local::UpToDate
+                || matches!(target.public, Public::Serving | Public::Syncing))
+    }
+
+    /// Whether a heartbeat needs a durable revision. Fails for an unknown
+    /// node or a superseded process.
+    pub(crate) fn observes(
+        &self,
+        node: NodeId,
+        incarnation: u64,
+        reports: &[Observation],
+    ) -> Result<bool> {
+        let known = self.nodes.get(&node).ok_or_else(missing)?;
+        if known.incarnation != incarnation {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "superseded node incarnation",
+            ));
+        }
+        Ok(!known.online || reports.iter().any(|report| self.changes(node, report)))
+    }
+
     fn set_chain(&mut self, id: ChainId, targets: Vec<TargetId>) -> Result<()> {
         let members: BTreeSet<_> = targets.iter().copied().collect();
         if targets.is_empty() || members.len() != targets.len() {
@@ -363,13 +499,13 @@ impl RoutingInfo {
         if let Some(chain) = old {
             for target in chain.targets.iter().filter(|t| !members.contains(t)) {
                 let t = self.targets.get_mut(target).ok_or_else(missing)?;
-                t.chain = None;
-                if t.local == Local::Offline {
-                    t.public = Public::Offline;
-                } else {
-                    t.local = Local::Online;
-                    t.public = Public::Waiting;
+                // A replica that may still serve could answer from the old
+                // epoch while the new chain commits writes without it.
+                if t.local != Local::Offline {
+                    return Err(invalid("cannot remove a target that is not offline"));
                 }
+                t.chain = None;
+                t.public = Public::Offline;
             }
         }
         for member in &targets {
@@ -616,19 +752,22 @@ mod tests {
             targets: vec![B, A],
         })?;
         assert_eq!(r.chains[&CHAIN].targets, [B, A]);
-        r.apply(SetChain {
+        let swap = SetChain {
             id: CHAIN,
             targets: vec![A, C],
-        })?;
+        };
+        assert!(r.apply(swap.clone()).is_err());
+        report(&mut r, B, Local::Offline)?;
+        r.apply(swap)?;
         assert_eq!(r.targets[&B].chain, None);
         assert_eq!(r.targets[&C].public, Public::Syncing);
-        assert_eq!(r.chains[&CHAIN].version, ChainVersion(3));
+        assert_eq!(r.chains[&CHAIN].version, ChainVersion(4));
         let before = r.clone();
         for cmd in [
             Report {
                 id: C,
                 chain: ChainId(7),
-                version: ChainVersion(3),
+                version: ChainVersion(4),
                 state: Local::UpToDate,
             },
             Report {
@@ -732,6 +871,75 @@ mod tests {
         r.apply(DeleteMapping(CrEcMappingId(7)))?;
         r.apply(reorder)?;
         assert_eq!(r.tables[&ec].version, ChainTableVersion(2));
+        Ok(())
+    }
+
+    #[test]
+    fn joins_fence_predecessors_and_heartbeats_batch_reports() -> Result<()> {
+        let node = NodeId(1);
+        let join = |addr: &str, targets: &[TargetId]| Join {
+            node,
+            addr: addr.into(),
+            targets: targets.to_vec(),
+        };
+        let mut r = RoutingInfo::default();
+        assert!(r.apply(join("", &[A])).is_err());
+        r.apply(join("a:1", &[A, B]))?;
+        let first = r.nodes[&node].incarnation;
+        assert_eq!(first, 1);
+        for (id, target) in [(1, A), (2, B)] {
+            r.apply(SetChain {
+                id: ChainId(id),
+                targets: vec![target],
+            })?;
+        }
+        // A restart keeps the targets and only changes the incarnation.
+        let chains = r.chains.clone();
+        r.apply(join("a:2", &[A, B]))?;
+        assert_eq!(r.chains, chains);
+        let incarnation = r.nodes[&node].incarnation;
+        assert_eq!(incarnation, r.version.get());
+        let see = |incarnation, state, version| Observe {
+            node,
+            incarnation,
+            reports: [(A, 1), (B, 2)]
+                .map(|(target, chain)| Observation {
+                    target,
+                    chain: ChainId(chain),
+                    version: ChainVersion(version),
+                    state,
+                })
+                .to_vec(),
+        };
+        assert_eq!(
+            r.apply(see(first, Local::Online, 1)).unwrap_err().code(),
+            StatusCode::VersionMismatch
+        );
+        let before = r.clone();
+        r.apply(see(incarnation, Local::Online, 1))?;
+        assert_eq!(r, before);
+        r.apply(Expire(vec![node, NodeId(9)]))?;
+        assert_eq!(r.targets[&A].public, Public::LastSrv);
+        let offline = r.clone();
+        r.apply(Expire(vec![node]))?;
+        assert_eq!(r, offline);
+        // Old reports still bring the node online, but not its targets.
+        r.apply(see(incarnation, Local::Online, 1))?;
+        assert!(r.nodes[&node].online);
+        assert_eq!(r.targets, offline.targets);
+        let version = r.version.get();
+        r.apply(see(incarnation, Local::Online, 2))?;
+        assert_eq!(r.version.get(), version + 1);
+        assert_eq!(r.targets[&A].public, Public::Serving);
+        assert_eq!(r.targets[&B].public, Public::Serving);
+        let foreign = Join {
+            node: NodeId(2),
+            addr: "b:1".into(),
+            targets: vec![C, A],
+        };
+        let before = r.clone();
+        assert!(r.apply(foreign).is_err());
+        assert_eq!(r, before);
         Ok(())
     }
 }

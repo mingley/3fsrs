@@ -19,7 +19,7 @@ use threefs_core::{
 };
 use threefs_net::Clock;
 
-pub use relay::{RoutingService, decode_snapshot};
+pub use relay::{RoutingService, RoutingSource, decode_snapshot};
 pub use routing::*;
 pub use store::{FileStore, MAX_STATE_BYTES, MemoryStore, Store};
 
