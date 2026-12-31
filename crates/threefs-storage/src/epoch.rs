@@ -24,7 +24,9 @@ use crate::membership::{ChainRoute, Lease};
 use crate::session::{Gate, Members, serve};
 use crate::target::Target;
 use crate::wire::{Reply, Request, View};
-use crate::{Chain, Mutation, ReadRange, Replica, RequestId};
+use crate::{
+    Chain, Guard, ListPage, ListQuery, Mutation, ReadRange, Replica, RequestId, Versioned,
+};
 
 /// Recorded on disk, but this replica's staged writes are not resolved yet.
 const ADOPTED: u8 = 0;
@@ -248,6 +250,7 @@ impl Epoch {
         &self,
         id: &ChunkId,
         request: RequestId,
+        guard: Guard,
         op: Mutation,
         flags: FeatureFlags,
     ) -> Result<ChunkVer> {
@@ -261,7 +264,10 @@ impl Epoch {
         if !self.leading() {
             return Err(unavailable("head is still recovering earlier writes"));
         }
-        let result = self.coordinator.update(id, request, op, flags).await;
+        let result = self
+            .coordinator
+            .update_if(id, request, guard, op, flags)
+            .await;
         // A failed guard is decided at the head and leaves nothing behind.
         if result
             .as_ref()
@@ -283,6 +289,23 @@ impl Epoch {
     }
 
     pub async fn read(&self, ranges: &[ReadRange]) -> Result<Vec<Option<Bytes>>> {
+        let at = self.core.node;
+        self.answer(self.coordinator.read_batch(at, ranges)).await
+    }
+
+    pub async fn read_versioned(&self, ranges: &[ReadRange]) -> Result<Vec<Versioned>> {
+        let at = self.core.node;
+        self.answer(self.coordinator.read_batch_versioned(at, ranges))
+            .await
+    }
+
+    pub async fn list(&self, query: &ListQuery) -> Result<ListPage> {
+        self.answer(self.coordinator.list(self.core.node, query))
+            .await
+    }
+
+    /// Run a read while this replica may serve, and check that it still may.
+    async fn answer<R>(&self, work: impl Future<Output = Result<R>>) -> Result<R> {
         self.check()?;
         if self.core.role != PublicTargetState::Serving {
             return Err(ThreeFsError::new(
@@ -293,15 +316,11 @@ impl Epoch {
         if !self.joined() {
             return Err(unavailable("replica is still joining this chain version"));
         }
-        let values = self
-            .coordinator
-            .read_batch(self.core.node, ranges)
-            .await
-            .map_err(|error| match error.code() {
-                // The tail has a write that the head is about to finish.
-                StatusCode::TransactionConflict => unavailable(error.message()),
-                _ => error,
-            })?;
+        let values = work.await.map_err(|error| match error.code() {
+            // The tail has a write that the head is about to finish.
+            StatusCode::TransactionConflict => unavailable(error.message()),
+            _ => error,
+        })?;
         // The answer was current at some point after the call began, because
         // no version without this replica could exist until now.
         self.check()?;

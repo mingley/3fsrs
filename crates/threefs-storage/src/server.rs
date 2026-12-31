@@ -19,9 +19,11 @@ use threefs_core::{
 use threefs_net::{Clock, TcpServer};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
-    ChainEpoch, ChunkMetadata, ChunkUpdated, ChunksRead, EpochAdopted, ExtendChunk, FinishSync,
-    QueryChunk, QueryEpoch, ReadChunks, RemoveChunk, RpcRequest, StoragePeerService,
-    StorageService, SyncFinished, TruncateChunk, UpdateTag, WriteChunk,
+    ChainEpoch, ChunkChange, ChunkContent, ChunkGuard, ChunkMetadata, ChunkRange, ChunkRow,
+    ChunkSummary, ChunkUpdated, ChunkVersion, ChunksListed, ChunksRead, EpochAdopted, ExtendChunk,
+    FinishSync, ListChunks, QueryChunk, QueryEpoch, ReadChunks, ReadVersions, RemoveChunk,
+    ReplaceChunk, RpcRequest, StoragePeerService, StorageService, SyncFinished, TruncateChunk,
+    UpdateTag, VersionsRead, WriteChunk,
 };
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -32,7 +34,7 @@ use crate::links::Links;
 use crate::membership::{Claim, ClusterId, Lease, Membership, Registration, Snapshot};
 use crate::target::Target;
 use crate::wire::Request;
-use crate::{Mutation, ReadRange, RequestId, value};
+use crate::{Content, EntryState, Guard, ListQuery, Mutation, ReadRange, RequestId, value};
 
 /// A forwarded write holds a server slot while it waits for another server,
 /// which may in turn wait for this one on behalf of another chain. Keep well
@@ -363,6 +365,7 @@ impl<M: Membership> Node<M> {
         id: ChunkId,
         tag: UpdateTag,
         flags: u32,
+        guard: Guard,
         op: Mutation,
     ) -> Result<ChunkUpdated> {
         let flags = FeatureFlags::from_bits(flags)?;
@@ -381,7 +384,7 @@ impl<M: Membership> Node<M> {
             }
             let node = Arc::clone(self);
             updates.spawn(async move {
-                let result = epoch.update(&id, request, op, flags).await;
+                let result = epoch.update(&id, request, guard, op, flags).await;
                 if epoch.unfinished.load(Ordering::SeqCst) {
                     node.wake_target(epoch.target());
                 }
@@ -426,6 +429,15 @@ impl<M: Membership> Node<M> {
     }
 }
 
+fn ranges(ranges: Vec<ChunkRange>) -> Vec<ReadRange> {
+    let convert = |r: ChunkRange| ReadRange {
+        id: r.chunk,
+        offset: r.offset,
+        len: r.len,
+    };
+    ranges.into_iter().map(convert).collect()
+}
+
 struct Client<M>(Arc<Node<M>>);
 
 impl<M: Membership> StorageService for Client<M> {
@@ -454,37 +466,92 @@ impl<M: Membership> StorageService for Client<M> {
             offset: r.offset,
             data: r.data,
         };
-        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+        self.0
+            .update(r.at, r.chunk, r.tag, r.flags, Guard::Any, op)
+            .await
     }
 
     async fn truncate_chunk(&self, r: TruncateChunk) -> Result<ChunkUpdated> {
         let op = Mutation::Truncate(r.len);
-        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+        self.0
+            .update(r.at, r.chunk, r.tag, r.flags, Guard::Any, op)
+            .await
     }
 
     async fn extend_chunk(&self, r: ExtendChunk) -> Result<ChunkUpdated> {
         let op = Mutation::Extend(r.len);
-        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+        self.0
+            .update(r.at, r.chunk, r.tag, r.flags, Guard::Any, op)
+            .await
     }
 
     async fn remove_chunk(&self, r: RemoveChunk) -> Result<ChunkUpdated> {
         let op = Mutation::Remove;
-        self.0.update(r.at, r.chunk, r.tag, r.flags, op).await
+        self.0
+            .update(r.at, r.chunk, r.tag, r.flags, Guard::Any, op)
+            .await
     }
 
     async fn read_chunks(&self, request: ReadChunks) -> Result<ChunksRead> {
         let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
-        let ranges: Vec<_> = request
-            .ranges
-            .into_iter()
-            .map(|r| ReadRange {
-                id: r.chunk,
-                offset: r.offset,
-                len: r.len,
-            })
-            .collect();
-        let values = epoch.read(&ranges).await?;
+        let values = epoch.read(&ranges(request.ranges)).await?;
         Ok(ChunksRead { values })
+    }
+
+    async fn replace_chunk(&self, r: ReplaceChunk) -> Result<ChunkUpdated> {
+        let guard = match r.guard {
+            ChunkGuard::Any => Guard::Any,
+            ChunkGuard::Absent => Guard::Absent,
+            ChunkGuard::Version(version) => Guard::Version(version),
+        };
+        let op = match r.change {
+            ChunkChange::Put(data) => Mutation::Put(data),
+            ChunkChange::Seal(descriptor) => Mutation::Seal(descriptor),
+            ChunkChange::Remove => Mutation::Remove,
+        };
+        self.0
+            .update(r.at, r.chunk, r.tag, r.flags, guard, op)
+            .await
+    }
+
+    async fn read_versions(&self, request: ReadVersions) -> Result<VersionsRead> {
+        let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
+        let values = epoch.read_versioned(&ranges(request.ranges)).await?;
+        let values = values.into_iter().map(|value| ChunkVersion {
+            version: value.version,
+            content: match value.content {
+                Content::Absent => ChunkContent::Absent,
+                Content::Data(data) => ChunkContent::Data(data),
+                Content::Sealed(descriptor) => ChunkContent::Sealed(descriptor),
+            },
+        });
+        Ok(VersionsRead {
+            values: values.collect(),
+        })
+    }
+
+    async fn list_chunks(&self, request: ListChunks) -> Result<ChunksListed> {
+        let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
+        let query = ListQuery {
+            prefix: request.prefix,
+            after: request.after,
+            limit: request.limit,
+            tombstones: request.tombstones,
+        };
+        let page = epoch.list(&query).await?;
+        let rows = page.entries.into_iter().map(|entry| ChunkRow {
+            chunk: entry.id,
+            version: entry.version,
+            summary: match entry.state {
+                EntryState::Removed => ChunkSummary::Removed,
+                EntryState::Live(len) => ChunkSummary::Data(len),
+                EntryState::Sealed(descriptor) => ChunkSummary::Sealed(descriptor),
+            },
+        });
+        Ok(ChunksListed {
+            rows: rows.collect(),
+            next: page.next,
+        })
     }
 }
 
