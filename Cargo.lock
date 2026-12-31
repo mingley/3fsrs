@@ -376,6 +376,7 @@ dependencies = [
  "rustix",
  "threefs-chunk",
  "threefs-core",
+ "threefs-ec",
  "threefs-meta",
  "threefs-net",
  "threefs-proto",

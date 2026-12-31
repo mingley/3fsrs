@@ -22,6 +22,8 @@ metadata service.
   storage. No data stays hidden behind the end of the file.
 - A metadata call is repeated for up to 60 s with the same request ID. A lost
   reply does not repeat its effect.
+- Chunks that erasure coding moved into stripes read normally, also with
+  fragments missing. A partial write first turns the chunk back into replicas.
 - An expired write session is opened again. If another client cut the file
   meanwhile, the length comes from storage.
 - A file dropped without a close is settled at the next lease renewal, at most

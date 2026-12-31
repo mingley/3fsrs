@@ -47,7 +47,8 @@ until `purge_tombstones` is called with a retention period.
 
 ## Not implemented
 
-- Access timestamps, erasure-coded placement, and migration between layouts
+- Access timestamps, writing new blobs directly as stripes, and migration
+  between layouts. Values that the erasure coding worker converted read normally
 - A named table catalog, table statistics, and dropping a table
 - Streaming reads and writes of a single BlobKV value
 - Command-line access to anything but a local cluster in one directory

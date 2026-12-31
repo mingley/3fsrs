@@ -22,6 +22,7 @@ use threefs_core::{
     ChainId, ChainTableId, ChainTableVersion, ChainVersion, ChunkId, ClientId, Gid, NodeId, Result,
     StatusCode, ThreeFsError, Uid, UserInfo,
 };
+use threefs_ec::{ChainSet, Config, EcStore, EcWorker, EncodingArgs, Group, MatrixKind};
 use threefs_meta::{FixedChains, LogOptions, MetaStore, PartitionedKv, StoreOptions, SystemClock};
 use threefs_net::{Clock, SimNetwork, SimTransport, Transport};
 use threefs_proto::MessagePacket;
@@ -84,17 +85,19 @@ impl Transport for Lossy {
 
 type Simulated = ReplicatedStore<(Chain<Lossy>, Vec<NodeId>)>;
 
-fn simulated(dir: &Dir, seed: u64, per_mille: u64) -> Simulated {
+type Member = Arc<(Chain<Lossy>, Vec<NodeId>)>;
+
+fn chain(dir: &Dir, id: ChainId, seed: u64, per_mille: u64) -> Member {
     let net = SimNetwork::new(seed, Default::default()).unwrap();
     for node in PEERS {
         let config = EngineConfig {
             slot_size: 1 << 15,
             groups: 2,
         };
-        let path = dir.0.join(format!("{seed}-{}", node.get()));
-        let engine = ChunkEngine::open_with_config(&path, config).unwrap();
+        let name = format!("{}-{seed}-{}", id.get(), node.get());
+        let engine = ChunkEngine::open_with_config(&dir.0.join(name), config).unwrap();
         let tail = node == PEERS[2];
-        let replica = Replica::new(Arc::new(engine), CHAIN, ChainVersion(1), tail);
+        let replica = Replica::new(Arc::new(engine), id, ChainVersion(1), tail);
         net.bind(node, move |msg| replica.handle(msg)).unwrap();
     }
     let transport = Lossy {
@@ -104,8 +107,12 @@ fn simulated(dir: &Dir, seed: u64, per_mille: u64) -> Simulated {
         rng: Arc::new(Mutex::new(Rng(seed))),
         per_mille,
     };
-    let chain = Chain::new(CHAIN, ChainVersion(1), PEERS.to_vec(), transport).unwrap();
-    let chain = Arc::new((chain, PEERS.to_vec()));
+    let chain = Chain::new(id, ChainVersion(1), PEERS.to_vec(), transport).unwrap();
+    Arc::new((chain, PEERS.to_vec()))
+}
+
+fn simulated(dir: &Dir, seed: u64, per_mille: u64) -> Simulated {
+    let chain = chain(dir, CHAIN, seed, per_mille);
     ReplicatedStore::new([(CHAIN, chain)], Duration::from_secs(5))
 }
 
@@ -284,6 +291,103 @@ fn updates_leave_no_receipts() {
             get(&store, &id).await.unwrap().data,
             &299_u32.to_be_bytes()[..]
         );
+    });
+}
+
+/// Erasure coding works behind the clients' back. Nobody notices, even with
+/// one chain of fragments gone and messages lost.
+#[test]
+fn striped_values_behave_like_any_other() {
+    let dir = Dir::new("striped");
+    run(async {
+        let ids = [CHAIN, ChainId(11), ChainId(12), ChainId(13)];
+        let members: Vec<_> = ids.map(|id| (id, chain(&dir, id, 3, 20))).into();
+        let store = |without: Option<ChainId>| {
+            let members = members.iter().filter(|(id, _)| Some(*id) != without);
+            ReplicatedStore::new(members.cloned(), Duration::from_secs(5))
+        };
+        let (whole, degraded) = (store(None), store(Some(ids[2])));
+        let encoding = EncodingArgs {
+            matrix: MatrixKind::Cauchy,
+            data_fragments: 2,
+            parity_fragments: 1,
+        };
+        let layout = threefs_ec::Layout::new(encoding, ids[1..].to_vec()).unwrap();
+        let mut set = ChainSet::default();
+        for (id, member) in &members {
+            set.insert(*id, &member.0, PEERS.to_vec()).unwrap();
+        }
+        let group = Group {
+            sources: vec![CHAIN],
+            layout,
+        };
+        let config = Config {
+            min_len: 1,
+            cold_after: Duration::ZERO,
+            orphan_after: Duration::ZERO,
+            ..Config::default()
+        };
+        let mut worker = EcWorker::new(EcStore::new(set), vec![group], config);
+
+        let id = |n: u8| ChunkId::new([b'v', n]);
+        let mut model: Vec<_> = (0..6)
+            .map(|n| pattern(5000 + n, n as u64).to_vec())
+            .collect();
+        for (n, data) in model.iter().enumerate() {
+            let data = Bytes::copy_from_slice(data);
+            whole.write(CHAIN, id(n as u8), 0, data).await.unwrap();
+        }
+        let mut converted = 0;
+        for round in 0..12 {
+            for step in 0..20 {
+                converted += worker.convert(Duration::from_secs(step)).await.converted;
+            }
+            let store = if round % 2 == 0 { &whole } else { &degraded };
+            let ranges: Vec<_> = (0..model.len())
+                .map(|n| ReadRange {
+                    id: id(n as u8),
+                    offset: 100 * round,
+                    len: 4000,
+                })
+                .collect();
+            let found = store.read(CHAIN, ranges).await.unwrap();
+            for (found, data) in found.iter().zip(&model) {
+                let start = 100 * round as usize;
+                let end = data.len().min(start + 4000);
+                assert_eq!(found.as_ref().unwrap().data, data[start.min(end)..end]);
+            }
+            let last = store.last(CHAIN, b"v".to_vec()).await.unwrap();
+            assert_eq!(last, Some((id(5), model[5].len() as u32)));
+            // Partial writes, cuts and guarded updates of a stripe.
+            let n = round as usize % 6;
+            let key = id(n as u8);
+            let old = found[n].as_ref().unwrap().version;
+            match round % 3 {
+                0 => {
+                    let data = pattern(300, round.into());
+                    model[n][50..350].copy_from_slice(&data);
+                    store.write(CHAIN, key, 50, data).await.unwrap();
+                }
+                1 => {
+                    model[n].truncate(4500);
+                    store.resize(CHAIN, key, 4500).await.unwrap();
+                }
+                _ => {
+                    let data = pattern(6000, round.into());
+                    model[n] = data.to_vec();
+                    let expect = Expect::Version(old);
+                    let put = store.put(CHAIN, key.clone(), data.clone(), expect).await;
+                    assert!(matches!(put, Ok(Decision::Applied(_))));
+                    let late = store.put(CHAIN, key, Bytes::new(), expect).await;
+                    assert_eq!(late.unwrap(), Decision::Conflict);
+                }
+            }
+        }
+        assert!(converted >= 15, "{converted}");
+        for n in 0..6 {
+            whole.discard(CHAIN, id(n)).await.unwrap();
+        }
+        assert_eq!(whole.last(CHAIN, b"v".to_vec()).await.unwrap(), None);
     });
 }
 
