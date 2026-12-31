@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use support::{Rng, chains, pattern};
 use threefs_client::fs::{ChainTables, StoredFiles};
-use threefs_client::fuse::{Mount, MountOptions};
+use threefs_client::fuse::{Batches, MAX_BATCH, Mount, MountOptions, Transfer};
 use threefs_client::{FsClient, FsConfig, MemoryStore};
 use threefs_core::{ChainTableId, ChainTableVersion, Gid, Uid, UserInfo};
 use threefs_meta::{FixedChains, MetaStore, PartitionedKv, StoreOptions, SystemClock};
@@ -803,5 +803,259 @@ fn direct_reads_of_a_growing_file_never_end_in_zeros() {
             }
         });
     }
+    cluster.unmount(mount);
+}
+
+fn with_socket(cluster: &Cluster) -> (PathBuf, MountOptions) {
+    let path = cluster.root.join("socket");
+    let options = MountOptions {
+        socket: Some(path.clone()),
+        ..MountOptions::default()
+    };
+    (path, options)
+}
+
+/// Wait for a batch and return its lengths and error numbers.
+fn finish(batches: &mut Batches) -> Vec<std::result::Result<u64, i32>> {
+    let done = batches.wait().unwrap().expect("a batch is under way");
+    let number = |error: io::Error| error.raw_os_error().unwrap();
+    done.results
+        .into_iter()
+        .map(|r| r.map_err(number))
+        .collect()
+}
+
+#[test]
+fn programs_send_batches_through_a_socket() {
+    let Some(cluster) = Cluster::new("batches") else {
+        return;
+    };
+    let (socket, options) = with_socket(&cluster);
+    let mount = cluster.mount("m", options);
+    let path = mount.path().join("f");
+    let file = File::create_new(&path).unwrap();
+    drop(file);
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    file.write_all_at(&[1; 200_000], 0).unwrap();
+    // Fills the page cache.
+    assert_eq!(fs::read(&path).unwrap(), [1; 200_000]);
+
+    let mut batches = Batches::connect(&socket).unwrap();
+    let memory = Batches::memory(1 << 20).unwrap();
+    let shared = batches.add_memory(&memory).unwrap();
+    let id = batches.add_file(&file).unwrap();
+    // The mount has its own by now.
+    drop(file);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let transfer = |at, offset, len| Transfer {
+        file: id,
+        memory: shared,
+        at,
+        offset,
+        len,
+    };
+    memory.write_all_at(&[2; 5000], 0).unwrap();
+    memory.write_all_at(&[3; 5000], 5000).unwrap();
+    let writes = [
+        transfer(0, 100, 5000),
+        transfer(5000, 199_000, 5000),
+        transfer(0, 0, 0),
+    ];
+    batches.write(7, &writes).unwrap();
+    assert_eq!(finish(&mut batches), [Ok(5000), Ok(5000), Ok(0)]);
+    assert!(batches.wait().unwrap().is_none());
+
+    // Everyone in this mount sees it at once.
+    let mut expected = vec![1; 204_000];
+    expected[100..5100].fill(2);
+    expected[199_000..].fill(3);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 204_000);
+    assert!(fs::read(&path).unwrap() == expected);
+
+    let reads = [
+        transfer(10_000, 4000, 2000),
+        transfer(20_000, 203_990, 100),
+        transfer(30_000, 300_000, 100),
+    ];
+    batches.read(8, &reads).unwrap();
+    // Other calls can come in between.
+    batches.sync(id).unwrap();
+    assert_eq!(finish(&mut batches), [Ok(2000), Ok(10), Ok(0)]);
+    let mut found = vec![0; 2000];
+    memory.read_exact_at(&mut found, 10_000).unwrap();
+    assert!(found == expected[4000..6000]);
+    memory.read_exact_at(&mut found[..12], 20_000).unwrap();
+    assert_eq!(found[..12], [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0]);
+
+    // A program that takes its memory back hurts only itself.
+    memory.set_len(0).unwrap();
+    batches.write(9, &[transfer(0, 0, 100)]).unwrap();
+    assert_eq!(finish(&mut batches), [Err(14)]);
+
+    batches.remove_file(id).unwrap();
+    batches.read(10, &[transfer(0, 0, 100)]).unwrap();
+    assert_eq!(finish(&mut batches), [Err(9)]);
+    assert_eq!(errno(batches.remove_file(id)), Some(9));
+
+    // A connection does not hold up an unmount, and leaves no socket behind.
+    cluster.unmount(mount);
+    assert!(!socket.exists());
+    assert!(batches.sync(id).is_err());
+}
+
+#[test]
+fn a_descriptor_gives_only_its_own_rights() {
+    let Some(cluster) = Cluster::new("rights") else {
+        return;
+    };
+    let (socket, options) = with_socket(&cluster);
+    // A socket that a killed process left behind.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let mount = cluster.mount("m", options.clone());
+    let path = mount.path().join("f");
+    fs::write(&path, b"secret").unwrap();
+    let mut batches = Batches::connect(&socket).unwrap();
+    let memory = Batches::memory(1 << 20).unwrap();
+    let shared = batches.add_memory(&memory).unwrap();
+
+    let only_path = File::options()
+        .read(true)
+        .custom_flags(0o10_000_000)
+        .open(&path)
+        .unwrap();
+    assert_eq!(errno(batches.add_file(&only_path)), Some(9));
+    let directory = File::open(mount.path()).unwrap();
+    assert_eq!(errno(batches.add_file(&directory)), Some(22));
+    // They would keep the mount busy.
+    drop((only_path, directory));
+    let elsewhere = File::create(cluster.root.join("disk")).unwrap();
+    assert_eq!(errno(batches.add_file(&elsewhere)), Some(18));
+    assert_eq!(errno(batches.add_memory(&elsewhere)), Some(95));
+    let only_read = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&memory));
+    let only_read = File::open(only_read).unwrap();
+    assert_eq!(errno(batches.add_memory(&only_read)), Some(13));
+
+    let reader = batches.add_file(&File::open(&path).unwrap()).unwrap();
+    let file = File::options().write(true).open(&path).unwrap();
+    let writer = batches.add_file(&file).unwrap();
+    drop(file);
+    let transfer = |file, memory, at, len| Transfer {
+        file,
+        memory,
+        at,
+        offset: 0,
+        len,
+    };
+    let each = [
+        transfer(reader, shared, 0, 6),
+        transfer(writer, shared, 0, 6),
+        transfer(reader, 99, 0, 6),
+        transfer(99, shared, 0, 6),
+        transfer(reader, shared, 1 << 20, 1),
+        transfer(reader, shared, u64::MAX, 2),
+    ];
+    batches.read(1, &each).unwrap();
+    let expected = [Ok(6), Err(13), Err(9), Err(9), Err(14), Err(14)];
+    assert_eq!(finish(&mut batches), expected);
+    batches.write(2, &each).unwrap();
+    let expected = [Err(13), Ok(6), Err(9), Err(9), Err(14), Err(14)];
+    assert_eq!(finish(&mut batches), expected);
+    batches
+        .read(3, &[transfer(reader, shared, 0, 1 << 40)])
+        .unwrap();
+    assert_eq!(finish(&mut batches), [Err(90)]);
+    let too_many = vec![each[0]; MAX_BATCH + 1];
+    assert_eq!(errno(batches.read(4, &too_many)), Some(90));
+
+    // This one never looks at its answers. It holds up only itself.
+    let mut deaf = Batches::connect(&socket).unwrap();
+    let shared = deaf.add_memory(&memory).unwrap();
+    let file = deaf.add_file(&File::open(&path).unwrap()).unwrap();
+    for tag in 0..100 {
+        let batch = vec![transfer(file, shared, 0, 6); MAX_BATCH];
+        deaf.read(tag, &batch).unwrap();
+    }
+    batches.read(5, &each[..1]).unwrap();
+    assert_eq!(finish(&mut batches), [Ok(6)]);
+    // The name is taken while someone listens there.
+    let other = cluster.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let entered = cluster.runtime.enter();
+    assert!(Mount::new((cluster.client)(), &other, options).is_err());
+    drop(entered);
+    cluster.unmount(mount);
+}
+
+#[test]
+fn random_batches_match_a_local_file() {
+    let Some(cluster) = Cluster::new("random-batches") else {
+        return;
+    };
+    let (socket, options) = with_socket(&cluster);
+    let mount = cluster.mount("m", options);
+    let work = |seed: u64| {
+        let mut rng = Rng(seed);
+        let path = mount.path().join(seed.to_string());
+        let file = File::create_new(&path).unwrap();
+        drop(file);
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        let mut batches = Batches::connect(&socket).unwrap();
+        let memory = Batches::memory(4 << 20).unwrap();
+        let shared = batches.add_memory(&memory).unwrap();
+        let id = batches.add_file(&file).unwrap();
+        let mut model = Vec::new();
+        for round in 0..60 {
+            // No two of a batch overlap, because their order is open.
+            let count = 1 + rng.below(8);
+            let mut transfers = Vec::new();
+            for n in 0..count {
+                transfers.push(Transfer {
+                    file: id,
+                    memory: shared,
+                    at: n * 40_000 + rng.below(1000),
+                    offset: n * 40_000 + rng.below(20_000),
+                    len: rng.below(20_000),
+                });
+            }
+            match rng.below(3) {
+                0 => {
+                    for transfer in &transfers {
+                        let data = pattern(transfer.len as usize, rng.below(1 << 40) + 1);
+                        memory.write_all_at(&data, transfer.at).unwrap();
+                        let end = (transfer.offset + transfer.len) as usize;
+                        if !data.is_empty() {
+                            model.resize(model.len().max(end), 0);
+                            model[transfer.offset as usize..end].copy_from_slice(&data);
+                        }
+                    }
+                    batches.write(round, &transfers).unwrap();
+                    let lengths: Vec<_> = transfers.iter().map(|t| Ok(t.len)).collect();
+                    assert_eq!(finish(&mut batches), lengths, "seed {seed}");
+                }
+                1 => {
+                    batches.read(round, &transfers).unwrap();
+                    for (transfer, len) in transfers.iter().zip(finish(&mut batches)) {
+                        let mut found = vec![0; len.unwrap() as usize];
+                        memory.read_exact_at(&mut found, transfer.at).unwrap();
+                        let start = model.len().min(transfer.offset as usize);
+                        let end = model.len().min((transfer.offset + transfer.len) as usize);
+                        assert!(found == model[start..end], "seed {seed}, round {round}");
+                    }
+                }
+                _ => assert!(
+                    fs::read(&path).unwrap() == model,
+                    "seed {seed}, round {round}"
+                ),
+            }
+        }
+        drop(batches);
+        assert!(fs::read(&path).unwrap() == model, "seed {seed}");
+    };
+    std::thread::scope(|scope| {
+        for seed in 1..=8 {
+            let work = &work;
+            scope.spawn(move || work(seed));
+        }
+    });
     cluster.unmount(mount);
 }

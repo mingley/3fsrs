@@ -97,14 +97,19 @@ KVCache Client ---(chunk write/read, bypasses POSIX Meta)---> Storage CRAQ / EC 
                                                      fragment resync)      EVICT LRU/TTL)
 ```
 
-### 3.4 USRBIO ring-buffer I/O (Linux high-throughput client)
+### 3.4 Batched I/O from other programs (Linux, in place of USRBIO)
 
 ```text
-Application process                      3fsrs FUSE/USRBIO daemon
-  [Registered shm IOV]  <-- zero-copy --> [Direct StorageClient RDMA/TCP buf]
-  [Submission Ring (IoSqe -> IoArgs)] --> [IoRing poller / doorbell]
-  [Completion Ring (IoCqe)]           <-- [Batch storage completion]
+Application process                      3fsrs mount
+  [Batch of reads or writes]  -- socket --> [Reads grouped by chain]
+  [Memory file of the program] <- pread/pwrite -> [Data from or to storage]
+  [Results of the batch]     <-- socket --  [Batch completion]
 ```
+
+Rings in shared memory would need `unsafe` code, and a mapped buffer lets a
+program crash the mount by shrinking it. With batches, two system calls per
+batch cost little. See [the file client](FILE_CLIENT.md#batches-from-other-programs)
+for the format and measurements.
 
 ## 4. Key Rust engineering decisions
 

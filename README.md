@@ -56,7 +56,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | `threefs-meta` | Stateless POSIX metadata over transactional KV: inodes, dentries, layouts, sessions, lazy EOF |
 | `threefs-ec` | Pure-Rust Reed-Solomon (`k+m`) erasure coding and background CR-to-EC conversion/resync worker |
 | `threefs-gc` | [Garbage collection](docs/GARBAGE_COLLECTION.md): cache eviction with LRU/TTL and hotspot stats, orphaned file chunks, BlobKV compaction schedule |
-| `threefs-client` | Async FS client, KVCache chunk-direct SDK, BlobKV client, USRBIO ring buffer, and FUSE boundary |
+| `threefs-client` | Async FS client, KVCache chunk-direct SDK, BlobKV client, FUSE mount, and batched I/O for other programs |
 | `threefs-cli` | Local `threefs` binary for chunk operations, replicated storage, management and subsystem status |
 
 ## Local setup

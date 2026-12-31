@@ -116,10 +116,16 @@ where
 
     /// Drop the pages and attributes of a file.
     async fn renew_inode(&self, inode: InodeId) {
+        self.renew_range(inode, 0, 0).await;
+    }
+
+    /// Drop the attributes of a file and some of its pages. No length means
+    /// all pages from there on.
+    pub(super) async fn renew_range(&self, inode: InodeId, start: u64, len: u64) {
         let mut body = BytesMut::with_capacity(24);
         body.put_u64_ne(node_id(inode));
-        body.put_i64_ne(0);
-        body.put_i64_ne(0);
+        body.put_i64_ne(start as i64);
+        body.put_i64_ne(len as i64);
         self.renew(wire::NOTIFY_INVAL_INODE, body).await;
     }
 

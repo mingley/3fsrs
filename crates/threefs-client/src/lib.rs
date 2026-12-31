@@ -4,7 +4,8 @@
 //! - [`BlobKvClient`]: packed key-value store with last-write-wins updates.
 //! - [`FsClient`]: files and directories, on any metadata service.
 //! - `fuse`: a mounted file system for Linux, behind the feature of that name.
-//! - USRBIO: not implemented yet.
+//! - `fuse::Batches`: many reads or writes of a mount in one message, through
+//!   shared memory. Takes the place of USRBIO.
 //!
 //! They run on any [`ChunkStore`], files on any [`FileStore`].
 

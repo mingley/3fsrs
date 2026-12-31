@@ -27,7 +27,7 @@ threefs-storage.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "fs", "mount", "process"], optional = true }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "mount", "net", "process"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

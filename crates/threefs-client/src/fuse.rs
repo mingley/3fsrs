@@ -13,6 +13,7 @@
 mod blobs;
 mod extras;
 mod ops;
+mod socket;
 mod wire;
 
 use std::ffi::CString;
@@ -30,11 +31,13 @@ use rustix::io::Errno;
 use rustix::mount::{MountFlags, UnmountFlags};
 use threefs_core::Result;
 use threefs_proto::services::MetaService;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::FsClient;
 use crate::store::FileStore;
 use ops::Filesystem;
+use socket::Listener;
+pub use socket::{Batches, Completion, MAX_BATCH, MAX_BATCH_BYTES, Transfer};
 use wire::{Request, WRITE_OVERHEAD};
 
 /// Largest read or write in one request. The kernel's own limit.
@@ -62,6 +65,8 @@ pub struct MountOptions {
     pub readahead: u64,
     /// Threads that read requests from the kernel.
     pub threads: usize,
+    /// Where to listen for programs that use [`Batches`].
+    pub socket: Option<PathBuf>,
 }
 
 impl Default for MountOptions {
@@ -75,6 +80,7 @@ impl Default for MountOptions {
             direct_io: false,
             readahead: 4 << 20,
             threads: 4,
+            socket: None,
         }
     }
 }
@@ -87,6 +93,9 @@ pub struct Mount {
     readers: Vec<JoinHandle<io::Result<()>>>,
     /// Yields `None` once all requests are done.
     pending: mpsc::Receiver<()>,
+    /// Ends the service for batches, also when it is dropped.
+    stop: watch::Sender<bool>,
+    batches: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Mount {
@@ -99,6 +108,7 @@ impl Mount {
         S: FileStore + 'static,
     {
         let path = path.canonicalize()?;
+        let listener = options.socket.as_deref().map(Listener::bind).transpose()?;
         let device = File::options().read(true).write(true).open("/dev/fuse")?;
         let mut data = format!(
             "fd={},rootmode=40000,user_id={},group_id={},default_permissions",
@@ -122,11 +132,17 @@ impl Mount {
             mounted: true,
             readers: Vec::new(),
             pending,
+            stop: watch::Sender::new(false),
+            batches: None,
         };
         let device = Arc::new(device);
         greet(&device)?;
         let threads = options.threads.max(1);
-        set_readahead(&mount.path, options.readahead);
+        let number = device_number(&mount.path);
+        if let Some((major, minor)) = number {
+            let setting = format!("/sys/class/bdi/{major}:{minor}/read_ahead_kb");
+            let _ = std::fs::write(setting, (options.readahead / 1024).to_string());
+        }
         let filesystem = Arc::new(Filesystem::new(
             fs,
             options,
@@ -141,6 +157,13 @@ impl Mount {
                 .name(format!("fuse-{n}"))
                 .spawn(move || receive(&device, &filesystem, &runtime, &sender))?;
             mount.readers.push(reader);
+        }
+        if let Some(listener) = listener {
+            let (major, minor) =
+                number.ok_or_else(|| io::Error::other("the mount has no device number"))?;
+            let number = rustix::fs::makedev(major, minor);
+            let service = listener.serve(filesystem, number, mount.stop.subscribe());
+            mount.batches = Some(tokio::spawn(service));
         }
         Ok(mount)
     }
@@ -157,6 +180,10 @@ impl Mount {
         self.mounted = false;
         for reader in self.readers.drain(..) {
             reader.join().expect("a FUSE reader panicked")?;
+        }
+        self.stop.send_replace(true);
+        if let Some(batches) = self.batches.take() {
+            batches.await.expect("the service for batches panicked");
         }
         Ok(())
     }
@@ -186,19 +213,18 @@ impl Drop for Mount {
 }
 
 /// Does not touch the mounted directory, which nobody serves yet.
-fn set_readahead(path: &Path, bytes: u64) {
-    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+fn device_number(path: &Path) -> Option<(u32, u32)> {
+    let table = std::fs::read("/proc/self/mountinfo").ok()?;
     // The last mount on a directory hides the others.
-    let device = table.split(|&byte| byte == b'\n').rev().find_map(|line| {
+    table.split(|&byte| byte == b'\n').rev().find_map(|line| {
         let mut fields = line.split(|&byte| byte == b' ').skip(2);
         let device = fields.next()?;
-        let found = unescape(fields.nth(1)?) == path.as_os_str().as_bytes();
-        found.then(|| String::from_utf8_lossy(device).into_owned())
-    });
-    if let Some(device) = device {
-        let setting = format!("/sys/class/bdi/{device}/read_ahead_kb");
-        let _ = std::fs::write(setting, (bytes / 1024).to_string());
-    }
+        if unescape(fields.nth(1)?) != path.as_os_str().as_bytes() {
+            return None;
+        }
+        let (major, minor) = std::str::from_utf8(device).ok()?.split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    })
 }
 
 /// The kernel writes blanks and backslashes as three octal digits.

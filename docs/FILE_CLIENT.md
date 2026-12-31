@@ -122,7 +122,8 @@ Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
 `kill -9` of the process and a new mount.
 
 Not implemented: mounting without root, `O_TMPFILE`, locks between mounts, the
-trash, and USRBIO. `flock` and `fcntl` locks work within one mount.
+trash, and the C interface of USRBIO. For that there are [batches from other
+programs](#batches-from-other-programs). `flock` and `fcntl` locks work within one mount.
 
 ### Commands and attributes of the reference
 
@@ -258,6 +259,115 @@ without that change, in alternating runs of the same load:
 The other rows did not change beyond their noise. All data was in the page cache
 of the servers. Reads from the disk itself were not measured. A small write replaces the
 whole chunk on every replica.
+
+## Batches from other programs
+
+Every read through a mount costs its program a system call and the kernel a round
+trip to the mount. DeepSeek avoids that with USRBIO: a program shares rings and
+buffers with the FUSE process. Here a program sends whole batches over a local
+socket, and the data goes through memory that it shares. `threefs fuse DIR
+MOUNTPOINT --socket=PATH` turns that on. It is off by default.
+
+| | DeepSeek's USRBIO | Here |
+| --- | --- | --- |
+| Requests | Rings in shared memory, with a semaphore | One message per batch, one system call each way |
+| Access to the program's memory | Mapped into the FUSE process | Copied with `pread` and `pwrite` |
+| When a program dies | Found by looking for its process ID | The socket closes |
+| Data from storage | RDMA straight into the buffer | One more copy |
+| Client library | C, C++ and Python | None needed. `fuse::Batches` for Rust |
+
+Their C interface is not offered, so programs that call it need a change. RDMA
+would favour their design for large reads. Neither was compared.
+
+Rules:
+
+- Anyone may connect. A program passes a descriptor of an open file, and can then
+  read or write as far as that descriptor is open for it. Opening checked the
+  permissions, later changes to them do not matter.
+- The file has to belong to this mount and be an ordinary one. Files in a
+  directory of blobs are refused with `EOPNOTSUPP`.
+- Memory is a file from `memfd_create`, open for reading and writing, without huge
+  pages.
+- Writes are durable when their batch completes. The writes of a batch happen in
+  any order. Readers in the same mount see them at once. Others see the new length
+  after a sync, after the file is removed from the connection, or when the
+  connection closes.
+- A batch has up to 4,096 entries and 64 MiB. Each connection can have 256 MiB
+  under way. Then its next message waits.
+- The result of a batch comes when all of it is done. Use several batches to see
+  the first results sooner.
+
+### Format
+
+The socket is of type `SOCK_SEQPACKET`. All numbers are in the byte order of the
+machine. A request has 16 bytes, and 32 more for each entry of a batch:
+
+| Request | Fields |
+| --- | --- |
+| Header | `u32` operation, `u32` value, `u64` tag |
+| Entry | `u32` file, `u32` memory, `u64` place in the memory, `u64` place in the file, `u64` length |
+
+| Operation | Value | Result |
+| --- | --- | --- |
+| 1 add a file, 3 add memory | 0, with the descriptor attached | Its number for this connection |
+| 2 remove a file, 4 remove memory | Its number | 0 |
+| 5 read, 6 write | Number of entries | The bytes moved, for each entry |
+| 7 sync a file | Its number | 0 |
+
+An answer is the `u64` tag, a `u64` count and that many `i64` results. Negative
+ones are error numbers. A read that ends at the end of the file is short. Batches
+complete in any order. A malformed request ends the connection.
+
+```python
+import mmap, os, socket, struct, sys
+
+service, path = sys.argv[1:]
+link = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+link.connect(service)
+
+def call(operation, value, entries=b"", pass_on=()):
+    request = struct.pack("=IIQ", operation, value, 1) + entries
+    socket.send_fds(link, [request], pass_on)
+    answer = link.recv(1 << 16)
+    results = [result for (result,) in struct.iter_unpack("=q", answer[16:])]
+    for result in results:
+        if result < 0:
+            raise OSError(-result, os.strerror(-result))
+    return results
+
+shared = os.memfd_create("buffer")
+os.ftruncate(shared, 1 << 20)
+buffer = mmap.mmap(shared, 1 << 20)
+[memory] = call(3, 0, pass_on=[shared])
+with open(path, "rb") as opened:
+    [file] = call(1, 0, pass_on=[opened.fileno()])
+
+# The first bytes of 256 blocks of 4 KiB.
+places = [(file, memory, n * 4096, n * 4096, 4096) for n in range(256)]
+lengths = call(5, len(places), b"".join(struct.pack("=IIQQQ", *place) for place in places))
+print([buffer[n * 4096] for n in range(256) if lengths[n]])
+```
+
+### Speed
+
+`cargo run --release -p threefs-client --features fuse --example socket_load --
+SOCKET DIR` reads 4 KiB blocks from anywhere in 16 files. Cluster, mount and load
+shared 4 vCPUs, and all data was in the page cache of the servers. Medians of
+three runs of 1.5 seconds:
+
+| Threads | Batches under way, each | Reads per batch | Reads |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | 7,250/s |
+| 1 | 1 | 16 | 36,862/s |
+| 1 | 16 | 1 | 42,178/s |
+| 1 | 16 | 16 | 170,699/s |
+| 1 | 1 | 256 | 124,486/s |
+| 1 | 4 | 1024 | 259,784/s |
+| 2 | 8 | 256 | 284,417/s |
+| 4 | 4 | 256 | 304,203/s |
+| 16, with `O_DIRECT` on the mount | | | 41,467/s |
+
+A single read gains nothing. The socket pays off from 16 reads at a time.
 
 ## Directories of blobs in a mount
 

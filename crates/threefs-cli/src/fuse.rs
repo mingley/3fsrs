@@ -38,7 +38,8 @@ directory is unmounted, or until it receives SIGINT or SIGTERM. Needs root.
   --read-only        Refuse all changes
   --direct-io        Do not use the page cache
   --private          Only the mounting user can see the files
-  --timeout=SECONDS  How long names and attributes are cached (default 1)";
+  --timeout=SECONDS  How long names and attributes are cached (default 1)
+  --socket=PATH      Take batches of reads and writes from local programs here";
 
     /// Free the data of removed files this often.
     const COLLECT: Duration = Duration::from_secs(60);
@@ -50,6 +51,9 @@ directory is unmounted, or until it receives SIGINT or SIGTERM. Needs root.
                 "--read-only" => parsed.read_only = true,
                 "--direct-io" => parsed.direct_io = true,
                 "--private" => parsed.allow_other = false,
+                other if other.starts_with("--socket=") => {
+                    parsed.socket = other.strip_prefix("--socket=").map(Into::into);
+                }
                 other => {
                     let seconds = other
                         .strip_prefix("--timeout=")

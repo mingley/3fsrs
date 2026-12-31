@@ -572,6 +572,14 @@ where
         closed.map_err(errno)
     }
 
+    /// Undo [`Self::open`].
+    pub(super) async fn release_handle(&self, handle: u64) -> Answer<()> {
+        match self.take(handle) {
+            Some(Handle::File(file)) => self.release(&file).await,
+            _ => Err(Errno::BADF),
+        }
+    }
+
     /// The kernel released every handle before, unless the mount was forced
     /// off. The client's background work settles what fails here.
     async fn close_all(&self) {
