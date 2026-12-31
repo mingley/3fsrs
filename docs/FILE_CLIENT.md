@@ -117,8 +117,7 @@ Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
 
 Not implemented: mounting without root, extended attributes, `fallocate`,
 `O_TMPFILE`, locks between mounts, the trash and ioctl interface of the
-reference, and USRBIO. Locks work within one mount. A file that is open for
-reading only loses its data five minutes after its last name is gone.
+reference, and USRBIO. Locks work within one mount.
 
 ## Speed
 

@@ -103,7 +103,9 @@ impl<K: TransactionalKv, S: FileStorage> MetaService for MetaStore<K, S> {
     }
 
     async fn keep_alive(&self, request: KeepAlive) -> Result<Lease> {
-        transact!(self, write, |txn| self.keep_alive_in(&mut txn, &request))
+        let lease = transact!(self, write, |txn| self.keep_alive_in(&mut txn, &request))?;
+        self.note_opened(&request.opened);
+        Ok(lease)
     }
 
     async fn prune_sessions(&self, request: PruneSessions) -> Result<MetaDone> {

@@ -5,10 +5,12 @@
 //! or were cancelled may have reached storage in part. The next sync then
 //! takes the length from storage, so that no hidden data stays behind the end.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Mutex;
 
 use bytes::Bytes;
-use threefs_core::{Result, StatusCode, ThreeFsError, UserInfo};
+use threefs_core::{InodeId, Result, StatusCode, ThreeFsError, UserInfo};
 use threefs_proto::services::{
     Access, CloseFile, Inode, MetaService, OpenFile, PathAt, SessionRef, SyncFile, VersionedLength,
 };
@@ -144,6 +146,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
                 return Err(error);
             }
         };
+        fs.count(inode.id);
         Ok(Self {
             fs,
             user,
@@ -451,6 +454,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
 impl<M: MetaService + Send, S: FileStore> Drop for File<M, S> {
     fn drop(&mut self) {
         let state = self.state.get_mut().expect("file lock");
+        self.fs.uncount(state.inode.id);
         if !state.closed {
             self.fs.abandon(&state.inode, self.session);
         }
@@ -458,6 +462,24 @@ impl<M: MetaService + Send, S: FileStore> Drop for File<M, S> {
 }
 
 impl<M, S> FsClient<M, S> {
+    /// Report this file as open from the next [`FsClient::maintain`] on.
+    fn count(&self, inode: InodeId) {
+        *self.opened().entry(inode).or_default() += 1;
+    }
+
+    fn uncount(&self, inode: InodeId) {
+        if let Entry::Occupied(mut count) = self.opened().entry(inode) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+
+    fn opened(&self) -> std::sync::MutexGuard<'_, HashMap<InodeId, usize>> {
+        self.0.opened.lock().expect("opened lock")
+    }
+
     /// Let [`FsClient::maintain`] end a session. The service then takes the
     /// length from storage, which covers every write of this session.
     fn abandon(&self, inode: &Inode, session: Option<u128>) {

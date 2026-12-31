@@ -42,6 +42,20 @@ A batch in the log carries its own offset, the store's identity and a CRC. A
 torn last batch is dropped at open. Damage before it is an error, never a
 silent loss.
 
+## Files that are deleted while open
+
+A client reports the files that it has open along with its lease on write
+sessions, three times per removal delay. After its last name is gone, a file
+keeps its data until no client has reported it for one removal delay. Without
+readers, that is one delay after the deletion. The reports live only in the
+memory of the primary, which also removes the data. A new primary waits one full
+delay for reports before it removes any file. A client that cannot reach the
+primary for a whole delay loses this protection, and so does everyone with
+`--removal-delay 0`.
+
+DeepSeek's service keeps these reports in a separate one, the meta cache
+directory. Here the server that needs them has them.
+
 ## Replication
 
 One replica is the primary. It runs every transaction, and sends its log to the
@@ -274,7 +288,6 @@ real network changes the numbers.
   failures stops this work after 30 seconds, so that sessions still expire.
   `threefs meta serve` has no storage, so the data stays there, and lengths that
   must come from storage fail with `Unavailable`.
-- The free space of a cluster is not reported.
 - The server trusts the identity in each request.
-- Read sessions, blob directories, layout migration and the meta cache directory
-  are not implemented.
+- Blob directories, layout migration and the meta cache directory are not
+  implemented.

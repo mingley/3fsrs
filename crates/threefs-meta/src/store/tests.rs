@@ -791,6 +791,43 @@ async fn removed_files_live_until_the_last_writer_closes() {
     assert_eq!((f.disk.count(), f.keys().await), (0, 0));
 }
 
+fn alive(client: u128, opened: Vec<InodeId>) -> KeepAlive {
+    let client = ClientId(client);
+    KeepAlive { client, opened }
+}
+
+#[tokio::test]
+async fn removed_files_live_while_a_reader_reports_them() {
+    let f = fixture().await;
+    let file = f.touch("/f").await.id;
+    f.disk.write(file, 10);
+    f.remove("/f", RemoveKind::File).await.unwrap();
+    for _ in 0..5 {
+        f.clock.sleep(200);
+        let lease = f.store.keep_alive(alive(2, vec![file])).await.unwrap();
+        assert_eq!(lease.opened_micros, 300_000_000);
+        // Another client without the file does not end the protection.
+        f.store.keep_alive(alive(3, vec![])).await.unwrap();
+        assert_eq!(f.collect().await.inodes, 0);
+    }
+    // A new server does not know who reads, and waits for reports.
+    f.clock.sleep(400);
+    f.store.await_reports();
+    assert_eq!(f.collect().await.in_use, 1);
+    f.clock.sleep(200);
+    f.store.keep_alive(alive(2, vec![file])).await.unwrap();
+    f.clock.sleep(200);
+    assert_eq!(f.collect().await.in_use, 1);
+    assert_eq!(f.disk.count(), 1);
+    f.clock.sleep(200);
+    assert_eq!(f.collect().await.inodes, 1);
+    assert_eq!(f.disk.count(), 0);
+
+    let many = vec![file; MAX_OPENED + 1];
+    let refused = f.store.keep_alive(alive(2, many)).await;
+    fails(refused, StatusCode::InvalidArgument);
+}
+
 #[tokio::test]
 async fn recursive_removal_leaves_nothing_behind() {
     let f = fixture().await;
@@ -910,8 +947,7 @@ async fn sessions_of_silent_clients_end_with_the_right_length() {
     }
     for _ in 0..3 {
         f.clock.sleep(600);
-        let client = ClientId(2);
-        let lease = f.store.keep_alive(KeepAlive { client }).await.unwrap();
+        let lease = f.store.keep_alive(alive(2, vec![])).await.unwrap();
         assert_eq!(lease.timeout_micros, 900_000_000);
         let prune = PruneSessions {
             client: ClientId(3),

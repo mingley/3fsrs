@@ -369,7 +369,7 @@ fn expired_sessions_are_opened_again() {
         // With a lease, the same time passes without harm.
         let file = fs.open(&root(), at("f"), RW).await.unwrap();
         for _ in 0..4 {
-            assert_eq!(fs.maintain().await.unwrap(), Duration::from_secs(300));
+            assert_eq!(fs.maintain().await.unwrap(), Duration::from_secs(100));
             cluster.later(600_000_000);
             assert_eq!(cluster.meta.store.collect().await.unwrap().sessions, 0);
         }
@@ -392,6 +392,36 @@ fn dropped_files_are_settled_in_the_background() {
         fs.remove(&root(), at("f"), RemoveKind::File).await.unwrap();
         cluster.later(HOUR);
         cluster.meta.store.collect().await.unwrap();
+        cluster.meta.store.collect().await.unwrap();
+        assert_eq!(cluster.data.live(), 0);
+    });
+}
+
+#[test]
+fn an_open_file_outlives_its_name() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let fs = cluster.client();
+        let writer = fs.open(&root(), at("f"), RW.create(0o600)).await.unwrap();
+        writer.write_at(0, pattern(3500, 1)).await.unwrap();
+        writer.close().await.unwrap();
+        drop(writer);
+        let read = OpenOptions::new(Access::Read);
+        let first = fs.open(&root(), at("f"), read.clone()).await.unwrap();
+        let second = fs.open(&root(), at("f"), read).await.unwrap();
+        fs.remove(&root(), at("f"), RemoveKind::File).await.unwrap();
+        drop(first);
+        let mut waited = 0;
+        while waited < HOUR {
+            let pause = fs.maintain().await.unwrap().as_micros() as i64;
+            cluster.later(pause);
+            waited += pause;
+            cluster.meta.store.collect().await.unwrap();
+        }
+        assert_eq!(second.read_at(0, 4000).await.unwrap(), pattern(3500, 1));
+        drop(second);
+        fs.maintain().await.unwrap();
+        cluster.later(HOUR);
         cluster.meta.store.collect().await.unwrap();
         assert_eq!(cluster.data.live(), 0);
     });

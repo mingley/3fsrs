@@ -11,6 +11,7 @@ mod file;
 mod remote;
 mod storage;
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, Weak};
@@ -20,10 +21,10 @@ use bytes::Bytes;
 use threefs_core::{ClientId, InodeId, Result, StatusCode, ThreeFsError, UserInfo};
 use threefs_proto::services::{
     Access, Caller, CreateFile, DirectoryPage, FilesystemStats, Inode, InodeData, KeepAlive,
-    Layout, ListDirectory, LockAction, LockDirectory, MakeDirectory, MakeLink, MakeSpecial,
-    MakeSymlink, MetaService, OpenFile, PathAt, PruneSessions, RealPath, RemoveEntry, RemoveKind,
-    RenameEntry, RenameKind, SessionRef, SetAttributes, SpecialKind, StatFilesystem, StatInodes,
-    StatPath,
+    Layout, ListDirectory, LockAction, LockDirectory, MAX_OPENED, MakeDirectory, MakeLink,
+    MakeSpecial, MakeSymlink, MetaService, OpenFile, PathAt, PruneSessions, RealPath, RemoveEntry,
+    RemoveKind, RenameEntry, RenameKind, SessionRef, SetAttributes, SpecialKind, StatFilesystem,
+    StatInodes, StatPath,
 };
 
 pub use data::{ChainTables, FileData, ReadOutcome};
@@ -59,6 +60,9 @@ fn is_transient(error: &ThreeFsError) -> bool {
         StatusCode::Unavailable | StatusCode::TimedOut | StatusCode::TransactionConflict
     )
 }
+
+/// Between two rounds of background work.
+const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
 
 struct Retry {
     end: Instant,
@@ -160,6 +164,8 @@ struct Shared<M, S> {
     client: ClientId,
     /// Sessions of files that were dropped without a successful close.
     orphans: Mutex<Vec<SessionRef>>,
+    /// Number of [`File`]s per inode.
+    opened: Mutex<HashMap<InodeId, usize>>,
 }
 
 /// Clones share one client identity.
@@ -216,14 +222,26 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
             config,
             client: ClientId(random()),
             orphans: Mutex::default(),
+            opened: Mutex::default(),
         }))
     }
 
-    /// Extend the lease on all write sessions, and end those of files that
-    /// were dropped without a close. Returns when to call this again.
+    /// Extend the lease on all write sessions and on the data of open files,
+    /// and end the sessions of files that were dropped without a close. Returns when to call this again.
     pub async fn maintain(&self) -> Result<Duration> {
         let client = self.0.client;
-        let lease = call!(self, keep_alive, KeepAlive { client })?;
+        let mut opened: Vec<_> = {
+            let opened = self.0.opened.lock().expect("opened lock");
+            opened.keys().copied().collect()
+        };
+        let lease = loop {
+            let rest = opened.split_off(opened.len().min(MAX_OPENED));
+            let lease = call!(self, keep_alive, KeepAlive { client, opened })?;
+            if rest.is_empty() {
+                break lease;
+            }
+            opened = rest;
+        };
         let orphans = self.0.orphans.lock().expect("orphan lock").clone();
         for sessions in orphans.chunks(PRUNE_BATCH) {
             let request = PruneSessions {
@@ -234,7 +252,11 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
             let mut left = self.0.orphans.lock().expect("orphan lock");
             left.retain(|session| !sessions.contains(session));
         }
-        Ok(Duration::from_micros(lease.timeout_micros / 3))
+        let shorter = match lease.opened_micros {
+            0 => lease.timeout_micros,
+            opened => opened.min(lease.timeout_micros),
+        };
+        Ok(Duration::from_micros(shorter / 3).max(SHORTEST_PAUSE))
     }
 
     #[must_use]

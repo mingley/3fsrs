@@ -9,6 +9,7 @@
 //! other, as in a local file system. A concurrent rename of a distant ancestor
 //! therefore may or may not affect an operation.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,8 +115,8 @@ impl FileStorage for NoStorage {
 
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
-    /// Time between losing the last name and losing the data. Readers that
-    /// have the file open can go on for this long.
+    /// Time between losing the last name and losing the data. A client has to
+    /// report the files it has open more often than this, to keep them longer.
     pub removal_delay: Duration,
     /// A client that has not called `KeepAlive` for this long loses its write
     /// sessions.
@@ -157,6 +158,17 @@ struct Shared<K, S> {
     next_chain: AtomicU32,
     conflicts: AtomicU64,
     garbage_slot: AtomicU8,
+    opened: Mutex<Opened>,
+}
+
+/// Files that clients reported as open. Only the server that removes data needs
+/// this. After a change of the server, clients report again.
+#[derive(Default)]
+struct Opened {
+    /// The end of each report's validity.
+    files: HashMap<InodeId, i64>,
+    /// Until then, some clients may not have reported here yet.
+    unknown_until: i64,
 }
 
 /// Clones share everything.
@@ -233,6 +245,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             next_chain: AtomicU32::new(now as u32),
             conflicts: AtomicU64::new(0),
             garbage_slot: AtomicU8::new(0),
+            opened: Mutex::default(),
         }));
         transact!(store, write, |txn| store.format(&mut txn, &layout, now))?;
         Ok(store)

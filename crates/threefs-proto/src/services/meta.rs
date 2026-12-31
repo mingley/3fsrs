@@ -596,9 +596,20 @@ message! { LockDirectory { caller: Caller, inode: InodeId, action: LockAction } 
 message! {
     /// Extend the lease on all write sessions of this client. Sessions of a
     /// client that stops calling are closed after the server's timeout.
-    KeepAlive { client: ClientId }
+    ///
+    /// `opened` lists files that the client has open, whatever the mode. They
+    /// keep their data for a while after losing the last name. Files beyond
+    /// [`MAX_OPENED`] go into further calls.
+    KeepAlive { client: ClientId, opened: Vec<InodeId> }
 }
-message! { Lease { timeout_micros: u64 } }
+message! {
+    /// Write sessions last for `timeout_micros` after a call, and the data of
+    /// opened files for `opened_micros`. A client has to call well before the
+    /// shorter one ends. Zero means that opened files are not protected.
+    Lease { timeout_micros: u64, opened_micros: u64 }
+}
+/// Most files in one [`KeepAlive`].
+pub const MAX_OPENED: usize = 1 << 16;
 message! {
     /// End sessions whose `CloseFile` never arrived. The length is settled from
     /// storage before each session disappears.

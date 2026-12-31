@@ -37,6 +37,7 @@ async fn maintain<K: TransactionalKv, S: FileStorage>(
     interval: Duration,
     report: &Report,
 ) {
+    store.await_reports();
     let mut ticks = tokio::time::interval(interval.max(Duration::from_millis(1)));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {

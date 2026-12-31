@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 
 use threefs_core::ClientId;
 use threefs_proto::services::{
-    DirectoryEntry, EntryKind, KeepAlive, Lease, PruneSessions, SessionRef,
+    DirectoryEntry, EntryKind, KeepAlive, Lease, MAX_OPENED, PruneSessions, SessionRef,
 };
 
 use super::file::{Session, has_writer};
@@ -33,7 +33,7 @@ pub struct Collected {
     /// Files whose chunks and inode are gone, and other inodes without links.
     pub inodes: u64,
     pub directories: u64,
-    /// Unlinked files that a writer still has open.
+    /// Unlinked files that a client may still have open.
     pub in_use: u64,
     pub sessions: u64,
     pub requests: u64,
@@ -86,6 +86,9 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             self.collect_requests(slot, &mut done).await?;
         }
         self.collect_sessions(&mut done).await?;
+        let now = self.now();
+        let forget = |opened: &mut Opened| opened.files.retain(|_, until| *until > now);
+        forget(&mut self.0.opened.lock().expect("opened lock"));
         // Removing a directory makes its contents due, possibly in a slot
         // that was already visited.
         let start = Instant::now();
@@ -104,6 +107,21 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
                 return Ok(done);
             }
         }
+    }
+
+    /// Give clients time to report the files that they opened through an earlier
+    /// server, before [`Self::collect`] removes any data.
+    pub fn await_reports(&self) {
+        let until = self
+            .now()
+            .saturating_add(micros(self.0.options.removal_delay));
+        self.0.opened.lock().expect("opened lock").unknown_until = until;
+    }
+
+    fn may_be_open(&self, id: InodeId) -> bool {
+        let opened = self.0.opened.lock().expect("opened lock");
+        let until = opened.files.get(&id).copied().unwrap_or(i64::MIN);
+        until.max(opened.unknown_until) > self.now()
     }
 
     async fn page(&self, begin: &[u8], end: &[u8]) -> Result<Vec<crate::KeyValue>> {
@@ -159,6 +177,10 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             Some(_) if in_use => done.in_use += 1,
             Some(inode) => {
                 if inode.kind() == EntryKind::File {
+                    if self.may_be_open(id) {
+                        done.in_use += 1;
+                        return Ok(());
+                    }
                     self.0.storage.remove(&inode).await?;
                 }
                 // Nothing can open or link an inode without links any more.
@@ -355,12 +377,25 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         txn: &mut K::Transaction,
         request: &KeepAlive,
     ) -> Result<Lease> {
+        if request.opened.len() > MAX_OPENED {
+            return Err(invalid("too many opened files in one request"));
+        }
         let timeout = self.0.options.session_timeout;
         let until = self.now().saturating_add(micros(timeout));
         let until = Bytes::copy_from_slice(&keys::ordered(until));
         txn.max(&keys::lease(request.client), until)?;
         Ok(Lease {
             timeout_micros: micros(timeout) as u64,
+            opened_micros: micros(self.0.options.removal_delay) as u64,
         })
+    }
+
+    /// Only after the commit of the same request, which a server that does not
+    /// remove data cannot make.
+    pub(super) fn note_opened(&self, files: &[InodeId]) {
+        let delay = micros(self.0.options.removal_delay);
+        let until = self.now().saturating_add(delay);
+        let mut opened = self.0.opened.lock().expect("opened lock");
+        opened.files.extend(files.iter().map(|&id| (id, until)));
     }
 }
