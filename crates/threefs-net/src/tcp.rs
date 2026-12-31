@@ -1,17 +1,14 @@
 //! A persistent bi-directional TCP stream for one peer. Exactly one task
-//! writes complete frames in each direction. RPCs may finish in any order.
+//! writes complete frames in each direction, combining those already waiting.
+//! RPCs may finish in any order.
 
 use std::collections::HashMap;
-use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::{Buf, BytesMut};
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_proto::{HEADER_LEN, MAX_FRAME_LEN, MessagePacket};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use threefs_proto::MessagePacket;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -19,7 +16,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{Clock, Transport, validate_response};
 
+mod frame;
 mod mesh;
+use frame::{FrameReader, FrameWriter};
 pub use mesh::TcpMesh;
 
 const MAX_IN_FLIGHT: usize = 64;
@@ -37,57 +36,29 @@ fn expired() -> ThreeFsError {
     ThreeFsError::new(StatusCode::TimedOut, "TCP deadline elapsed")
 }
 
-/// Buffered, cancellation-safe receive. Keep partial frames across select!
-/// iterations and retain any coalesced bytes belonging to later packets.
-async fn receive(reader: &mut OwnedReadHalf, buf: &mut BytesMut) -> Result<MessagePacket> {
-    loop {
-        if buf.len() >= 4 {
-            let body = (&buf[..]).get_u32() as usize;
-            if !(HEADER_LEN - 4..=MAX_FRAME_LEN - 4).contains(&body) {
-                return Err(ThreeFsError::new(
-                    StatusCode::InvalidArgument,
-                    "invalid TCP frame length",
-                ));
-            }
-            if buf.len() >= body + 4 {
-                return MessagePacket::decode(buf.split_to(body + 4).freeze());
-            }
-        }
-        // Grow as bytes arrive. An advertised payload length alone never
-        // causes a maximum-size allocation.
-        buf.reserve(4096);
-        if reader.read_buf(buf).await? == 0 {
-            return Err(disconnected());
-        }
-    }
-}
-
-/// Preserve the separate header and cached payload even across short writes.
-async fn send(
-    writer: &mut OwnedWriteHalf,
-    (header, payload): ([u8; HEADER_LEN], &[u8]),
-) -> Result<()> {
-    let mut slices = &mut [IoSlice::new(&header), IoSlice::new(payload)][..];
-    timeout(DEFAULT_TIMEOUT, async {
-        while !slices.is_empty() {
-            let written = writer.write_vectored(slices).await?;
-            if written == 0 {
-                return Err(disconnected());
-            }
-            IoSlice::advance_slices(&mut slices, written);
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| expired())?
-}
-
 type Reply = oneshot::Sender<Result<MessagePacket>>;
 
 #[derive(Default)]
 struct Waiters {
     next: u64,
     calls: HashMap<u64, Reply>,
+}
+
+impl Waiters {
+    fn fail(&mut self, id: u64, error: ThreeFsError) {
+        if let Some(reply) = self.calls.remove(&id) {
+            let _ = reply.send(Err(error));
+        }
+    }
+
+    /// Whether to start sending a request. It has not written any bytes yet,
+    /// so it can be cancelled or expire independently of the connection.
+    fn should_send(&mut self, ticket: &Ticket, now: Instant) -> bool {
+        if now >= ticket.deadline {
+            self.fail(ticket.id, expired());
+        }
+        self.calls.contains_key(&ticket.id)
+    }
 }
 
 /// Dropping a call, including via timeout, unregisters it synchronously.
@@ -103,9 +74,14 @@ impl Drop for Registration<'_> {
     }
 }
 
+struct Ticket {
+    id: u64,
+    deadline: Instant,
+}
+
 struct Outgoing {
     packet: MessagePacket,
-    deadline: Instant,
+    ticket: Ticket,
 }
 
 struct Connection {
@@ -184,7 +160,10 @@ impl TcpTransport {
         let header = packet.header;
         connection
             .outgoing
-            .send(Outgoing { packet, deadline })
+            .send(Outgoing {
+                packet,
+                ticket: Ticket { id, deadline },
+            })
             .await
             .map_err(|_| disconnected())?;
         let mut response = reply.await.map_err(|_| disconnected())??;
@@ -247,9 +226,9 @@ async fn drive_connection(
 ) {
     let (mut reader, mut writer) = stream.into_split();
     let read = async {
-        let mut buf = BytesMut::new();
+        let mut frames = FrameReader::new();
         loop {
-            let packet = receive(&mut reader, &mut buf).await?;
+            let packet = frames.receive(&mut reader).await?;
             let id = packet.header.request_id;
             let mut state = waiters.lock().unwrap();
             if id == 0 || id > state.next {
@@ -265,25 +244,28 @@ async fn drive_connection(
         }
     };
     let write = async {
-        while let Some(Outgoing { packet, deadline }) = queue.recv().await {
-            let id = packet.header.request_id;
-            if !waiters.lock().unwrap().calls.contains_key(&id) {
-                continue;
+        let mut batch = Vec::with_capacity(MAX_IN_FLIGHT);
+        let mut frames = FrameWriter::new();
+        while queue.recv_many(&mut batch, MAX_IN_FLIGHT).await > 0 {
+            {
+                let now = Instant::now();
+                let mut state = waiters.lock().unwrap();
+                batch.retain(|request| state.should_send(&request.ticket, now));
             }
-            // An expired or invalid packet has written no bytes and can fail
-            // independently. A write error may have split a frame and is fatal.
-            let parts = if Instant::now() >= deadline {
-                Err(expired())
-            } else {
-                packet.encode_parts()
-            };
-            match parts {
-                Ok(parts) => send(&mut writer, parts).await?,
-                Err(error) => {
-                    if let Some(reply) = waiters.lock().unwrap().calls.remove(&id) {
-                        let _ = reply.send(Err(error));
-                    }
+            for Outgoing { packet, ticket } in batch.drain(..) {
+                // An invalid packet fails on its own, like an expired one.
+                match packet.encode_parts().map(|(header, _)| header) {
+                    Ok(header) => frames.push(header, packet, ticket),
+                    Err(error) => waiters.lock().unwrap().fail(ticket.id, error),
                 }
+            }
+            // A write error may have split a frame and is fatal.
+            while !frames.is_empty() {
+                frames
+                    .write(&mut writer, |ticket| {
+                        waiters.lock().unwrap().should_send(ticket, Instant::now())
+                    })
+                    .await?;
             }
         }
         Ok(())
@@ -390,18 +372,24 @@ where
 {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
-    let mut buf = BytesMut::new();
+    let mut requests = FrameReader::new();
+    let mut responses = FrameWriter::new();
     let mut jobs = JoinSet::new();
-    loop {
+    // Keep receiving while a response is blocked. Requests count against the
+    // limits until the last byte of their response was accepted.
+    let error = loop {
         tokio::select! {
             packet = async {
                 let slot = Arc::clone(&slots).acquire_owned().await.map_err(|_| disconnected())?;
-                let request = receive(&mut reader, &mut buf).await?;
+                let request = requests.receive(&mut reader).await?;
                 Ok::<_, ThreeFsError>((request, slot))
-            }, if jobs.len() < MAX_IN_FLIGHT => {
-                let (request, slot) = packet?;
+            }, if jobs.len() + responses.len() < MAX_IN_FLIGHT => {
+                let (request, slot) = match packet {
+                    Ok(packet) => packet,
+                    Err(error) => break error,
+                };
                 if request.header.is_response {
-                    return Err(ThreeFsError::new(StatusCode::InvalidArgument, "expected RPC request"));
+                    break ThreeFsError::new(StatusCode::InvalidArgument, "expected RPC request");
                 }
                 let handler = Arc::clone(&handler);
                 jobs.spawn(async move {
@@ -422,12 +410,33 @@ where
                 });
             }
             Some(job) = jobs.join_next(), if !jobs.is_empty() => {
-                let (response, _slot) = job.map_err(|_| ThreeFsError::new(StatusCode::Internal, "RPC handler aborted"))?;
-                match response.encode_parts() {
-                    Ok(parts) => send(&mut writer, parts).await?,
-                    Err(err) => send(&mut writer, response.error_response(&err).encode_parts()?).await?,
+                let mut finished = Some(job);
+                while let Some(Ok((mut response, slot))) = finished {
+                    let header = match response.encode_parts().map(|(header, _)| header) {
+                        Ok(header) => header,
+                        Err(error) => {
+                            response = response.error_response(&error);
+                            response.encode_parts()?.0
+                        }
+                    };
+                    responses.push(header, response, slot);
+                    finished = jobs.try_join_next();
+                }
+                if finished.is_some() {
+                    break ThreeFsError::new(StatusCode::Internal, "RPC handler aborted");
                 }
             }
+            result = responses.write(&mut writer, |_| true), if !responses.is_empty() => result?,
         }
-    }
+    };
+    // Responses that already finished do not depend on the failed direction.
+    drop(jobs);
+    let _ = timeout(DEFAULT_TIMEOUT, async {
+        while !responses.is_empty() {
+            responses.write(&mut writer, |_| true).await?;
+        }
+        Ok::<_, ThreeFsError>(())
+    })
+    .await;
+    Err(error)
 }

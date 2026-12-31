@@ -1,12 +1,16 @@
 //! Closed-loop echo microbenchmark. Times are wall time, including scheduling,
 //! serialization, CRCs and readback checks. Simulated delays consume virtual
 //! time, so simulator rates measure test throughput, not network capacity.
+//!
+//! By default everything shares one thread, like a deterministic test. Pass a
+//! number of runtime threads to measure sockets only, with the client and the
+//! server scheduled across threads and calls spread over several connections.
 
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{SimNetwork, TcpServer, TcpTransport, Transport};
+use threefs_net::{Clock, SimNetwork, TcpServer, TcpTransport, Transport};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{EcEcho, EcEchoResponse, RpcRequest};
 use tokio::task::JoinSet;
@@ -88,8 +92,28 @@ async fn measure(
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+/// Assign each call to a connection in turn. All of them reach one server.
+#[derive(Clone)]
+struct Spread(Vec<TcpTransport>);
+
+impl Clock for Spread {
+    fn now_micros(&self) -> u64 {
+        self.0[0].now_micros()
+    }
+}
+
+impl Transport for Spread {
+    fn local_node(&self) -> NodeId {
+        CLIENT
+    }
+
+    async fn call(&self, dst: NodeId, msg: MessagePacket) -> Result<MessagePacket> {
+        let connection = msg.header.request_id as usize % self.0.len();
+        self.0[connection].call(dst, msg).await
+    }
+}
+
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut param = |default| {
         args.next()
@@ -99,27 +123,57 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let count = param(10000)?;
     let size = param(4096)?;
     let concurrency = param(8)?;
+    let threads = param(0)?;
+    let connections = param(1)?;
     if args.next().is_some()
         || !(1..=10_000_000).contains(&count)
         || size > 4 * 1024 * 1024
         || !(1..=64).contains(&concurrency)
         || concurrency > count
+        || threads > 64
+        || !(1..=32).contains(&connections)
     {
-        return Err("usage: rpc_bench [calls 1..10000000] [bytes 0..4194304] [concurrency 1..min(calls,64)]".into());
+        return Err("usage: rpc_bench [calls 1..10000000] [bytes 0..4194304] [concurrency 1..min(calls,64)] [threads 0..64, 0 = current thread] [connections 1..32]".into());
     }
+    let mut runtime = match threads {
+        0 => tokio::runtime::Builder::new_current_thread(),
+        _ => tokio::runtime::Builder::new_multi_thread(),
+    };
+    if threads > 0 {
+        runtime.worker_threads(threads);
+    }
+    // Spawn the driver so that it runs on a worker, not on the blocked thread.
+    runtime.enable_all().build()?.block_on(async move {
+        tokio::spawn(bench(count, size, concurrency, threads, connections)).await
+    })??;
+    Ok(())
+}
+
+async fn bench(
+    count: usize,
+    size: usize,
+    concurrency: usize,
+    threads: usize,
+    connections: usize,
+) -> Result<()> {
     println!(
         "transport,bytes,concurrency,warmup,calls,seconds,rpc_s,bidirectional_MiB_s,p50_us,p95_us,p99_us,max_us"
     );
-    let sim = SimNetwork::new(42, Default::default())?;
-    let client = sim.bind(CLIENT, echo)?;
-    let _server = sim.bind(SERVER, echo)?;
-    measure("simulation", client, concurrency, count, size).await?;
+    if threads == 0 && connections == 1 {
+        let sim = SimNetwork::new(42, Default::default())?;
+        let client = sim.bind(CLIENT, echo)?;
+        let _server = sim.bind(SERVER, echo)?;
+        measure("simulation", client, concurrency, count, size).await?;
+    }
     let server = TcpServer::bind(
         ([127, 0, 0, 1], 0).into(),
         |packet| async move { echo(packet) },
     )
     .await?;
-    let tcp = TcpTransport::connect(CLIENT, SERVER, server.local_addr()).await?;
-    measure("loopback", tcp, concurrency, count, size).await?;
+    let mut tcp = Vec::with_capacity(connections);
+    for _ in 0..connections {
+        tcp.push(TcpTransport::connect(CLIENT, SERVER, server.local_addr()).await?);
+    }
+    measure("loopback", Spread(tcp), concurrency, count, size).await?;
     Ok(())
 }

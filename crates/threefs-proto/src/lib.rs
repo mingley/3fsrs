@@ -170,7 +170,9 @@ impl RawPayload {
         &self.plain
     }
 
-    fn wire_bytes(&self) -> &[u8] {
+    /// The representation that follows the header in a frame.
+    #[must_use]
+    pub fn wire_bytes(&self) -> &[u8] {
         self.compressed.as_ref().unwrap_or(&self.plain)
     }
 
