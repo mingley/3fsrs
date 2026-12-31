@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
 use threefs_chunk::Chunk;
-use threefs_core::{ChunkId, Result, crc32c};
+use threefs_core::{ChunkId, Result, StatusCode, crc32c};
 use threefs_proto::RawPayload;
 
 use crate::list::EntryState;
@@ -77,6 +77,27 @@ impl Shard {
         self.order.remove(&entry.used);
         self.charged -= entry.charge;
         Some(entry)
+    }
+}
+
+/// Read an image from disk. Damage is always a `ChecksumMismatch`, whether the
+/// bytes fail their checksum or are no valid image. Nothing else is. Only the
+/// result of this function may enter the cache.
+pub(crate) fn load(chunk: &Chunk) -> Result<Image> {
+    let image = Image {
+        version: chunk.meta().version,
+        bytes: Bytes::from(chunk.read()?),
+    };
+    value::check(&image)?;
+    Ok(image)
+}
+
+/// `None` for a damaged image. A failure to read it says nothing about it and
+/// remains an error.
+pub(crate) fn intact<T>(loaded: Result<T>) -> Result<Option<T>> {
+    match loaded {
+        Err(error) if error.code() == StatusCode::ChecksumMismatch => Ok(None),
+        other => other.map(Some),
     }
 }
 
@@ -199,10 +220,7 @@ impl HotChunkCache {
         if let Some(hit) = self.hit(chunk) {
             return Ok(hit.image);
         }
-        let image = Image {
-            version: chunk.meta().version,
-            bytes: Bytes::from(chunk.read()?),
-        };
+        let image = load(chunk)?;
         let value = Cached {
             image: image.clone(),
             reply: None,
@@ -218,10 +236,7 @@ impl HotChunkCache {
                 reply: Some(reply), ..
             }) => return Ok(reply),
             Some(hit) => hit.image,
-            None => Image {
-                version: chunk.meta().version,
-                bytes: Bytes::from(chunk.read()?),
-            },
+            None => load(chunk)?,
         };
         let value = Cached::encoded(&image)?;
         let reply = value.reply.clone().expect("encoded above");
@@ -233,10 +248,7 @@ impl HotChunkCache {
     pub(crate) fn verify(&self, chunk: &Arc<Chunk>) -> Result<Image> {
         let id = &chunk.meta().id;
         self.shard(id).lock().unwrap().remove(id);
-        Ok(Image {
-            version: chunk.meta().version,
-            bytes: Bytes::from(chunk.read()?),
-        })
+        load(chunk)
     }
 }
 
@@ -246,7 +258,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::FileExt;
     use threefs_chunk::ChunkEngine;
-    use threefs_core::{ChunkVer, StatusCode};
+    use threefs_core::{ChunkVer, ThreeFsError};
 
     struct Scratch(std::path::PathBuf);
 
@@ -262,11 +274,49 @@ mod tests {
         Scratch(path)
     }
 
+    /// A valid image without receipts that takes `len` bytes in all.
     fn image(version: u32, len: usize) -> Image {
+        let mut bytes = b"3FV\x01\x01\0\0\0".to_vec();
+        bytes.extend_from_slice(&(len as u32 - 12).to_be_bytes());
+        bytes.resize(len, version as u8);
         Image {
             version: ChunkVer(version),
-            bytes: vec![version as u8; len].into(),
+            bytes: bytes.into(),
         }
+    }
+
+    #[test]
+    fn only_a_checksum_mismatch_counts_as_damage() {
+        for code in (1..).map_while(|n| StatusCode::try_from(n).ok()) {
+            let result = intact::<()>(Err(ThreeFsError::new(code, "read failed")));
+            if code == StatusCode::ChecksumMismatch {
+                assert_eq!(result, Ok(None));
+            } else {
+                assert_eq!(result.unwrap_err().code(), code);
+            }
+        }
+        assert_eq!(intact(Ok(1)), Ok(Some(1)));
+        let interrupted = std::io::Error::from_raw_os_error(5);
+        assert!(intact::<()>(Err(interrupted.into())).is_err());
+    }
+
+    #[test]
+    fn invalid_images_with_a_good_checksum_are_never_cached() -> Result<()> {
+        let dir = scratch("invalid");
+        let engine = ChunkEngine::open(&dir.0)?;
+        let cache = HotChunkCache::default();
+        let chunk = engine.put(ChunkId::new(b"key"), ChunkVer(1), b"no image")?;
+        for _ in 0..2 {
+            for result in [
+                cache.read(&chunk).map(drop),
+                cache.reply(&chunk, cache.hit(&chunk)).map(drop),
+                cache.verify(&chunk).map(drop),
+            ] {
+                assert_eq!(result.unwrap_err().code(), StatusCode::ChecksumMismatch);
+            }
+            assert!(cache.hit(&chunk).is_none() && cache.peek(&chunk).is_none());
+        }
+        Ok(())
     }
 
     #[test]
@@ -385,7 +435,7 @@ mod tests {
             .filter(|id| (crc32c(id.as_bytes()) as usize).is_multiple_of(SHARDS))
             .take(40)
             .collect();
-        let size = 1 << 20;
+        let size = crate::MAX_VALUE;
         let capacity = SHARD_BYTES / (size + 4 + ENTRY_BYTES);
         let mut chunks = Vec::new();
         for id in &ids {

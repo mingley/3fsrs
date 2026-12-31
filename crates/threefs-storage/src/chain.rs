@@ -160,20 +160,42 @@ impl<T: Transport> Chain<T> {
     }
 
     async fn finish_pending(&self, id: &ChunkId, head: View) -> Result<Option<Image>> {
-        if let Some(image) = head.pending {
-            if self.peers[0] == self.tail() && !self.tail_stages {
-                return Err(conflict("tail cannot contain pending writes"));
-            }
-            let previous = head.committed.as_ref().map_or(0, |old| old.version.get());
-            if previous.checked_add(1) != Some(image.version.get()) {
-                return Err(conflict("nonconsecutive pending image"));
-            }
-            value::check(&image)?;
-            let body = image.body(self.chain, self.epoch, id)?;
-            self.propagate(id, image.version, body, true).await?;
-            return Ok(Some(image));
+        let Some(image) = head.pending else {
+            return Ok(head.committed);
+        };
+        let previous = head.committed.map(|old| old.version);
+        self.finish(id, previous, image).await.map(Some)
+    }
+
+    /// Push an intent of the head through the chain. It replaces the committed
+    /// image, so only the version of that one matters.
+    async fn finish(
+        &self,
+        id: &ChunkId,
+        previous: Option<ChunkVer>,
+        image: Image,
+    ) -> Result<Image> {
+        if self.peers[0] == self.tail() && !self.tail_stages {
+            return Err(conflict("tail cannot contain pending writes"));
         }
-        Ok(head.committed)
+        if previous.map_or(0, ChunkVer::get).checked_add(1) != Some(image.version.get()) {
+            return Err(conflict("nonconsecutive pending image"));
+        }
+        value::check(&image)?;
+        let body = image.body(self.chain, self.epoch, id)?;
+        self.propagate(id, image.version, body, true).await?;
+        Ok(image)
+    }
+
+    /// What the head holds. If its committed image is damaged, find out the
+    /// version and whether an intent survives.
+    async fn head_state(&self, id: &ChunkId, query: Request) -> Result<Reply> {
+        match self.rpc(self.peers[0], id, query).await {
+            Err(error) if error.code() == StatusCode::ChecksumMismatch => {
+                self.rpc(self.peers[0], id, Request::Assess).await
+            }
+            reply => reply,
+        }
     }
 
     /// Finish a possibly interrupted write. Replaying the same version is
@@ -181,9 +203,15 @@ impl<T: Transport> Chain<T> {
     pub async fn recover(&self, id: &ChunkId) -> Result<()> {
         let _serving = self.maintenance.read().await;
         let _key = self.serial.lock(id).await;
-        let head = self.view(self.peers[0], id, Request::Inspect).await?;
-        self.finish_pending(id, head).await?;
-        Ok(())
+        match self.head_state(id, Request::Inspect).await? {
+            Reply::View(head) => self.finish_pending(id, head).await.map(drop),
+            Reply::Damaged {
+                version,
+                pending: Some(image),
+            } => self.finish(id, Some(version), image).await.map(drop),
+            Reply::Damaged { .. } => Err(value::damaged()),
+            _ => Err(invalid("expected head state")),
+        }
     }
 
     /// Ambiguous errors must be retried with the original request and mutation.
@@ -202,7 +230,8 @@ impl<T: Transport> Chain<T> {
     /// the mutation would replace. Fails with `PreconditionFailed` otherwise.
     /// Retry an ambiguous error with the same guard as well. With
     /// deduplication skipped, a retry of a write that took effect sees its own
-    /// new version and fails the guard.
+    /// new version and fails the guard. [`Guard`] describes what applies to a
+    /// key whose stored image is damaged.
     pub async fn update_if(
         &self,
         id: &ChunkId,
@@ -218,11 +247,21 @@ impl<T: Transport> Chain<T> {
             .map_or(Request::Inspect, Request::InspectWrite);
         // Build the next image inside the request that will carry it.
         let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
-        let outcome = match self.rpc(self.peers[0], id, query).await? {
+        let outcome = match self.head_state(id, query).await? {
             Reply::Covered(old) => value::draft_covered(&old, prefix, request, guard, &op, flags)?,
             Reply::View(head) => {
                 let previous = self.finish_pending(id, head).await?;
                 value::draft(previous.as_ref(), prefix, request, guard, &op, flags)?
+            }
+            Reply::Damaged {
+                version,
+                pending: Some(image),
+            } => {
+                let current = self.finish(id, Some(version), image).await?;
+                value::draft(Some(&current), prefix, request, guard, &op, flags)?
+            }
+            Reply::Damaged { version, .. } => {
+                value::draft_damaged(version, prefix, request, guard, &op, flags)?
             }
             _ => return Err(invalid("expected head state")),
         };
@@ -291,7 +330,8 @@ impl<T: Transport> Chain<T> {
     /// Every row is a committed state, as [`Self::read`] would see it. If any
     /// key of the page has a write in flight at the replica, the tail answers
     /// for the whole page instead. A new key appears once its first write
-    /// commits at the tail. Tombstones are skipped unless requested.
+    /// commits at the tail. Tombstones are skipped unless requested. A key whose
+    /// stored image is damaged at the answering replica is listed as such.
     ///
     /// A page returns at most `limit` rows, examines at most
     /// [`crate::MAX_LIST_ROWS`] keys and stops early after about 1 MiB of rows

@@ -40,6 +40,10 @@ pub enum EntryState {
     Live(u32),
     /// The descriptor.
     Sealed(Bytes),
+    /// The stored bytes fail their checksum or are no valid image. This says
+    /// nothing about other replicas. Replace the key by a `Put`, `Seal` or
+    /// `Remove` guarded by the version of this row.
+    Damaged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +57,7 @@ impl ListEntry {
     /// The size of this row in a reply.
     pub(crate) fn encoded_len(&self) -> usize {
         let state = match &self.state {
-            EntryState::Removed => 0,
+            EntryState::Removed | EntryState::Damaged => 0,
             EntryState::Live(_) => 4,
             EntryState::Sealed(descriptor) => 4 + descriptor.len(),
         };

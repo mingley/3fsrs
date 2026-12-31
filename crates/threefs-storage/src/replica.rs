@@ -8,17 +8,21 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, SyncPage};
-use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
+};
 use threefs_proto::{MessagePacket, RawPayload};
 
-use crate::cache::{HotChunkCache, INLINE_BYTES};
+use crate::cache::{HotChunkCache, INLINE_BYTES, intact, load};
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
     BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary,
     View,
 };
-use crate::{Content, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned};
+use crate::{
+    Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
+};
 
 #[derive(Default)]
 struct KeyLocks(Mutex<BTreeMap<ChunkId, Arc<RwLock<()>>>>);
@@ -89,8 +93,19 @@ fn mismatch(message: &'static str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::VersionMismatch, message)
 }
 
+/// Whether `chunk` was written from exactly these bytes. If they are damaged
+/// now, its length and checksum still tell. That lets a replayed write finish
+/// instead of blocking the key, and the damage stays as visible as before.
+pub(crate) fn same_bytes(chunk: &Chunk, image: &Image) -> Result<bool> {
+    let meta = chunk.meta();
+    Ok(match intact(chunk.read())? {
+        Some(bytes) => bytes == image.bytes,
+        None => meta.len as usize == image.bytes.len() && meta.checksum == crc32c(&image.bytes),
+    })
+}
+
 fn identical(chunk: &Chunk, image: &Image) -> Result<()> {
-    if chunk.read()? != image.bytes {
+    if !same_bytes(chunk, image)? {
         return Err(ThreeFsError::new(
             StatusCode::ChecksumMismatch,
             "different data for the same chunk version",
@@ -194,6 +209,7 @@ impl Replica {
             Request::InspectWrite(len) => self
                 .locks
                 .run(&id, true, || self.inspect(&id, false, Some(len)))?,
+            Request::Assess => self.locks.run(&id, true, || self.assess(&id))?,
             // Exclude cache fills during a scrub, including on CRC failure.
             Request::Verify => self
                 .locks
@@ -346,7 +362,6 @@ impl Replica {
                 ));
             }
             let image = self.cache.verify(&chunk)?;
-            value::check(&image)?;
             Ok(image.digest())
         })?;
         Ok(Summary {
@@ -491,11 +506,9 @@ impl Replica {
                 self.read_state(id, settles, |chunk| {
                     let state = self.cache.peek(chunk).unwrap_or_else(|| {
                         loaded += chunk.meta().len as usize;
-                        let image = Image {
-                            version: chunk.meta().version,
-                            bytes: chunk.read()?.into(),
-                        };
-                        value::describe(&image, true)
+                        intact(load(chunk))?.map_or(Ok(EntryState::Damaged), |image| {
+                            value::describe(&image, true)
+                        })
                     })?;
                     Ok(Some((chunk.meta().version, state)))
                 })
@@ -573,6 +586,24 @@ impl Replica {
         Ok(Reply::View(View { committed, pending }))
     }
 
+    // Never uses the cache, which may still hold the bytes of either image.
+    fn assess(&self, id: &ChunkId) -> Result<Reply> {
+        let pending = self.engine.pending(id).map(|c| load(&c)).transpose()?;
+        let Some(chunk) = self.committed(id)? else {
+            return Ok(Reply::View(View {
+                committed: None,
+                pending,
+            }));
+        };
+        Ok(match intact(load(&chunk))? {
+            None => Reply::Damaged {
+                version: chunk.meta().version,
+                pending,
+            },
+            committed => Reply::View(View { committed, pending }),
+        })
+    }
+
     fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
         value::check(&image)?;
         if let Some(staged) = self.engine.pending(id) {
@@ -639,7 +670,6 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EntryState;
     use std::fs;
     use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
@@ -972,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_rejects_invalid_cached_images_even_past_eof() -> Result<()> {
+    fn batch_rejects_invalid_images_even_past_eof() -> Result<()> {
         let disk = Disk::new();
         let r = disk.open(true);
         run(&r, Request::Publish(image(1, b"ok")))?;
@@ -980,7 +1010,7 @@ mod tests {
         let mut bytes = image(1, b"bad").bytes.to_vec();
         bytes[5] = 1; // reserved
         let chunk = r.engine.put(ChunkId::new([2]), ChunkVer(1), &bytes)?;
-        r.cache.read(&chunk)?;
+        assert!(r.cache.read(&chunk).is_err());
         let batch = Request::ReadBatch(vec![range(1, 0, 2), range(2, 9, 1)]);
         assert_eq!(
             run(&r, batch).unwrap_err().code(),

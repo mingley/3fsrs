@@ -16,6 +16,7 @@ const UNSETTLED: u8 = 1;
 const REMOVED: u8 = 0;
 const LIVE: u8 = 1;
 const SEALED: u8 = 2;
+const DAMAGED: u8 = 3;
 
 // A page ends with the first row to pass LIST_BYTES. The final cursor follows.
 const _: () =
@@ -61,6 +62,7 @@ pub(super) fn write_page(out: &mut BytesMut, page: &ListPage) -> Result<()> {
         out.put_u32(row.version.get());
         match &row.state {
             EntryState::Removed => out.put_u8(REMOVED),
+            EntryState::Damaged => out.put_u8(DAMAGED),
             EntryState::Live(len) => {
                 out.put_u8(LIVE);
                 out.put_u32(*len);
@@ -111,6 +113,7 @@ pub(super) fn decode_reply(input: &mut Bytes) -> Result<Reply> {
                     let (id, version) = row(input)?;
                     let state = match input.try_get_u8().map_err(|_| invalid())? {
                         REMOVED => EntryState::Removed,
+                        DAMAGED => EntryState::Damaged,
                         LIVE => EntryState::Live(input.try_get_u32().map_err(|_| invalid())?),
                         SEALED => {
                             let len = input.try_get_u32().map_err(|_| invalid())? as usize;

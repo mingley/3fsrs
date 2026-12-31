@@ -1,0 +1,395 @@
+//! Extents that rot on one replica or several, at rest or during a write.
+
+mod cluster;
+
+use std::fs;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cluster::Cluster;
+use threefs_chunk::{CHUNKS_PER_GROUP, Chunk, ChunkEngine, EngineConfig};
+use threefs_core::{
+    ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags,
+    NodeId, Result, StatusCode, ThreeFsError,
+};
+use threefs_net::{SimNetwork, SimTransport};
+use threefs_storage::{
+    Chain, Content, EntryState, Guard, ListEntry, ListQuery, Mutation, Replica, RequestId,
+};
+
+const HEAD: NodeId = NodeId(1);
+const MIDDLE: NodeId = NodeId(2);
+const TAIL: NodeId = NodeId(3);
+const PEERS: [NodeId; 3] = [HEAD, MIDDLE, TAIL];
+const CLIENT: NodeId = NodeId(9);
+const CONFIG: EngineConfig = EngineConfig {
+    slot_size: 4096,
+    groups: 8,
+};
+
+/// Flip one stored byte beneath the engine.
+fn rot(root: &Path, chunk: &Chunk) {
+    let at = chunk.meta().position;
+    let slot = u64::from(at.group) * CHUNKS_PER_GROUP as u64 + u64::from(at.slot);
+    let offset = slot * u64::from(CONFIG.slot_size) + u64::from(chunk.meta().len) - 1;
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.join("extents.bin"))
+        .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    byte[0] ^= 0x40;
+    file.write_all_at(&byte, offset).unwrap();
+}
+
+struct Disks {
+    root: PathBuf,
+    net: SimNetwork,
+    chain: Chain<SimTransport>,
+    members: Vec<(Arc<ChunkEngine>, Arc<Replica>)>,
+}
+
+impl Drop for Disks {
+    fn drop(&mut self) {
+        for node in PEERS {
+            let _ = self.net.crash(node);
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn key() -> ChunkId {
+    ChunkId::new(b"key".as_slice())
+}
+
+fn at(version: u32) -> Guard {
+    Guard::Version(ChunkVer(version))
+}
+
+fn write(data: &'static str) -> Mutation {
+    Mutation::Write {
+        offset: 0,
+        data: data.into(),
+    }
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T>) -> StatusCode {
+    result.unwrap_err().code()
+}
+
+impl Disks {
+    fn new(name: &str) -> Result<Self> {
+        let root = cluster::scratch(&format!("damage-{name}"));
+        let net = SimNetwork::new(5, Default::default())?;
+        let mut members = Vec::new();
+        for node in PEERS {
+            let path = root.join(node.get().to_string());
+            let engine = Arc::new(ChunkEngine::open_with_config(&path, CONFIG)?);
+            let replica = Replica::new(engine.clone(), ChainId(1), ChainVersion(1), node == TAIL);
+            let replica = Arc::new(replica);
+            members.push((engine, replica.clone()));
+            net.bind(node, move |msg| replica.handle(msg))?;
+        }
+        let client = net.bind(CLIENT, |_| Err(ThreeFsError::unimplemented("client")))?;
+        let chain = Chain::new(ChainId(1), ChainVersion(1), PEERS.to_vec(), client)?;
+        Ok(Self {
+            root,
+            net,
+            chain,
+            members,
+        })
+    }
+
+    /// Damage the image that is committed, or else the staged one.
+    fn damage(&self, node: NodeId, committed: bool) {
+        let (engine, replica) = &self.members[node.get() as usize - 1];
+        let chunk = if committed {
+            engine.get(&key()).unwrap()
+        } else {
+            engine.pending(&key()).unwrap()
+        };
+        rot(&self.root.join(node.get().to_string()), &chunk);
+        replica.clear_cache();
+    }
+
+    async fn update(&self, sequence: u64, guard: Guard, op: Mutation) -> Result<ChunkVer> {
+        let request = RequestId {
+            client: ClientId(1),
+            channel: ChannelId(1),
+            sequence: ChannelSeqNum(sequence),
+        };
+        self.chain
+            .update_if(&key(), request, guard, op, FeatureFlags::DEFAULT)
+            .await
+    }
+
+    /// Lose the message that `op` sends to `node`, or the reply to it.
+    async fn interrupt(&self, node: NodeId, reply: bool, sequence: u64, op: Mutation) {
+        let (from, to) = if reply {
+            (node, CLIENT)
+        } else {
+            (CLIENT, node)
+        };
+        self.net.partition(from, to);
+        let lost = self.update(sequence, Guard::Any, op).await;
+        assert_eq!(code(lost), StatusCode::TimedOut);
+        self.net.heal(from, to);
+    }
+
+    async fn state(&self, node: NodeId) -> Result<ListEntry> {
+        let query = ListQuery {
+            prefix: Bytes::new(),
+            after: None,
+            limit: 9,
+            tombstones: true,
+            reverse: false,
+        };
+        let mut page = self.chain.list(node, &query).await?;
+        assert_eq!(page.entries.len(), 1);
+        Ok(page.entries.remove(0))
+    }
+
+    async fn expect(&self, node: NodeId, version: u32, data: Option<&str>) -> Result<()> {
+        let row = self.state(node).await?;
+        assert_eq!(row.version, ChunkVer(version), "{node}");
+        let read = self.chain.read(node, &key()).await;
+        if let Some(data) = data {
+            assert_eq!(row.state, EntryState::Live(data.len() as u32), "{node}");
+            assert_eq!(read?.unwrap(), data.as_bytes());
+        } else {
+            assert_eq!(row.state, EntryState::Damaged, "{node}");
+            assert_eq!(code(read), StatusCode::ChecksumMismatch);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_head_is_replaced_only_under_its_exact_version() -> Result<()> {
+    for (n, (op, content)) in [
+        (Mutation::Put("new".into()), Content::Data("new".into())),
+        (
+            Mutation::Seal("stub".into()),
+            Content::Sealed("stub".into()),
+        ),
+        (Mutation::Remove, Content::Absent),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = Disks::new(&format!("head{n}"))?;
+        assert_eq!(d.update(1, Guard::Any, write("old")).await?, ChunkVer(1));
+        let applied = Mutation::Put("current".into());
+        d.update(2, at(1), applied.clone()).await?;
+        // The copies downstream do not help the head.
+        d.damage(HEAD, true);
+        for _ in 0..2 {
+            d.expect(HEAD, 2, None).await?;
+            d.expect(MIDDLE, 2, Some("current")).await?;
+            d.expect(TAIL, 2, Some("current")).await?;
+        }
+        for (guard, op) in [
+            (Guard::Any, op.clone()),
+            (Guard::Absent, op.clone()),
+            (at(1), op.clone()),
+            (at(3), op.clone()),
+            (at(2), write("covers everything")),
+            (at(2), Mutation::Truncate(1)),
+            (at(2), Mutation::Extend(1)),
+            (at(2), Mutation::Resize(1)),
+            // Applied before, but the proof is gone.
+            (at(1), applied.clone()),
+        ] {
+            let sequence = if op == applied { 2 } else { 3 };
+            let refused = d.update(sequence, guard, op.clone()).await;
+            assert_eq!(
+                code(refused),
+                StatusCode::ChecksumMismatch,
+                "{guard:?} {op:?}"
+            );
+        }
+        assert_eq!(
+            code(d.chain.recover(&key()).await),
+            StatusCode::ChecksumMismatch
+        );
+        assert_eq!(code(d.chain.verify().await), StatusCode::ChecksumMismatch);
+        d.expect(HEAD, 2, None).await?;
+
+        for _ in 0..2 {
+            assert_eq!(d.update(3, at(2), op.clone()).await?, ChunkVer(3));
+        }
+        // An old guarded request cannot come back, even without its receipt.
+        let late = RequestId {
+            client: ClientId(2),
+            channel: ChannelId(1),
+            sequence: ChannelSeqNum(1),
+        };
+        let late = d
+            .chain
+            .update_if(&key(), late, at(1), applied, FeatureFlags::DEFAULT)
+            .await;
+        assert_eq!(code(late), StatusCode::PreconditionFailed);
+        for node in PEERS {
+            let seen = d.chain.read_versioned(node, &key()).await?;
+            assert_eq!((seen.version, seen.content), (ChunkVer(3), content.clone()));
+        }
+        assert_eq!(d.chain.verify().await?, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn any_write_replaces_a_damaged_successor_and_keeps_receipts() -> Result<()> {
+    for node in [MIDDLE, TAIL] {
+        let d = Disks::new(&format!("successor{node}"))?;
+        d.update(1, Guard::Any, write("old")).await?;
+        d.damage(node, true);
+        d.expect(node, 1, None).await?;
+        d.expect(HEAD, 1, Some("old")).await?;
+        // The head still knows the receipt, so this is no new write.
+        assert_eq!(d.update(1, Guard::Any, write("old")).await?, ChunkVer(1));
+        d.expect(node, 1, None).await?;
+        let extend = Mutation::Write {
+            offset: 3,
+            data: "er".into(),
+        };
+        assert_eq!(d.update(2, Guard::Any, extend).await?, ChunkVer(2));
+        for node in PEERS {
+            d.expect(node, 2, Some("older")).await?;
+        }
+        assert_eq!(d.chain.verify().await?, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_intact_intent_survives_damage_to_everything_beneath_it() -> Result<()> {
+    for recover in [true, false] {
+        let d = Disks::new(&format!("dirty{recover}"))?;
+        d.update(1, Guard::Any, write("old")).await?;
+        d.interrupt(TAIL, false, 2, write("newer")).await;
+        for node in PEERS {
+            d.damage(node, true);
+        }
+        // Only the committed version counts, and nobody has its bytes.
+        for node in PEERS {
+            d.expect(node, 1, None).await?;
+        }
+        if recover {
+            d.chain.recover(&key()).await?;
+            for node in PEERS {
+                d.expect(node, 2, Some("newer")).await?;
+            }
+        }
+        // Even a partial write applies, because it follows the intent.
+        let version = d.update(3, Guard::Any, Mutation::Truncate(3)).await?;
+        assert_eq!(version, ChunkVer(3));
+        for node in PEERS {
+            d.expect(node, 3, Some("new")).await?;
+        }
+        assert_eq!(d.chain.verify().await?, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_intent_at_the_head_changes_nothing() -> Result<()> {
+    let d = Disks::new("intent")?;
+    d.update(1, Guard::Any, write("old")).await?;
+    d.interrupt(TAIL, false, 2, write("new")).await;
+    d.damage(HEAD, false);
+    // Its successors may have the write, so not even a guard can replace it.
+    for guard in [Guard::Any, at(1), at(2)] {
+        let refused = d.update(3, guard, Mutation::Put("bad".into())).await;
+        assert_eq!(code(refused), StatusCode::ChecksumMismatch);
+    }
+    assert_eq!(
+        code(d.chain.recover(&key()).await),
+        StatusCode::ChecksumMismatch
+    );
+    for node in PEERS {
+        d.expect(node, 1, Some("old")).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_passes_successors_that_lost_their_copy() -> Result<()> {
+    // The middle staged the write, or the tail even published it.
+    for (cut, reply) in [(TAIL, false), (TAIL, true)] {
+        let d = Disks::new(&format!("replay{reply}"))?;
+        d.update(1, Guard::Any, write("old")).await?;
+        d.interrupt(cut, reply, 2, write("new")).await;
+        d.damage(MIDDLE, false);
+        if reply {
+            d.damage(TAIL, true);
+        }
+        assert_eq!(d.update(2, Guard::Any, write("new")).await?, ChunkVer(2));
+        d.expect(HEAD, 2, Some("new")).await?;
+        d.expect(MIDDLE, 2, None).await?;
+        d.expect(TAIL, 2, (!reply).then_some("new")).await?;
+        // The next write makes every copy good again.
+        assert_eq!(d.update(3, Guard::Any, write("end")).await?, ChunkVer(3));
+        for node in PEERS {
+            d.expect(node, 3, Some("end")).await?;
+        }
+        assert_eq!(d.chain.verify().await?, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bytes_that_are_no_image_count_as_damage() -> Result<()> {
+    let d = Disks::new("invalid")?;
+    for (engine, _) in &d.members {
+        engine.put(key(), ChunkVer(4), b"valid checksum, but no image")?;
+    }
+    for node in PEERS {
+        d.expect(node, 4, None).await?;
+    }
+    assert_eq!(
+        d.update(1, at(4), Mutation::Put("ok".into())).await?,
+        ChunkVer(5)
+    );
+    for node in PEERS {
+        d.expect(node, 5, Some("ok")).await?;
+    }
+    Ok(())
+}
+
+/// The same with networked servers, where a new head has to finish the intent
+/// before the chain accepts any write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failover_finishes_writes_on_top_of_damaged_images() -> Result<()> {
+    let mut c = Cluster::new("damage-failover", 3).await?;
+    c.write(1, "key", 1, "old").await?;
+    c.kill(3);
+    assert!(c.write(1, "key", 2, "new").await.is_err());
+    for node in [1, 2] {
+        c.kill(node);
+        // Running I/O may hold the disk for another moment.
+        let engine = loop {
+            match ChunkEngine::open_with_config(&c.path(node), CONFIG) {
+                Err(e) if e.message() == "engine already open" => tokio::task::yield_now().await,
+                engine => break engine?,
+            }
+        };
+        assert!(engine.pending(&key()).is_some());
+        rot(&c.path(node), &*engine.get(&key())?);
+    }
+    for node in [1, 2] {
+        c.start(node).await?;
+    }
+    c.expire().await;
+    c.settle().await;
+    assert_eq!(c.serving().len(), 2);
+    c.check("key", Some("new")).await;
+    c.start(3).await?;
+    c.settle().await;
+    assert_eq!(c.serving().len(), 3);
+    c.check("key", Some("new")).await;
+    Ok(())
+}

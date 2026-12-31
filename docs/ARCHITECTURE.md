@@ -342,7 +342,34 @@ live key of a prefix.
 A page examines at most 256 keys and returns a cursor even if it skipped them
 all. It stops early after about 1 MiB of rows or 8 MiB of disk reads. The
 engine can only read whole extents, so describing a key whose header is not
-cached costs a full image read. One corrupt extent fails its page.
+cached costs a full image read.
+
+### Damaged extents
+
+A stored image is damaged if it fails its checksum or does not parse. An I/O
+error is not damage and is reported as it is. A listing shows a damaged key as
+`Damaged` with the version from the engine's metadata and goes on. Every other
+operation that needs the image fails with `ChecksumMismatch`. Only verified
+images enter the hot cache.
+
+- **Clean head.** `Put`, `Seal` and `Remove` under a `Guard::Version` with
+  exactly that version replace the image on all replicas. The new image has no
+  older receipts. The guarded request itself cannot apply twice, since its
+  first success would have moved the version past the guard. Other requests in
+  flight lose their protection. A late retry of an unguarded or
+  absent-guarded one can take effect again, and `PreconditionFailed` no longer
+  proves that a request had no effect.
+- **Head with an intent.** The intent replaces the damaged image, so only its
+  own bytes have to be intact. Recovery and the next write finish it. If the
+  intent itself is damaged, the key stays blocked, because successors may
+  already have published it. A networked head then refuses all writes. Take
+  that disk out of the chain and let it catch up from its peers.
+- **Successor.** It checks the next version against its metadata alone, so any
+  ordinary write replaces the damaged image and keeps the receipts. A replayed
+  write that it already holds is compared by length and CRC32C if its bytes are
+  gone. This finishes the write but does not repair that copy.
+- **Catching up.** A damaged extent on either side fails the copy to a
+  returning replica until the key is replaced.
 
 ### Admission and timeouts
 

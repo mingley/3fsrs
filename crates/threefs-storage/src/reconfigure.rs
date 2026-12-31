@@ -38,6 +38,7 @@ use threefs_core::{ChunkId, NodeId, PublicTargetState, Result, StatusCode, Three
 use threefs_proto::services::{ChainEpoch, FinishSync, QueryEpoch};
 
 use crate::epoch::{Epoch, unavailable};
+use crate::replica::same_bytes;
 use crate::value;
 use crate::wire::{Image, MAX_PAGE, Reply, Request, Summary};
 
@@ -143,13 +144,16 @@ impl Epoch {
             .node;
         for meta in staged {
             let (id, version) = (meta.id, meta.version);
-            let theirs = self.inspect(head, &id).await?;
-            let known = theirs.committed.as_ref().map(|image| image.version);
+            let (known, theirs) = self.versions(head, &id).await?;
             if known > Some(version) {
                 return Err(diverged(&id, "head moved past a staged write"));
             }
             let same = |image: &Image| image.version == version;
             let finished = known == Some(version);
+            if finished && theirs.committed.is_none() {
+                // Neither proven equal nor safe to drop.
+                return Err(diverged(&id, "head's copy of a staged write is damaged"));
+            }
             let reference = theirs
                 .pending
                 .filter(same)
@@ -159,7 +163,7 @@ impl Epoch {
                     .pending(&id)
                     .ok_or_else(|| diverged(&id, "staged write disappeared"))?;
                 match reference {
-                    Some(image) if mine.read()? == image.bytes => {
+                    Some(image) if same_bytes(&mine, &image)? => {
                         if finished {
                             engine.commit(&id, version)?;
                         }

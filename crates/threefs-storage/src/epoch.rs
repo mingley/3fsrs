@@ -39,6 +39,10 @@ pub(crate) fn unavailable(reason: impl Into<String>) -> ThreeFsError {
     ThreeFsError::new(StatusCode::Unavailable, reason)
 }
 
+fn unexpected() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::InvalidArgument, "expected replica view")
+}
+
 pub(crate) struct Core {
     pub chain: ChainId,
     pub route: ChainRoute,
@@ -336,18 +340,36 @@ impl Epoch {
 
     /// Both images of a key at another member, or here.
     pub async fn inspect(&self, at: NodeId, id: &ChunkId) -> Result<View> {
-        let packet = Request::Inspect.packet(self.core.chain, self.version(), id, 1)?;
+        match self.ask(at, id, Request::Inspect).await? {
+            Reply::View(view) => Ok(view),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// The committed version of a key and both images. A damaged committed
+    /// image is left out.
+    pub async fn versions(&self, at: NodeId, id: &ChunkId) -> Result<(Option<ChunkVer>, View)> {
+        let mut reply = self.ask(at, id, Request::Inspect).await;
+        if matches!(&reply, Err(e) if e.code() == StatusCode::ChecksumMismatch) {
+            reply = self.ask(at, id, Request::Assess).await;
+        }
+        match reply? {
+            Reply::View(view) => Ok((view.committed.as_ref().map(|image| image.version), view)),
+            Reply::Damaged { version, pending } => {
+                let committed = None;
+                Ok((Some(version), View { committed, pending }))
+            }
+            _ => Err(unexpected()),
+        }
+    }
+
+    async fn ask(&self, at: NodeId, id: &ChunkId, request: Request) -> Result<Reply> {
+        let packet = request.packet(self.core.chain, self.version(), id, 1)?;
         let reply = if at == self.core.node {
             self.core.handle(packet).await?
         } else {
             self.core.links.send(at, packet).await?
         };
-        match Reply::decode(&reply)? {
-            Reply::View(view) => Ok(view),
-            _ => Err(ThreeFsError::new(
-                StatusCode::InvalidArgument,
-                "expected replica view",
-            )),
-        }
+        Reply::decode(&reply)
     }
 }

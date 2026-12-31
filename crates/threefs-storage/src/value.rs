@@ -84,6 +84,23 @@ pub enum Mutation {
 ///
 /// The guard is part of the request. Its receipt covers both, so reusing a
 /// sequence number with another guard is a conflict like any other reuse.
+///
+/// # Damaged images
+///
+/// If the head can no longer read the current image, `Put`, `Seal` and
+/// `Remove` still work under a `Version` guard that matches the version in the
+/// engine's metadata. The receipts are lost with the image, and the new one
+/// starts without any. That cannot apply the guarded request twice. Had it
+/// taken effect before, the version would be past its guard, and versions
+/// never go back. A guard that does not match fails with `ChecksumMismatch`
+/// instead of `PreconditionFailed`, because the lost receipts might have shown
+/// that the request succeeded.
+///
+/// Losing the receipts does have a cost once the key was replaced. A late
+/// retry of a request that had succeeded before the damage gets
+/// `PreconditionFailed` instead of its version if it has a `Version` guard.
+/// Without one it can take effect again. Clients that repair damage must
+/// therefore treat the outcome of other requests in flight as unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Guard {
     #[default]
@@ -367,6 +384,27 @@ pub(crate) fn draft_covered(
     let previous = Value::decode(old, Some(coverage as usize))?;
     let version = old.version.get();
     apply_to(version, previous, prefix, request, guard, op, flags)
+}
+
+pub(crate) fn damaged() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::ChecksumMismatch, "current image is damaged")
+}
+
+/// Replace an image of which only the version is known. See [`Guard`].
+pub(crate) fn draft_damaged(
+    version: ChunkVer,
+    prefix: BytesMut,
+    request: RequestId,
+    guard: Guard,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome<Draft>> {
+    let replaces = matches!(op, Mutation::Put(_) | Mutation::Seal(_) | Mutation::Remove);
+    if !replaces || guard != Guard::Version(version) {
+        return Err(damaged());
+    }
+    let current = version.get();
+    apply_to(current, Value::default(), prefix, request, guard, op, flags)
 }
 
 pub(crate) fn draft(
@@ -938,6 +976,52 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_image_yields_only_to_a_matching_version_guard() -> Result<()> {
+        let flags = FeatureFlags::DEFAULT;
+        let version = ChunkVer(7);
+        let run = |guard, op: &Mutation| {
+            draft_damaged(version, BytesMut::new(), id(1, 1, 1), guard, op, flags)
+                .map(Outcome::image)
+        };
+        let exact = Guard::Version(version);
+        for (op, expected) in [
+            (Mutation::Put("p".into()), Content::Data("p".into())),
+            (Mutation::Seal("s".into()), Content::Sealed("s".into())),
+            (Mutation::Remove, Content::Absent),
+        ] {
+            for guard in [
+                Guard::Any,
+                Guard::Absent,
+                Guard::Version(ChunkVer(0)),
+                Guard::Version(ChunkVer(6)),
+                Guard::Version(ChunkVer(8)),
+            ] {
+                assert_eq!(code(run(guard, &op)), StatusCode::ChecksumMismatch);
+            }
+            let Outcome::Update(next) = run(exact, &op)? else {
+                panic!("nothing to deduplicate against")
+            };
+            assert_eq!(next.version, ChunkVer(8));
+            assert_eq!(open(&next)?.content, expected);
+            // Just the receipt of this request. It works as usual.
+            assert_eq!(Value::parse(&next)?.rows.len(), 1);
+            assert_eq!(
+                apply_guarded(Some(&next), id(1, 1, 1), exact, &op, flags)?,
+                Outcome::Duplicate(ChunkVer(8))
+            );
+        }
+        for op in [
+            write(0, "x"),
+            Mutation::Truncate(0),
+            Mutation::Extend(0),
+            Mutation::Resize(0),
+        ] {
+            assert_eq!(code(run(exact, &op)), StatusCode::ChecksumMismatch);
         }
         Ok(())
     }

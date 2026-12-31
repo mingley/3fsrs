@@ -38,6 +38,7 @@ const FORWARD: u16 = 109;
 const INSPECT_WRITE: u16 = 110;
 const READ_BATCH: u16 = 111;
 const LIST: u16 = 112;
+const ASSESS: u16 = 113;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -66,6 +67,8 @@ pub enum Request {
     },
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
+    /// Inspect after a checksum mismatch, to find out what is damaged.
+    Assess,
     List {
         query: ListQuery,
         /// Also report tombstones that the query does not select, so that the
@@ -116,6 +119,12 @@ pub enum Reply {
     Dirty(Option<ChunkVer>),
     Batch(Vec<ReadPart>),
     View(View),
+    /// The committed image is damaged and only its version is known. An intent
+    /// is intact and complete.
+    Damaged {
+        version: ChunkVer,
+        pending: Option<Image>,
+    },
     /// A clean, non-empty value whose entire data region will be replaced.
     /// Its original header still declares the omitted length. Never durable.
     Covered(Image),
@@ -139,7 +148,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=LIST).contains(&header.method_id)
+        || !(INSPECT..=ASSESS).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -281,7 +290,7 @@ impl Request {
 
     /// A read-only query about one key, including its staged image.
     pub fn is_inspect(packet: &MessagePacket) -> bool {
-        packet.header.method_id == INSPECT
+        matches!(packet.header.method_id, INSPECT | ASSESS)
     }
 
     /// Whether the method is one of the replication methods.
@@ -370,6 +379,7 @@ impl Request {
             }
             Self::InspectWrite(_) => return Err(invalid()),
             Self::Verify => VERIFY,
+            Self::Assess => ASSESS,
             Self::List { query, audit } => {
                 listing::write_query(&mut out, query, *audit)?;
                 LIST
@@ -441,6 +451,7 @@ impl Request {
                 Self::InspectWrite(len)
             }
             VERIFY => Self::Verify,
+            ASSESS => Self::Assess,
             LIST => {
                 let (query, audit) = listing::read_query(&mut input)?;
                 Self::List { query, audit }
@@ -536,7 +547,17 @@ impl Reply {
                 out.put_u8(4);
                 prefix.write(&mut out)?;
             }
-            (Self::View(view), Request::Inspect | Request::InspectWrite(_) | Request::Verify) => {
+            (Self::Damaged { version, pending }, Request::Assess) => {
+                out.put_u8(5 + u8::from(pending.is_some()));
+                out.put_u32(version.get());
+                if let Some(image) = pending {
+                    image.write(&mut out)?;
+                }
+            }
+            (
+                Self::View(view),
+                Request::Inspect | Request::InspectWrite(_) | Request::Verify | Request::Assess,
+            ) => {
                 let mask =
                     u8::from(view.committed.is_some()) | (u8::from(view.pending.is_some()) << 1);
                 out.put_u8(mask);
@@ -601,7 +622,7 @@ impl Reply {
                 _ => return Err(invalid()),
             },
             STAGE | FORWARD | PUBLISH | INSTALL | COMMIT => Self::Ack,
-            INSPECT | INSPECT_WRITE | VERIFY => {
+            INSPECT | INSPECT_WRITE | VERIFY | ASSESS => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
                 match mask {
                     0..=3 => Self::View(View {
@@ -615,6 +636,10 @@ impl Reply {
                     4 if packet.header.method_id == INSPECT_WRITE => {
                         Self::Covered(Image::read(&mut input)?)
                     }
+                    5 | 6 if packet.header.method_id == ASSESS => Self::Damaged {
+                        version: ChunkVer(input.try_get_u32().map_err(|_| invalid())?),
+                        pending: (mask == 6).then(|| Image::read(&mut input)).transpose()?,
+                    },
                     _ => return Err(invalid()),
                 }
             }
@@ -783,7 +808,22 @@ mod tests {
             (Request::Inspect, view.clone()),
             (Request::InspectWrite(4), view.clone()),
             (Request::InspectWrite(4), Reply::Covered(image.clone())),
-            (Request::Verify, view),
+            (Request::Verify, view.clone()),
+            (Request::Assess, view),
+            (
+                Request::Assess,
+                Reply::Damaged {
+                    version: ChunkVer(7),
+                    pending: None,
+                },
+            ),
+            (
+                Request::Assess,
+                Reply::Damaged {
+                    version: ChunkVer(7),
+                    pending: Some(image.clone()),
+                },
+            ),
             (Request::Stage(image.clone()), Reply::Ack),
             (Request::Forward(image.clone()), Reply::Ack),
             (Request::Publish(image.clone()), Reply::Ack),
