@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{ChunkId, ChunkVer};
 
 type Error = Box<dyn std::error::Error>;
@@ -67,8 +67,8 @@ fn main() -> Result<(), Error> {
     }
     std::fs::create_dir(&root)?;
     let config = EngineConfig {
-        slot_size: BYTES as u32,
-        groups: (keys + threads).div_ceil(CHUNKS_PER_GROUP) as u32 + 1,
+        max_chunk: 4096,
+        regions: (keys + threads).div_ceil(256) as u32 + 2,
     };
     let db = ChunkEngine::open_with_config(&root, config)?;
     overwrite(&db, keys, 0, keys, threads);

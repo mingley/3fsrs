@@ -81,8 +81,8 @@ async fn run(root: &Path, keys: usize, size: usize) -> Result<()> {
         let disk = Arc::new(ChunkEngine::open_with_config(
             &root.join(node.get().to_string()),
             EngineConfig {
-                slot_size: 1 << 20,
-                groups: 2,
+                max_chunk: 1 << 20,
+                regions: 33,
             },
         )?);
         let replica = Replica::new(Arc::clone(&disk), CHAIN, EPOCH, node == TAIL);

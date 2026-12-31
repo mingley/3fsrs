@@ -41,8 +41,8 @@ async fn a_covering_write_fetches_only_receipts_and_preserves_retry_decisions() 
         let engine = ChunkEngine::open_with_config(
             &root.0.join(node.get().to_string()),
             EngineConfig {
-                slot_size: 1 << 20,
-                groups: 1,
+                max_chunk: 1 << 20,
+                regions: 17,
             },
         )?;
         let replica = Replica::new(Arc::new(engine), chain_id, epoch, node == TAIL);

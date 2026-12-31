@@ -47,7 +47,10 @@ impl Recovery {
         let moved = matches!(record, Record::Move(_));
         match record {
             Record::Put(m) | Record::Stage(m) | Record::Move(m) => {
-                if m.len > self.config.slot_size || m.position.group >= self.config.groups {
+                if m.len > self.config.max_chunk
+                    || m.position.class >= self.config.classes()
+                    || m.len > self.config.slot_size(m.position.class)
+                {
                     return Err(corrupt("invalid persisted chunk metadata"));
                 }
                 let new = Extent {
@@ -103,7 +106,7 @@ impl Recovery {
         Ok(())
     }
 
-    /// Reserve every surviving slot. Two owners of one slot are an error.
+    /// Reserve every surviving slot. Extents that overlap are an error.
     pub(crate) fn finish(self, storage: &Storage) -> Result<Index> {
         let mut entries: Vec<_> = self.entries.into_iter().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -113,7 +116,7 @@ impl Recovery {
         let mut live_bytes = 0;
         for (id, entry) in entries {
             let mut restore = |extent: Extent| -> Result<Arc<Chunk>> {
-                let lease = storage.allocator.reserve(extent.position)?;
+                let lease = storage.allocator.reserve(extent.position, extent.len)?;
                 locations.push((extent.position, id.clone()));
                 live_bytes += wal::entry_size(&id);
                 let meta = ChunkMeta {

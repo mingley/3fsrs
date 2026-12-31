@@ -379,9 +379,8 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
     round_trip(
         QuerySpace { at: at.clone() },
         ChainSpace {
-            slot_bytes: 1 << 20,
-            slots: 1 << 33,
-            used: 5,
+            capacity: 1 << 43,
+            free: 5,
         },
     );
     round_trip(
@@ -489,9 +488,9 @@ fn storage_client_and_peer_methods_round_trip() {
         &query,
         Ok(EpochAdopted {
             version: at.version,
-            slot_size: 1 << 20,
+            max_chunk: 1 << 20,
             room: Room {
-                free: 9,
+                free: vec![9, 7],
                 reserve: 8,
             },
         }),
@@ -500,9 +499,9 @@ fn storage_client_and_peer_methods_round_trip() {
         QueryEpoch::decode_response(1, &reply.unwrap()).unwrap(),
         EpochAdopted {
             version: at.version,
-            slot_size: 1 << 20,
+            max_chunk: 1 << 20,
             room: Room {
-                free: 9,
+                free: vec![9, 7],
                 reserve: 8,
             },
         }

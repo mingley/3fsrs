@@ -85,11 +85,30 @@ log, repair pages, and concurrent readers, writers and compaction on real
 files. The scanner test covers 65,536 pending entries in 1,024 byte-limited
 pages. Recovery checks all byte prefixes of a six-record log, per-byte
 corruption, conflicting geometry, missing header bytes and failed sync.
-The crash harness exits a child process without running destructors in 39
+The crash harness exits a child process without running destructors in 59
 operation and interruption combinations, including during relocation,
-truncation and log rewrites. It verifies data and slot ownership after reopening and writing
+moves that make room, punching, truncation and log rewrites. It verifies data and slot ownership after reopening and writing
 again. These are process-crash tests with a live kernel page cache. They do
 not establish hardware power-loss guarantees.
+
+The allocator is compared with a plain list of byte ranges over random classes,
+frees, moves and recoveries. The power-loss model records writes, syncs and punched
+holes of four size classes in a store that keeps running out of regions, and rebuilds
+what a disk could hold at random instants. `tests/space.rs` fills stores: deletes of
+every chunk succeed on a full one, and one full of small chunks takes large ones once
+most are gone, byte for byte as many as it reported free.
+
+A store of 512 MiB for chunks up to 1 MiB, filled until it refused a write, with images
+as storage writes them. Before, every chunk took a slot of 1 MiB. The mix writes, replaces
+and deletes values of 70 B, 4 KiB, 100 KiB and 512 KiB. After that, 610 of its values
+remain, or 101 before the change:
+
+| Values | Payload before | Disk before | Payload now | Disk now |
+|---|---:|---:|---:|---:|
+| 4,022 B, or 4 KiB with the header | 2.0 MiB | 2.0 MiB | 487.0 MiB | 496.0 MiB |
+| 4 KiB, or 8 KiB with the header | 2.0 MiB | 4.0 MiB | 248.0 MiB | 496.0 MiB |
+| Mix, until full | 65.2 MiB | 101.6 MiB | 453.8 MiB | 466.1 MiB |
+| Mix, most deleted and compacted | 14.4 MiB | 65.6 MiB | 90.0 MiB | 100.5 MiB |
 
 `cargo run --release --locked -p threefs-chunk --example chunk_bench -- 128 4096`
 measures allocation with durable put, copy-on-write replacement, relocation
@@ -164,15 +183,16 @@ With the feature `fault-injection`, which `--all-features` turns on, the same
 randomized test also fills disks, makes them read-only, makes chunks unreadable
 and breaks connections between servers in one direction. Seeds 0..60 passed.
 `tests/full.rs`, `tests/bad_disk.rs` and `tests/partition.rs` check each of
-these alone. The faults are injected above the engine, by refusing its writes or
+these alone. `tests/full.rs` also empties and refills a full chain six times and
+checks how many large chunks fit each time. The faults are injected above the engine, by refusing its writes or
 its reads. No test ran on a disk or file system that really returned `EIO` or
-turned read-only. Real wrong bytes in a data file are covered by
+turned read-only. The engine's own tests fail reads of single chunks. Real wrong bytes in a data file are covered by
 `tests/damage.rs`.
 
 `tests/managed.rs` registers the servers with a real manager over TCP. It also
 refuses a replaced and a rolled back disk, and disables and enables a target.
 `tests/client.rs` scripts the servers to check every attempt of the client.
-`tests/layout.rs` mixes slot sizes within a chain and within a server.
+`tests/layout.rs` mixes maximum chunk sizes within a chain and within a server.
 `tests/hung.rs` starts servers whose peer port accepts connections but never
 answers. The randomized test includes such servers. It also gives up writes that
 were only ever refused, and checks that they left no trace. No test hangs a

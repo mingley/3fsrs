@@ -1,4 +1,4 @@
-//! Targets with slots of different sizes in one chain and in one server.
+//! Targets for chunks of different sizes in one chain and in one server.
 
 mod cluster;
 
@@ -13,10 +13,10 @@ use threefs_mgmtd::Command;
 use threefs_proto::services::{ChainEpoch, QueryChunk, WriteChunk};
 use threefs_storage::{StorageServer, TargetPath, format_target};
 
-const fn slots(slot_size: u32) -> EngineConfig {
+const fn up_to(max_chunk: u32) -> EngineConfig {
     EngineConfig {
-        slot_size,
-        groups: 8,
+        max_chunk,
+        regions: 9,
     }
 }
 
@@ -44,15 +44,15 @@ fn code<T: std::fmt::Debug>(result: Result<T>) -> StatusCode {
     result.expect_err("expected an error").code()
 }
 
-async fn format_and_start(c: &mut Cluster, node: u32, slot_size: u32) -> Result<()> {
+async fn format_and_start(c: &mut Cluster, node: u32, max_chunk: u32) -> Result<()> {
     let _ = fs::remove_dir_all(c.path(node));
     let id = TargetId(node.into());
-    format_target(&c.path(node), CLUSTER, id, slots(slot_size))?;
+    format_target(&c.path(node), CLUSTER, id, up_to(max_chunk))?;
     c.start(node).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_smallest_slots_limit_a_chain_and_smaller_ones_cannot_join() -> Result<()> {
+async fn the_smallest_maximum_limits_a_chain_and_smaller_ones_cannot_join() -> Result<()> {
     let clock = ManualClock::default();
     let mut c = Cluster {
         root: scratch("slots"),
@@ -60,8 +60,8 @@ async fn the_smallest_slots_limit_a_chain_and_smaller_ones_cannot_join() -> Resu
         clock,
         servers: Default::default(),
     };
-    for (node, slot_size) in [(1, 16384), (2, 4096), (3, 8192)] {
-        format_and_start(&mut c, node, slot_size).await?;
+    for (node, max_chunk) in [(1, 16384), (2, 4096), (3, 8192)] {
+        format_and_start(&mut c, node, max_chunk).await?;
     }
     c.manager.apply(Command::SetChain {
         id: CHAIN,
@@ -102,7 +102,7 @@ async fn the_smallest_slots_limit_a_chain_and_smaller_ones_cannot_join() -> Resu
     }
     assert_eq!(c.serving(), [1, 3]);
     let trouble = c.servers[&2].status().remove(0).trouble.unwrap();
-    assert!(trouble.message().contains("slots of 4096"), "{trouble}");
+    assert!(trouble.message().contains("up to 4096"), "{trouble}");
     assert_eq!(write_len(head, c.at(), 3, 100).await?, 3);
 
     c.kill(2);
@@ -119,16 +119,16 @@ async fn the_smallest_slots_limit_a_chain_and_smaller_ones_cannot_join() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn targets_of_one_server_have_their_own_slots() -> Result<()> {
+async fn targets_of_one_server_have_their_own_layouts() -> Result<()> {
     let root = scratch("two-layouts");
     let clock = ManualClock::default();
     let manager = Arc::new(Manager::new(clock.clone(), LEASE));
     let mut config = config(&root, 1, false);
     config.targets = [(1, 4096), (2, 16384)]
         .into_iter()
-        .map(|(id, slot_size)| {
+        .map(|(id, max_chunk)| {
             let path = root.join(id.to_string());
-            format_target(&path, CLUSTER, TargetId(id), slots(slot_size))?;
+            format_target(&path, CLUSTER, TargetId(id), up_to(max_chunk))?;
             Ok(TargetPath {
                 id: TargetId(id),
                 path,

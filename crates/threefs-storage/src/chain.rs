@@ -11,7 +11,7 @@ use threefs_proto::{MessagePacket, RawPayload};
 use tokio::sync::RwLock;
 
 use crate::gates::KeyGates;
-use crate::room::{Budget, Need};
+use crate::room::Budget;
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
 use crate::wire::{
     self, Image, MAX_IMAGE, MAX_PAGE, Manifest, ReadPart, Reply, Request, Stamp, Summary, View,
@@ -312,6 +312,7 @@ impl<T: Transport> Chain<T> {
         let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
         let overhead = prefix.len() + 8;
         let mut replaced = 0;
+        let mut damaged = false;
         let outcome = match self.head_state(id, query).await? {
             Reply::Covered(old) => {
                 replaced = value::stored_len(&old);
@@ -331,6 +332,7 @@ impl<T: Transport> Chain<T> {
                 value::draft(Some(&current), prefix, request, guard, &op, flags)?
             }
             Reply::Damaged { version, .. } => {
+                damaged = true;
                 value::draft_damaged(version, prefix, request, guard, &op, flags)?
             }
             _ => return Err(invalid("expected head state")),
@@ -346,12 +348,11 @@ impl<T: Transport> Chain<T> {
                         format!("chunk needs {size} bytes, but slots of this chain hold {limit}"),
                     ));
                 }
-                let need = match op {
-                    Mutation::Remove => Need::Removal,
-                    _ if size <= replaced => Need::Same,
-                    _ => Need::New,
-                };
-                let permit = self.room.admit(need)?;
+                if damaged {
+                    // Its size is lost. It frees something.
+                    replaced = size;
+                }
+                let permit = self.room.admit(size, replaced, op == Mutation::Remove)?;
                 self.propagate(id, next.version, next.body.into(), false)
                     .await
                     .map_err(|error| match error.code() {

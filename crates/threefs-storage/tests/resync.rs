@@ -29,8 +29,8 @@ impl Directory {
         Ok(Arc::new(ChunkEngine::open_with_config(
             &self.0.join(name),
             EngineConfig {
-                slot_size: 4096,
-                groups: 2,
+                max_chunk: 4096,
+                regions: 3,
             },
         )?))
     }

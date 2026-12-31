@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cluster::{Cluster, call, update};
-use threefs_chunk::{CHUNKS_PER_GROUP, Chunk, ChunkEngine, EngineConfig};
+use threefs_chunk::{Chunk, ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags,
     NodeId, Result, StatusCode, ThreeFsError,
@@ -26,15 +26,14 @@ const TAIL: NodeId = NodeId(3);
 const PEERS: [NodeId; 3] = [HEAD, MIDDLE, TAIL];
 const CLIENT: NodeId = NodeId(9);
 const CONFIG: EngineConfig = EngineConfig {
-    slot_size: 4096,
-    groups: 8,
+    max_chunk: 4096,
+    regions: 9,
 };
 
 /// Flip one stored byte beneath the engine.
 fn rot(root: &Path, chunk: &Chunk) {
     let at = chunk.meta().position;
-    let slot = u64::from(at.group) * CHUNKS_PER_GROUP as u64 + u64::from(at.slot);
-    let offset = slot * u64::from(CONFIG.slot_size) + u64::from(chunk.meta().len) - 1;
+    let offset = CONFIG.offset(at) + u64::from(chunk.meta().len) - 1;
     let file = fs::File::options()
         .read(true)
         .write(true)

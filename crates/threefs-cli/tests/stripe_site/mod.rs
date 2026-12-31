@@ -68,22 +68,22 @@ impl Site {
         // Started last, but it has its place already.
         site.servers.push(None);
         site.commands.push(Vec::new());
-        // A slot also holds a short header.
-        let slot = |bytes: u32| ((bytes + 512).next_power_of_two() / 1024).to_string();
+        // A short header comes on top.
+        let max = |bytes: u32| ((bytes + 512).next_multiple_of(4096) / 1024).to_string();
         for server in 0..SERVERS {
             // Copy c of chain n is on server n + c.
             let mut targets = Vec::new();
             for copy in 0..3 {
                 let chain = (server + SERVERS - copy) % SERVERS + 1;
-                targets.push((copy * 10 + chain, slot(chunk)));
+                targets.push((copy * 10 + chain, max(chunk)));
             }
-            targets.push((100 + server, slot(chunk / 4)));
+            targets.push((100 + server, max(chunk / 4)));
             let mut run = vec!["storage".to_owned(), "run".to_owned(), managers.clone()];
             run.extend(["77".to_owned(), (server + 1).to_string()]);
-            for (target, slot) in targets {
+            for (target, max) in targets {
                 let dir = site.dir(&format!("target{target}"));
                 let id = target.to_string();
-                let size = ["--slot-kib", &slot, "--gib", "4"];
+                let size = ["--max-chunk-kib", &max, "--gib", "4"];
                 site.eventually(
                     &[&["storage", "format", &dir, "77", &id], &size[..]].concat(),
                     b"",

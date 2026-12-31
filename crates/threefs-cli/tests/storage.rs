@@ -139,8 +139,8 @@ fn startup_finishes_all_valid_prefixes_before_serving_other_keys() {
         ChunkEngine::open_with_config(
             &store.0.join("local").join(id.to_string()),
             EngineConfig {
-                slot_size: 1 << 20,
-                groups: 16,
+                max_chunk: 1 << 20,
+                regions: 256,
             },
         )
         .unwrap()

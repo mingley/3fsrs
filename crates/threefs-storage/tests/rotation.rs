@@ -44,8 +44,8 @@ impl Cluster {
         ChunkEngine::open_with_config(
             &self.root().join(node.to_string()),
             EngineConfig {
-                slot_size: 1 << 20,
-                groups: 16,
+                max_chunk: 1 << 20,
+                regions: 256,
             },
         )
     }

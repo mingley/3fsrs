@@ -65,6 +65,29 @@ impl ExtentFile {
         self.direct.get_or_init(|| open().ok()).as_ref()
     }
 
+    /// Give the blocks of a range back to the file system, where it can do so.
+    /// They read as zeros then. Elsewhere this leaves them alone.
+    pub(crate) fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{FallocateFlags, fallocate};
+            let flags = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+            match fallocate(&self.writer, flags, offset, len) {
+                // The space is still good for new chunks.
+                Err(Errno::OPNOTSUPP | Errno::NOSYS) => {}
+                result => result?,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.punch_hole(offset, len)
+    }
+
     fn reader(&self) -> &File {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         thread_local!(static THREAD: usize = NEXT.fetch_add(1, Ordering::Relaxed));
@@ -184,6 +207,10 @@ impl Chunk {
 
     /// Verify before returning any bytes to the caller.
     pub fn read(&self) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if (self.file.disk.unreadable.lock().unwrap()).contains(&self.offset) {
+            return Err(read_error(Errno::IO.into()));
+        }
         let len = self.meta.len as usize;
         let mut data = Vec::with_capacity(len);
         // The kernel overwrites every byte. Appending its output to the spare
@@ -329,8 +356,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("3fsrs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let config = EngineConfig {
-            slot_size: 128 << 10,
-            groups: 1,
+            max_chunk: 128 << 10,
+            regions: 4,
         };
         let engine = ChunkEngine::open_with_config(&root, config).unwrap();
         let extents = File::options()
@@ -499,8 +526,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("3fsrs-direct-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let config = EngineConfig {
-            slot_size: 8 << 10,
-            groups: 4,
+            max_chunk: 8 << 10,
+            regions: 5,
         };
         let engine = ChunkEngine::open_with_config(&root, config).unwrap();
         let id = |key: u32| ChunkId::new(key.to_be_bytes());

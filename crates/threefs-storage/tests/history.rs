@@ -241,8 +241,8 @@ impl Cluster {
         let disk = Arc::new(ChunkEngine::open_with_config(
             &self.root.join(node.get().to_string()),
             EngineConfig {
-                slot_size: 1 << 20,
-                groups: 1,
+                max_chunk: 1 << 20,
+                regions: 17,
             },
         )?);
         let replica = Replica::new(disk.clone(), CHAIN, EPOCH, node == TAIL);

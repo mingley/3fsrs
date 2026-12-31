@@ -139,8 +139,20 @@ pub(crate) struct KeyGuard<'a> {
 }
 
 impl KeyGates {
+    fn shard(&self, id: &ChunkId) -> &KeyShard {
+        &self.shards[self.hasher.hash_one(id) as usize % self.shards.len()]
+    }
+
+    /// `None` if someone else owns the key.
+    pub(crate) fn try_lock<'a>(&'a self, id: &'a ChunkId) -> Option<KeyGuard<'a>> {
+        let shard = self.shard(id);
+        let owned = shard.held.lock().unwrap().insert(id.clone());
+        // Not `then_some`. A guard that is built and dropped frees the key.
+        owned.then(|| KeyGuard { shard, id })
+    }
+
     pub(crate) fn lock<'a>(&'a self, id: &'a ChunkId) -> KeyGuard<'a> {
-        let shard = &self.shards[self.hasher.hash_one(id) as usize % self.shards.len()];
+        let shard = self.shard(id);
         let mut held = shard.held.lock().unwrap();
         while held.contains(id) {
             held = shard.released.wait(held).unwrap();
@@ -263,5 +275,18 @@ mod tests {
                 .iter()
                 .all(|s| s.held.lock().unwrap().is_empty())
         );
+    }
+
+    #[test]
+    fn a_refused_attempt_leaves_the_key_to_its_owner() {
+        let keys = KeyGates::default();
+        let id = ChunkId::new(b"key");
+        let owner = keys.lock(&id);
+        for _ in 0..2 {
+            assert!(keys.try_lock(&id).is_none());
+        }
+        drop(owner);
+        let owner = keys.try_lock(&id);
+        assert!(owner.is_some() && keys.try_lock(&id).is_none());
     }
 }

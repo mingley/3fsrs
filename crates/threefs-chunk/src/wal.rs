@@ -1,7 +1,9 @@
 //! One record per metadata transaction. Concurrent transactions share a write
 //! and a sync. A torn batch recovers as a prefix of its records, none of which
 //! were acknowledged. At most one page is ever unsynced.
-//! All integers are little endian. The file header binds the slot geometry.
+//! All integers are little endian. The file header binds the layout
+//! of the extent file. A record names the region, the class that the region has
+//! and the slot, and so the exact bytes that a chunk may use.
 //! Each record carries its own byte offset and two CRC32Cs. The fixed header's
 //! CRC protects the key length, operation and body CRC, so a damaged length
 //! cannot turn a complete record into an apparently incomplete final append.
@@ -32,16 +34,18 @@ use std::sync::Arc;
 
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
 
-use crate::{ChunkMeta, Position};
+use crate::{ChunkMeta, EngineConfig, Position};
 
-const MAGIC: &[u8; 8] = b"3FSWAL\0\x01";
-pub(crate) const FILE_HEADER: usize = 20; // magic/version, slot size, group count, CRC
-const COMPACTED: &[u8; 8] = b"3FSWAL\0\x02";
+const MAGIC: &[u8; 8] = b"3FSWAL\0\x03";
+pub(crate) const FILE_HEADER: usize = 20; // magic/version, largest chunk, region count, CRC
+const COMPACTED: &[u8; 8] = b"3FSWAL\0\x04";
+/// Logs of directories that had slots of one size only.
+const OUTDATED: [&[u8; 8]; 2] = [b"3FSWAL\0\x01", b"3FSWAL\0\x02"];
 pub(crate) const COMPACTED_HEADER: usize = 28; // the same, with the durable length before the CRC
 const RECORD_HEADER: usize = 19; // offset, op, ID length, body CRC, header CRC
 const SECTOR: u64 = 512; // smallest unit that a power cut can lose
 const PAGE: u64 = 4096; // assumed to persist or vanish as a unit, up to a torn tail
-const META_LEN: usize = 17; // chunk version, group, slot, length, data CRC
+const META_LEN: usize = 19; // chunk version, region, class, slot, length, data CRC
 
 const MAX_RECORD: u64 = (RECORD_HEADER + u16::MAX as usize + META_LEN) as u64;
 
@@ -72,25 +76,21 @@ fn corrupt(offset: u64) -> ThreeFsError {
     )
 }
 
-fn file_header(slot_size: u32, groups: u32) -> [u8; FILE_HEADER] {
+fn file_header(config: EngineConfig) -> [u8; FILE_HEADER] {
     let mut header = [0; FILE_HEADER];
     header[..8].copy_from_slice(MAGIC);
-    header[8..12].copy_from_slice(&slot_size.to_le_bytes());
-    header[12..16].copy_from_slice(&groups.to_le_bytes());
+    header[8..12].copy_from_slice(&config.max_chunk.to_le_bytes());
+    header[12..16].copy_from_slice(&config.regions.to_le_bytes());
     let crc = crc32c(&header[..16]);
     header[16..].copy_from_slice(&crc.to_le_bytes());
     header
 }
 
-pub(crate) fn compacted_header(
-    slot_size: u32,
-    groups: u32,
-    durable: u64,
-) -> [u8; COMPACTED_HEADER] {
+pub(crate) fn compacted_header(config: EngineConfig, durable: u64) -> [u8; COMPACTED_HEADER] {
     let mut header = [0; COMPACTED_HEADER];
     header[..8].copy_from_slice(COMPACTED);
-    header[8..12].copy_from_slice(&slot_size.to_le_bytes());
-    header[12..16].copy_from_slice(&groups.to_le_bytes());
+    header[8..12].copy_from_slice(&config.max_chunk.to_le_bytes());
+    header[12..16].copy_from_slice(&config.regions.to_le_bytes());
     header[16..24].copy_from_slice(&durable.to_le_bytes());
     let crc = crc32c(&header[..24]);
     header[24..].copy_from_slice(&crc.to_le_bytes());
@@ -137,8 +137,9 @@ fn encode(
     out.extend_from_slice(id);
     if let Some(meta) = meta {
         out.extend_from_slice(&meta.version.get().to_le_bytes());
-        out.extend_from_slice(&meta.position.group.to_le_bytes());
-        out.push(meta.position.slot);
+        out.extend_from_slice(&meta.position.region.to_le_bytes());
+        out.push(meta.position.class);
+        out.extend_from_slice(&meta.position.slot.to_le_bytes());
         out.extend_from_slice(&meta.len.to_le_bytes());
         out.extend_from_slice(&meta.checksum.to_le_bytes());
     }
@@ -217,11 +218,12 @@ impl Record {
             id,
             version: ChunkVer(u32::from_le_bytes(fields[..4].try_into().unwrap())),
             position: Position {
-                group: u32::from_le_bytes(fields[4..8].try_into().unwrap()),
-                slot: fields[8],
+                region: u32::from_le_bytes(fields[4..8].try_into().unwrap()),
+                class: fields[8],
+                slot: u16::from_le_bytes(fields[9..11].try_into().unwrap()),
             },
-            len: u32::from_le_bytes(fields[9..13].try_into().unwrap()),
-            checksum: u32::from_le_bytes(fields[13..17].try_into().unwrap()),
+            len: u32::from_le_bytes(fields[11..15].try_into().unwrap()),
+            checksum: u32::from_le_bytes(fields[15..19].try_into().unwrap()),
         };
         let record = match op {
             PUT => Self::Put(meta(id)),
@@ -295,8 +297,7 @@ pub(crate) struct Wal {
 impl Wal {
     pub(crate) fn open(
         root: &Path,
-        slot_size: u32,
-        groups: u32,
+        config: EngineConfig,
         mut replay: impl FnMut(Record) -> Result<()>,
     ) -> Result<Self> {
         let mut file = File::options()
@@ -306,7 +307,7 @@ impl Wal {
             .truncate(false)
             .open(root.join("metadata.wal"))?;
         let len = file.metadata()?.len();
-        let (header, durable) = Self::check_header(&file, len, slot_size, groups)?;
+        let (header, durable) = Self::check_header(&file, len, config)?;
         file.seek(SeekFrom::Start(header))?;
 
         let mut offset = header;
@@ -356,22 +357,28 @@ impl Wal {
 
     /// Validate the header, or finish one whose creation was interrupted.
     /// Return its length and the length that was durable from the start.
-    fn check_header(mut file: &File, len: u64, slot_size: u32, groups: u32) -> Result<(u64, u64)> {
+    fn check_header(mut file: &File, len: u64, config: EngineConfig) -> Result<(u64, u64)> {
         let mismatch = || {
             ThreeFsError::new(
                 StatusCode::InvalidArgument,
-                "metadata WAL geometry mismatch",
+                "metadata WAL has another layout",
             )
         };
         let mut actual = [0; COMPACTED_HEADER];
         let n = len.min(COMPACTED_HEADER as u64) as usize;
         file.read_exact(&mut actual[..n])?;
+        if OUTDATED.iter().any(|old| actual[..8] == old[..]) {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "chunk data of an earlier version with slots of one size. Use an empty directory",
+            ));
+        }
         if actual[..8] == COMPACTED[..] {
             let durable = u64::from_le_bytes(actual[16..24].try_into().unwrap());
             if n < COMPACTED_HEADER || actual[24..] != crc32c(&actual[..24]).to_le_bytes() {
                 return Err(corrupt(0));
             }
-            if actual != compacted_header(slot_size, groups, durable) {
+            if actual != compacted_header(config, durable) {
                 return Err(mismatch());
             }
             if !(COMPACTED_HEADER as u64..=len).contains(&durable) {
@@ -379,7 +386,7 @@ impl Wal {
             }
             return Ok((COMPACTED_HEADER as u64, durable));
         }
-        let expected = file_header(slot_size, groups);
+        let expected = file_header(config);
         let n = n.min(FILE_HEADER);
         let actual = &actual[..FILE_HEADER];
         if n < FILE_HEADER {
@@ -513,6 +520,11 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const CONFIG: EngineConfig = EngineConfig {
+        max_chunk: 4096,
+        regions: 4,
+    };
+
     struct LogDir(PathBuf);
 
     impl LogDir {
@@ -533,7 +545,7 @@ mod tests {
 
         fn open(&self) -> Result<(Wal, Vec<Record>)> {
             let mut replayed = Vec::new();
-            let wal = Wal::open(&self.0, 4096, 4, |record| {
+            let wal = Wal::open(&self.0, CONFIG, |record| {
                 replayed.push(record);
                 Ok(())
             })?;
@@ -552,7 +564,8 @@ mod tests {
             id: ChunkId::new([0, 5, 0xff, 7]),
             version: ChunkVer(123),
             position: Position {
-                group: 3,
+                region: 3,
+                class: 2,
                 slot: 255,
             },
             len: 2048,
@@ -658,7 +671,9 @@ mod tests {
             let cut_short = ends.get(complete + 1).is_some_and(|&end| sector < end);
             match log.open() {
                 Ok((mut wal, replayed)) => {
-                    assert!(lost == ends[complete] || cut_short, "lost from {lost}");
+                    // A record may begin with zeros of its own.
+                    let whole = bytes[ends[complete]..lost].iter().all(|&b| b == 0);
+                    assert!(whole || cut_short, "lost from {lost}");
                     assert_eq!(replayed, batch[..complete], "lost from {lost}");
                     if complete < batch.len() {
                         wal.append(&batch[complete..]).unwrap();
@@ -754,17 +769,30 @@ mod tests {
             .append([&Record::Put(sample())])
             .unwrap();
         let bytes = fs::read(dir.path()).unwrap();
-        for (slot_size, groups) in [(8192, 4), (4096, 2)] {
-            let error =
-                Wal::open(&dir.0, slot_size, groups, |_| panic!("wrong geometry")).unwrap_err();
+        for (max_chunk, regions) in [(8192, 4), (4096, 2)] {
+            let config = EngineConfig { max_chunk, regions };
+            let error = Wal::open(&dir.0, config, |_| panic!("wrong geometry")).unwrap_err();
             assert_eq!(error.code(), StatusCode::InvalidArgument);
         }
-        let error = Wal::open(&dir.0, 4096, 4, |_| {
+        let error = Wal::open(&dir.0, CONFIG, |_| {
             Err(ThreeFsError::new(StatusCode::AlreadyExists, "duplicate"))
         })
         .unwrap_err();
         assert_eq!(error.code(), StatusCode::AlreadyExists);
         assert_eq!(fs::read(dir.path()).unwrap(), bytes);
+
+        // Logs of older versions are refused by name, not reported as damage.
+        for old in OUTDATED {
+            let mut old = [old.as_slice(), &[7; 80]].concat();
+            for _ in 0..2 {
+                fs::write(dir.path(), &old).unwrap();
+                let error = dir.open().unwrap_err();
+                assert_eq!(error.code(), StatusCode::VersionMismatch);
+                assert!(error.to_string().contains("empty directory"));
+                assert_eq!(fs::read(dir.path()).unwrap(), old);
+                old.truncate(20);
+            }
+        }
     }
 
     #[test]

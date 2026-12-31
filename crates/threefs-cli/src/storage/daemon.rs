@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use threefs_chunk::{CHUNKS_PER_GROUP, EngineConfig};
+use threefs_chunk::EngineConfig;
 use threefs_core::{NodeId, Result, StatusCode, TargetId, ThreeFsError};
 use threefs_mgmtd::{ManagerClient, SteadyClock};
 use threefs_net::{Security, ServerLimits};
@@ -31,7 +31,7 @@ const WATCH: Duration = Duration::from_millis(500);
 pub(super) const USAGE: &str = "\
 Networked storage servers, one process per host:
 
-       threefs storage format DIR CLUSTER TARGET [--slot-kib N] [--gib N]
+       threefs storage format DIR CLUSTER TARGET [--max-chunk-kib N] [--gib N]
        threefs storage run MANAGERS CLUSTER NODE TARGET=DIR [TARGET=DIR ...]
            [--client ADDR] [--peer ADDR] [--advertise CLIENT,PEER]
            [--connections N] [--peer-connections N] [--scrub-mib N]
@@ -39,11 +39,12 @@ Networked storage servers, one process per host:
 
 Format an empty directory once for each target. TARGET is a number that is
 unique in the cluster, and CLUSTER is the number the managers were formatted
-with. A target holds --gib GiB (default 16) in slots of --slot-kib KiB, a power
-of two from 4 to 1024. This cannot be changed later. Every chunk takes a whole
-slot, for its data and 62 bytes for each client channel that changed it. The
-default of 1024 fits the largest chunk. The smallest slots in a chain limit its
-chunks, and a target with smaller ones than that cannot join it. MANAGERS is a comma-separated list of their addresses.
+with. A target holds --gib GiB (default 16) of chunks up to --max-chunk-kib KiB, a
+multiple of 4 up to 1024. This cannot be changed later. A chunk takes up its data
+and 62 bytes for each client channel that changed it, rounded up to 4 KiB, or by
+up to 1/16 above 64 KiB. The default of 1024 fits every chunk. The smallest such
+limit in a chain is that of its chunks, and a target with a smaller one than that
+cannot join it. MANAGERS is a comma-separated list of their addresses.
 
 Run serves clients on one address (default 127.0.0.1:7800) and replicates with
 other storage servers on another (default 127.0.0.1:7801). It prints
@@ -74,12 +75,12 @@ struct Options {
 }
 
 pub(super) fn format(args: &[String]) -> Result<()> {
-    let (mut slot_kib, mut gib) = (DEFAULT_LAYOUT.slot_size >> 10, 16);
+    let (mut max_chunk_kib, mut gib) = (DEFAULT_LAYOUT.max_chunk >> 10, 16);
     let mut plain = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let option = match arg.as_str() {
-            "--slot-kib" => &mut slot_kib,
+            "--max-chunk-kib" => &mut max_chunk_kib,
             "--gib" => &mut gib,
             _ if arg.starts_with("--") => return Err(invalid(&format!("unknown option {arg}"))),
             _ => {
@@ -99,21 +100,18 @@ pub(super) fn format(args: &[String]) -> Result<()> {
         return Err(invalid("missing target directory"));
     }
     let cluster = cluster_id(cluster)?;
-    let layout = layout(slot_kib, gib)?;
+    let layout = layout(max_chunk_kib, gib)?;
     format_target(Path::new(dir), cluster, target_id(target)?, layout)
 }
 
-fn layout(slot_kib: u32, gib: u32) -> Result<EngineConfig> {
-    if !slot_kib.is_power_of_two() || !(4..=1024).contains(&slot_kib) {
-        return Err(invalid("--slot-kib must be a power of two from 4 to 1024"));
+fn layout(max_chunk_kib: u32, gib: u32) -> Result<EngineConfig> {
+    if !max_chunk_kib.is_multiple_of(4) || !(4..=1024).contains(&max_chunk_kib) {
+        return Err(invalid(
+            "--max-chunk-kib must be a multiple of 4 from 4 to 1024",
+        ));
     }
-    let slot_size = slot_kib << 10;
-    let group = u64::from(slot_size) * CHUNKS_PER_GROUP as u64;
-    let groups = u32::try_from((u64::from(gib) << 30) / group)
-        .ok()
-        .filter(|&groups| groups > 0)
-        .ok_or_else(|| invalid("--gib is out of range"))?;
-    Ok(EngineConfig { slot_size, groups })
+    EngineConfig::with_capacity(max_chunk_kib << 10, u64::from(gib) << 30)
+        .map_err(|_| invalid("--gib is out of range"))
 }
 
 fn cluster_id(value: &str) -> Result<u64> {
@@ -348,13 +346,15 @@ mod tests {
     fn the_layout_is_chosen_when_a_target_is_formatted() -> Result<()> {
         assert_eq!(layout(1024, 16)?, DEFAULT_LAYOUT);
         let small = layout(4, 3)?;
-        assert_eq!((small.slot_size, small.groups), (4096, 3 << 10));
-        for (slot_kib, gib) in [(4, u32::MAX), (0, 1), (2, 1), (48, 1), (2048, 1), (64, 0)] {
-            assert!(layout(slot_kib, gib).is_err(), "{slot_kib} {gib}");
+        assert_eq!((small.max_chunk, small.regions), (4096, 3 << 10));
+        // Half a MiB and a header.
+        assert_eq!(layout(516, 1)?.region_size(), 16 << 20);
+        for (max, gib) in [(4, u32::MAX), (0, 1), (2, 1), (50, 1), (2048, 1), (64, 0)] {
+            assert!(layout(max, gib).is_err(), "{max} {gib}");
         }
         for bad in [
             "/none 1 1 --gib",
-            "/none 1 1 --slot 4",
+            "/none 1 1 --slot-kib 4",
             "/none 1",
             "/none 1 1 --gib x",
         ] {

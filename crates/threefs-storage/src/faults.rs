@@ -9,7 +9,7 @@ use threefs_core::Result;
 mod plan {
     use super::*;
 
-    pub(super) fn check(_: *const ChunkEngine) -> Result<()> {
+    pub(super) fn check(_: *const ChunkEngine, _: bool) -> Result<()> {
         Ok(())
     }
 
@@ -28,7 +28,7 @@ pub(crate) mod plan {
     /// What every write of new data reports.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum WriteFault {
-        /// `ENOSPC`
+        /// `ENOSPC`, except for removals that may use the engine's reserve.
         Full,
         /// `EROFS`
         ReadOnly,
@@ -53,11 +53,12 @@ pub(crate) mod plan {
         reads.push(Arc::downgrade(chunk));
     }
 
-    pub(super) fn check(engine: *const ChunkEngine) -> Result<()> {
+    pub(super) fn check(engine: *const ChunkEngine, reserve: bool) -> Result<()> {
         let writes = WRITES.lock().unwrap();
         let found = writes.iter().find(|(other, _)| other.as_ptr() == engine);
         let error = match found.map(|(_, fault)| fault) {
             None => return Ok(()),
+            Some(WriteFault::Full) if reserve => return Ok(()),
             Some(WriteFault::Full) => io::ErrorKind::StorageFull,
             Some(WriteFault::ReadOnly) => io::ErrorKind::ReadOnlyFilesystem,
             Some(WriteFault::Broken) => io::ErrorKind::Other,
@@ -74,9 +75,10 @@ pub(crate) mod plan {
     }
 }
 
-/// Call before the engine writes data.
-pub(crate) fn write(engine: &ChunkEngine) -> Result<()> {
-    plan::check(engine)
+/// Call before the engine writes data. `reserve` is for data that may use its
+/// reserve.
+pub(crate) fn write(engine: &ChunkEngine, reserve: bool) -> Result<()> {
+    plan::check(engine, reserve)
 }
 
 /// Call before reading the extent of this very handle.

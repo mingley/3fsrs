@@ -82,15 +82,15 @@ fn request(client: u128, sequence: u64) -> RequestId {
 }
 
 impl Cluster {
-    fn new(name: &str, groups: u32) -> Result<Self> {
+    fn new(name: &str, regions: u32) -> Result<Self> {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("guarded-{name}-{}", std::process::id()));
         fs::create_dir(&root)?;
         let net = SimNetwork::new(11, Default::default())?;
         for node in PEERS {
             let config = EngineConfig {
-                slot_size: 1 << 15,
-                groups,
+                max_chunk: 1 << 15,
+                regions,
             };
             let engine = ChunkEngine::open_with_config(&root.join(node.get().to_string()), config)?;
             let replica = Replica::new(Arc::new(engine), ChainId(1), ChainVersion(1), node == TAIL);
@@ -158,7 +158,7 @@ fn code<T: std::fmt::Debug>(result: Result<T>) -> StatusCode {
 
 #[tokio::test]
 async fn a_lost_message_at_any_rpc_never_breaks_a_guarded_update() -> Result<()> {
-    let c = Cluster::new("cuts", 2)?;
+    let c = Cluster::new("cuts", 17)?;
     let mut key = 0_u16;
     // Inspect, two stages, publish and two commits.
     const CALLS: usize = 6;
@@ -255,7 +255,7 @@ async fn a_lost_message_at_any_rpc_never_breaks_a_guarded_update() -> Result<()>
 
 #[tokio::test]
 async fn plain_operations_reject_a_sealed_key_and_versioned_reads_describe_it() -> Result<()> {
-    let c = Cluster::new("sealed", 1)?;
+    let c = Cluster::new("sealed", 9)?;
     let ids: Vec<_> = [b"data", b"none", b"stub", b"tomb"]
         .into_iter()
         .map(|id| ChunkId::new(id.as_slice()))
@@ -351,7 +351,7 @@ async fn plain_operations_reject_a_sealed_key_and_versioned_reads_describe_it() 
 
 #[tokio::test]
 async fn a_dirty_page_shows_committed_versions_only() -> Result<()> {
-    let c = Cluster::new("dirty", 1)?;
+    let c = Cluster::new("dirty", 9)?;
     let key = |k: u8| ChunkId::new([k]);
     let put = |data: &'static str| Mutation::Put(data.into());
     for k in [1, 2] {
@@ -413,7 +413,7 @@ async fn a_dirty_page_shows_committed_versions_only() -> Result<()> {
 #[tokio::test]
 async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
     const REMOVED: u16 = 600;
-    let c = Cluster::new("tombstones", 4)?;
+    let c = Cluster::new("tombstones", 33)?;
     let key = |n: u16| ChunkId::new([b"p".as_slice(), &n.to_be_bytes()].concat());
     for n in 0..REMOVED {
         c.update(&key(n), request(1, 1), at(0), Mutation::Remove)
@@ -491,7 +491,7 @@ async fn long_runs_of_tombstones_still_make_progress() -> Result<()> {
 
 #[tokio::test]
 async fn a_reverse_page_of_one_finds_the_last_live_key_even_when_dirty() -> Result<()> {
-    let c = Cluster::new("reverse", 2)?;
+    let c = Cluster::new("reverse", 17)?;
     let key = |name: &'static str| ChunkId::new(name.as_bytes());
     for name in ["a9", "b1", "b2", "b3", "b4", "b\u{7f}", "c0"] {
         c.update(

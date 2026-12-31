@@ -22,8 +22,8 @@ const PEERS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
 const FORMAT: &[u8] = b"3fsrs-local-chain-v1\n";
 const ROUTED_FORMAT: &[u8] = b"3fsrs-local-chain-v2\n";
 const GEOMETRY: EngineConfig = EngineConfig {
-    slot_size: 1 << 20,
-    groups: 16,
+    max_chunk: 1 << 20,
+    regions: 256,
 };
 
 fn invalid(reason: &'static str) -> ThreeFsError {
@@ -136,11 +136,7 @@ impl LocalChain {
         for (node, disk) in &self.disks {
             let dir = self.root.join(node.get().to_string());
             let space = space(disk, &dir, self.disks.len())?;
-            let free = |space: &ChainSpace| space.slots.saturating_sub(space.used);
-            if least
-                .as_ref()
-                .is_none_or(|least| free(&space) < free(least))
-            {
+            if least.as_ref().is_none_or(|least| space.free < least.free) {
                 least = Some(space);
             }
         }

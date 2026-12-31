@@ -108,11 +108,9 @@ The chunks are as large as storage allows. Four of them, 4.1 MB, took 12.6 MB on
 as three copies and 6.4 MB as 2+1 stripes. The files of the replicated chain do not
 shrink after a conversion. New chunks reuse the space.
 
-Limits: tombstones of removed fragments stay in the chunk store. A fragment takes a
-whole slot, so format fragment targets with slots of the largest chunk divided by
-`k`, rounded up to a power of two: `threefs storage format --slot-kib 256` for 4+2.
-With `k` that is not a power of two, the rounding costs space. If the worker dies right after it moved a stripe,
-fragments on a chain that has left the table but still serves are not removed.
+Limits: tombstones of removed fragments stay in the chunk store and take 4 KiB each.
+Any target can hold fragments, with at most 1/16 of waste above 64 KiB. If the worker
+dies right after it moved a stripe, fragments on a chain that has left the table but still serves are not removed.
 
 ## Experiment: stripe new data directly
 
@@ -228,9 +226,7 @@ for a lost fragment chain, also for chunks that the worker had converted.
 
 Limits:
 
-* A descriptor takes a whole slot in each replicated target. An unused slot costs one
-  disk block, but a slot that held data before keeps its space. The replicated targets
-  need as many slots as there are chunks, striped or not.
+* A descriptor takes 4 KiB, or 8 KiB if it is a long one, in each replicated target.
 * Fragments of deleted or replaced stripes go away when the worker runs, not before.
 * Writes to an ordinary file through a mount are striped only if one system call
   covers a whole chunk, because each call has to be durable when it returns. Files in

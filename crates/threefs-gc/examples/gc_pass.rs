@@ -1,6 +1,6 @@
 //! How long a cache pass takes on a filled table, and what it does to clients.
 //!
-//! `gc_pass BINARY DIR BLOBS BYTES SLOT_KIB [READS] [WRITES] [PAIRS] [OPTION ...]`
+//! `gc_pass BINARY DIR BLOBS BYTES MAX_CHUNK_KIB [READS] [WRITES] [PAIRS] [OPTION ...]`
 //!
 //! BINARY is a release build of `threefs`. This starts one manager and three
 //! storage servers from it, each a process of its own, with four chains over
@@ -100,7 +100,7 @@ impl Site<'_> {
 }
 
 /// The address of the manager, its process, and the servers with their commands.
-fn start(site: &Site, slot_kib: &str) -> (String, Process, Vec<Vec<String>>, Vec<Process>) {
+fn start(site: &Site, max_chunk_kib: &str) -> (String, Process, Vec<Vec<String>>, Vec<Process>) {
     let probes: Vec<_> = (0..=2 * SERVERS)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -120,7 +120,7 @@ fn start(site: &Site, slot_kib: &str) -> (String, Process, Vec<Vec<String>>, Vec
             .map(|chain| {
                 let id = (chain * 10 + server).to_string();
                 let dir = site.path(&format!("target{id}"));
-                let size = ["--slot-kib", slot_kib, "--gib", "8"];
+                let size = ["--max-chunk-kib", max_chunk_kib, "--gib", "8"];
                 site.call(
                     &[&["storage", "format", &dir, "77", &id][..], &size].concat(),
                     "",
@@ -261,9 +261,9 @@ impl Load {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [binary, dir, blobs, len, slot_kib, rates @ ..] = &args[..] else {
+    let [binary, dir, blobs, len, max_chunk_kib, rates @ ..] = &args[..] else {
         panic!(
-            "usage: gc_pass BINARY DIR BLOBS BYTES SLOT_KIB [READS] [WRITES] [PAIRS] [OPTION ...]"
+            "usage: gc_pass BINARY DIR BLOBS BYTES MAX_CHUNK_KIB [READS] [WRITES] [PAIRS] [OPTION ...]"
         );
     };
     let rate = |n: usize, default| rates.get(n).map_or(default, |r| r.parse().expect("rate"));
@@ -273,7 +273,7 @@ fn main() -> Result<()> {
         binary,
         dir: Path::new(dir),
     };
-    let (managers, _manager, commands, mut servers) = start(&site, slot_kib);
+    let (managers, _manager, commands, mut servers) = start(&site, max_chunk_kib);
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let config = ClusterConfig::default();

@@ -961,17 +961,20 @@ impl Replica {
         }
         self.early.remove(id);
         let enter = || {
-            faults::write(&self.engine)?;
-            let id = id.clone();
-            if self.tail || install {
-                self.engine.put(id, image.version, &image.bytes)
-            } else {
-                self.engine.stage(id, image.version, &image.bytes)
-            }
+            // A full disk still takes the removal of a chunk, as it makes room.
+            let reserve = previous > 0 && value::is_tombstone(&image);
+            faults::write(&self.engine, reserve)?;
+            let write = match (self.tail || install, reserve) {
+                (true, false) => ChunkEngine::put,
+                (true, true) => ChunkEngine::put_from_reserve,
+                (false, false) => ChunkEngine::stage,
+                (false, true) => ChunkEngine::stage_from_reserve,
+            };
+            write(&self.engine, id.clone(), image.version, &image.bytes)
         };
         let chunk = match enter() {
             // Early images must not make the disk full.
-            Err(e) if self.full(&e) && self.early.clear() => enter(),
+            Err(e) if e.code() == StatusCode::NoSpace && self.early.clear() => enter(),
             result => result,
         }
         .map_err(|error| self.explain(error))?;
@@ -980,23 +983,12 @@ impl Replica {
         Ok(Reply::Ack)
     }
 
-    /// Whether the engine or the file system has no space for more data. Not if
-    /// it was the log that could not grow, because then the engine has failed.
-    fn full(&self, error: &ThreeFsError) -> bool {
-        matches!(error.code(), StatusCode::Unavailable | StatusCode::NoSpace)
-            && self.engine.ensure_healthy().is_ok()
-    }
-
-    /// Give every full disk the same code, and no other failure.
+    /// A log that could not grow is a failed disk, not a full one.
     fn explain(&self, error: ThreeFsError) -> ThreeFsError {
-        let code = if self.full(&error) {
-            StatusCode::NoSpace
-        } else if error.code() == StatusCode::NoSpace {
-            StatusCode::Unavailable
-        } else {
-            return error;
-        };
-        ThreeFsError::new(code, error.message())
+        if error.code() == StatusCode::NoSpace && self.engine.ensure_healthy().is_err() {
+            return ThreeFsError::new(StatusCode::Unavailable, error.message());
+        }
+        error
     }
 
     /// Whether `version` is the next one of a key without a write in progress.
@@ -1011,7 +1003,7 @@ impl Replica {
         if !self.follows(&id, image.version)? {
             return Err(not_prepared());
         }
-        let data = faults::write(&self.engine)
+        let data = faults::write(&self.engine, false)
             .and_then(|()| self.engine.prepare(id, image.version, &image.bytes));
         let data = data.map_err(|error| self.explain(error))?;
         let retained = Retained::of(image, |bytes| data.block_sums(bytes));
@@ -1193,8 +1185,8 @@ mod tests {
     async fn partial_reads_match_whole_ones_across_versions() -> Result<()> {
         let disk = Disk::new();
         let config = threefs_chunk::EngineConfig {
-            slot_size: 1 << 20,
-            groups: 1,
+            max_chunk: 1 << 20,
+            regions: 17,
         };
         let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
         let r = Replica::new(engine, CHAIN, EPOCH, false);
@@ -1452,11 +1444,11 @@ mod tests {
     fn early_images_change_nothing_and_give_way_to_real_writes() -> Result<()> {
         let disk = Disk::new();
         let config = threefs_chunk::EngineConfig {
-            slot_size: 4096,
-            groups: 1,
+            max_chunk: 4096,
+            regions: 2,
         };
         let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
-        let slots = threefs_chunk::CHUNKS_PER_GROUP;
+        let slots = 256;
         let r = Replica::new(Arc::clone(&engine), CHAIN, EPOCH, true);
         let prepare = |key: u16, attempt, version| -> Result<()> {
             let image = image(version, b"early");
@@ -1503,6 +1495,62 @@ mod tests {
         assert!(prepare(999, 1, 1).is_err());
         run(&r, Request::Publish(image(3, b"three")))?;
         assert_eq!(engine.used_slots(), 1);
+        Ok(())
+    }
+
+    /// On every member of a chain, and with and without a separate commit.
+    #[test]
+    fn a_full_disk_takes_the_removal_of_every_value_and_of_nothing_else() -> Result<()> {
+        for tail in [true, false] {
+            let disk = Disk::new();
+            let config = threefs_chunk::EngineConfig {
+                max_chunk: 64 << 10,
+                regions: 3,
+            };
+            let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
+            let r = Replica::new(Arc::clone(&engine), CHAIN, EPOCH, tail);
+            let run = |key: u32, request: Request| {
+                let id = ChunkId::new(key.to_be_bytes());
+                Reply::decode(&r.handle(request.packet(CHAIN, EPOCH, &id, 100)?)?)
+            };
+            let write = |key: u32, image: Image| -> Result<()> {
+                if tail {
+                    return run(key, Request::Publish(image)).map(drop);
+                }
+                let version = image.version;
+                run(key, Request::Stage(image))?;
+                run(key, Request::Commit(version)).map(drop)
+            };
+            let large = image(1, &[7; 60_000]);
+            let removed = update(Some(&large), crate::Mutation::Remove);
+            let mut count = 0;
+            while write(count, large.clone()).is_ok() {
+                count += 1;
+            }
+            assert_eq!(count, 2 * 16 + 2);
+            let full = |result: Result<()>| {
+                assert_eq!(result.unwrap_err().code(), StatusCode::NoSpace);
+            };
+            full(write(0, image(2, b"small")));
+            // This would take up space and free none.
+            let request = crate::RequestId {
+                client: threefs_core::ClientId(1),
+                channel: threefs_core::ChannelId(1),
+                sequence: threefs_core::ChannelSeqNum(1),
+            };
+            let absent = crate::Guard::Version(ChunkVer(0));
+            let (op, flags) = (crate::Mutation::Remove, Default::default());
+            let value::Outcome::Update(fence) =
+                value::apply_guarded(None, request, absent, &op, flags)?
+            else {
+                unreachable!()
+            };
+            full(write(count, fence));
+            for key in 0..count {
+                write(key, removed.clone())?;
+            }
+            write(count, large.clone())?;
+        }
         Ok(())
     }
 
@@ -1663,10 +1711,7 @@ mod tests {
             .write(true)
             .open(disk.0.join("extents.bin"))?;
         for slot in 0..2 {
-            file.write_all_at(
-                b"!",
-                slot * u64::from(threefs_chunk::EngineConfig::default().slot_size),
-            )?;
+            file.write_all_at(b"!", slot * 4096)?;
         }
         assert_eq!(
             run(&replica, Request::Read)?,
@@ -1711,8 +1756,7 @@ mod tests {
 
         let path = disk.0.join("extents.bin");
         let chunk = r.engine.get(&ChunkId::new([1]))?;
-        let offset = u64::from(chunk.meta().position.slot)
-            * u64::from(threefs_chunk::EngineConfig::default().slot_size);
+        let offset = r.engine.config().offset(chunk.meta().position);
         fs::OpenOptions::new()
             .write(true)
             .open(path)?
@@ -1955,8 +1999,8 @@ mod tests {
             Arc::new(ChunkEngine::open_with_config(
                 &disk.0,
                 threefs_chunk::EngineConfig {
-                    slot_size: 1 << 20,
-                    groups: 1,
+                    max_chunk: 1 << 20,
+                    regions: 17,
                 },
             )?),
             CHAIN,
@@ -2040,8 +2084,8 @@ mod tests {
     fn surveys_read_little_and_agree_with_whole_listings() -> Result<()> {
         let disk = Disk::new();
         let config = threefs_chunk::EngineConfig {
-            slot_size: 1 << 20,
-            groups: 1,
+            max_chunk: 1 << 20,
+            regions: 17,
         };
         let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
         let r = Replica::new(engine, CHAIN, EPOCH, true);
@@ -2137,7 +2181,7 @@ mod tests {
         let extents = fs::File::options()
             .write(true)
             .open(disk.0.join("extents.bin"))?;
-        let slot = u64::from(r.engine.get(&id)?.meta().position.slot) << 20;
+        let slot = r.engine.config().offset(r.engine.get(&id)?.meta().position);
         let live = EntryState::Live(90_000);
         extents.write_all_at(&[0xff], slot + 100)?;
         // Block checksums find it, although a survey does not promise that.
@@ -2156,8 +2200,8 @@ mod tests {
     fn a_page_stops_after_its_share_of_disk_reads() -> Result<()> {
         let disk = Disk::new();
         let config = threefs_chunk::EngineConfig {
-            slot_size: 1 << 20,
-            groups: 1,
+            max_chunk: 1 << 20,
+            regions: 17,
         };
         let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
         let r = Replica::new(engine, CHAIN, EPOCH, true);

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use threefs_core::{ChunkId, ChunkVer, StatusCode, crc32c};
 
 use crate::checkpoint::{LOG, NEXT_LOG};
-use crate::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig, Position};
+use crate::{ChunkEngine, EngineConfig, Position};
 
 const CRASH: i32 = 73;
 static EXIT_AT: OnceLock<String> = OnceLock::new();
@@ -25,14 +25,21 @@ pub(super) fn cut(name: &str) {
 
 const OLD: &[u8] = b"previous contents";
 const NEW: &[u8] = &[0xbc; 64];
+const LARGE: &[u8] = &[0xbd; 8192];
 const HOLE: u8 = 94;
+/// Slots of the smallest class in a region.
+const SLOTS: usize = 256;
 const CONFIG: EngineConfig = EngineConfig {
-    slot_size: 64,
-    groups: 2,
+    max_chunk: 16 << 10,
+    regions: 3,
 };
 
 fn key() -> ChunkId {
     ChunkId::new(b"subject")
+}
+
+fn large() -> ChunkId {
+    ChunkId::new(b"large")
 }
 
 fn open(root: &Path) -> ChunkEngine {
@@ -54,6 +61,9 @@ fn run_child(op: &str) -> ! {
     match op {
         "put" => {
             db.put(key(), ChunkVer(2), NEW).unwrap();
+        }
+        "squeeze" => {
+            db.put(large(), ChunkVer(1), LARGE).unwrap();
         }
         "stage" => {
             db.stage(key(), ChunkVer(2), NEW).unwrap();
@@ -85,7 +95,7 @@ fn prepare(root: &Path, op: &str) {
     // Leave the log full, so that the operation under test reserves more.
     db.metadata.writer.lock().unwrap().reserves = op == "rewrite";
     if op == "compact" {
-        // One live chunk in the second group and just one possible destination.
+        // One live chunk in the second region and just one possible destination.
         for i in 0..=u8::MAX {
             db.put(ChunkId::new([i]), ChunkVer(1), &[i]).unwrap();
         }
@@ -97,11 +107,22 @@ fn prepare(root: &Path, op: &str) {
         db.remove(&key()).unwrap();
     }
     db.put(key(), ChunkVer(1), OLD).unwrap();
+    if op == "squeeze" {
+        // Both regions belong to other classes. The larger slots are not a good
+        // fit, but the small chunks can move there.
+        for i in 0..10 {
+            db.put(ChunkId::new([i]), ChunkVer(1), &filler(i)).unwrap();
+        }
+    }
     if op == "compact" {
         db.remove(&ChunkId::new([HOLE])).unwrap();
     } else if matches!(op, "commit" | "deferred" | "discard") {
         db.stage(key(), ChunkVer(2), NEW).unwrap();
     }
+}
+
+fn filler(i: u8) -> Vec<u8> {
+    vec![i; if i.is_multiple_of(2) { 1 } else { 12 << 10 }]
 }
 
 fn check_value(db: &ChunkEngine, removed: bool, replaced: bool) {
@@ -120,7 +141,11 @@ fn check_replay(root: &Path, op: &str, point: &str) {
     // A completed write, even before fsync, is visible across process death.
     // A short append must be trimmed back to the last complete transaction.
     let truncated = matches!(point, "truncated" | "truncate_synced");
-    let applied = truncated || matches!(point, "wal_written" | "wal_synced" | "published");
+    let applied = truncated
+        || matches!(
+            point,
+            "wal_written" | "wal_synced" | "published" | "punched"
+        );
     let removed = matches!(op, "remove" | "deferred") && applied;
     let replaced = matches!(op, "put" | "commit") && applied;
     let staged = matches!(
@@ -139,24 +164,39 @@ fn check_replay(root: &Path, op: &str, point: &str) {
     assert!(!root.join(NEXT_LOG).exists());
     check_value(&db, removed, replaced);
     if op == "compact" {
-        let groups = if truncated { 1 } else { 2 };
+        let regions = if truncated { 1 } else { 2 };
         assert_eq!(
             fs::metadata(root.join("extents.bin")).unwrap().len(),
-            groups * CONFIG.group_bytes()
+            regions * CONFIG.region_size()
         );
+        let first = Position {
+            region: 0,
+            class: 0,
+            slot: 0,
+        };
         let expected = if applied {
             Position {
-                group: 0,
-                slot: HOLE,
+                slot: HOLE.into(),
+                ..first
             }
         } else {
-            Position { group: 1, slot: 0 }
+            Position { region: 1, ..first }
         };
         assert_eq!(db.get(&key()).unwrap().meta().position, expected);
-        assert_eq!(db.used_slots(), CHUNKS_PER_GROUP);
+        assert_eq!(db.used_slots(), SLOTS);
         for i in (0..=u8::MAX).filter(|&i| i != HOLE) {
             assert_eq!(db.get(&ChunkId::new([i])).unwrap().read().unwrap(), [i]);
         }
+    } else if op == "squeeze" {
+        assert_eq!(db.used_slots(), 11);
+        assert_eq!(db.active_regions(), if applied { 1 } else { 2 });
+        db.put(large(), ChunkVer(1), LARGE).unwrap();
+        for i in 0..10 {
+            let chunk = db.get(&ChunkId::new([i])).unwrap();
+            assert_eq!(chunk.read().unwrap(), filler(i));
+        }
+        assert_eq!(db.get(&large()).unwrap().read().unwrap(), LARGE);
+        return;
     } else {
         assert_eq!(db.used_slots(), usize::from(!removed) + usize::from(staged));
     }
@@ -219,7 +259,7 @@ fn recovered_state_at_each_cut() {
         "wal_synced",
         "published",
     ];
-    let truncation = ["truncated", "truncate_synced"];
+    let truncation = ["punched", "truncated", "truncate_synced"];
     let rewrite = [
         "rewrite_partial",
         "rewrite_synced",
@@ -227,11 +267,11 @@ fn recovered_state_at_each_cut() {
         "rewrite_durable",
     ];
     for op in [
-        "put", "stage", "commit", "deferred", "discard", "remove", "compact", "rewrite",
+        "put", "stage", "commit", "deferred", "discard", "remove", "compact", "squeeze", "rewrite",
     ] {
         let baseline = scratch.0.join(op);
         prepare(&baseline, op);
-        let writes_data = matches!(op, "put" | "stage" | "compact");
+        let writes_data = matches!(op, "put" | "stage" | "compact" | "squeeze");
         let points = data
             .iter()
             .filter(|_| writes_data)

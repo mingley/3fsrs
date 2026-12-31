@@ -150,7 +150,7 @@ async fn stripes_survive_restarts_lost_disks_and_damage() -> Result<()> {
     let extents = disk::store_dir(&root.0, layout.chains[0]).join("extents.bin");
     let file = File::options().read(true).write(true).open(extents)?;
     let mut slot = vec![0; 100];
-    for offset in (0..file.metadata()?.len()).step_by(SLOT as usize) {
+    for offset in (0..file.metadata()?.len()).step_by(4096) {
         file.read_exact_at(&mut slot, offset)?;
         slot.iter_mut().for_each(|byte| *byte ^= 0x55);
         file.write_all_at(&slot, offset)?;

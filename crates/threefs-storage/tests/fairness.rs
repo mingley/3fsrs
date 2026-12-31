@@ -73,8 +73,8 @@ async fn replay(inference: Uid) -> Result<()> {
         let disk = ChunkEngine::open_with_config(
             &root.0.join(node.get().to_string()),
             EngineConfig {
-                slot_size: 1 << 20,
-                groups: 1,
+                max_chunk: 1 << 20,
+                regions: 17,
             },
         )?;
         let replica = Replica::new(Arc::new(disk), id, epoch, node == PEERS[2]);

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags,
     NodeId, Result, StatusCode,
@@ -22,8 +22,8 @@ const PEERS: [NodeId; 3] = [HEAD, MIDDLE, TAIL];
 const CHAIN: ChainId = ChainId(18);
 const EPOCH: ChainVersion = ChainVersion(5);
 const CONFIG: EngineConfig = EngineConfig {
-    slot_size: 1 << 20,
-    groups: 1,
+    max_chunk: 1 << 20,
+    regions: 17,
 };
 
 struct Disks(PathBuf);
@@ -204,9 +204,7 @@ fn corrupt_middle_extent_fails_reads_verify_and_resync() -> Result<()> {
     })?;
     // Change only the final payload byte. Leave the WAL and stored CRC intact.
     let meta = disks.open(MIDDLE)?.get(&id)?.meta().clone();
-    let slot =
-        u64::from(meta.position.group) * CHUNKS_PER_GROUP as u64 + u64::from(meta.position.slot);
-    let offset = slot * u64::from(CONFIG.slot_size) + u64::from(meta.len) - 1;
+    let offset = CONFIG.offset(meta.position) + u64::from(meta.len) - 1;
     let file = File::options()
         .read(true)
         .write(true)

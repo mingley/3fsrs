@@ -437,7 +437,7 @@ impl NextLog {
 
     /// Seal everything written so far as durable content.
     fn finish(&mut self, config: EngineConfig, reserve: bool) -> Result<()> {
-        let header = wal::compacted_header(config.slot_size, config.groups, self.len);
+        let header = wal::compacted_header(config, self.len);
         self.file.write_all_at(&header, 0)?;
         self.reserved = if reserve {
             wal::write_zeros(&self.file, self.len)?
@@ -457,8 +457,8 @@ mod tests {
     use threefs_core::ChunkVer;
 
     const CONFIG: EngineConfig = EngineConfig {
-        slot_size: 64,
-        groups: 1,
+        max_chunk: 16 << 10,
+        regions: 5,
     };
 
     struct Dir(PathBuf);
@@ -490,6 +490,12 @@ mod tests {
 
     fn id(n: usize) -> ChunkId {
         ChunkId::new((n as u32).to_be_bytes())
+    }
+
+    /// Bytes for slots of three classes.
+    fn data(n: usize, version: ChunkVer) -> Vec<u8> {
+        let len = [16, 5000, 9000][(n + version.get() as usize) % 3];
+        vec![n as u8; len]
     }
 
     fn state(db: &ChunkEngine) -> Vec<(ChunkMeta, bool)> {
@@ -556,12 +562,12 @@ mod tests {
                     let (db, done) = (&db, &done);
                     scope.spawn(move || {
                         for step in 0..600 {
-                            // 240 keys in 256 slots, so freed slots move
-                            // between distant keys at once.
+                            // Freed slots move between distant keys at once,
+                            // and now and then between classes.
                             let n = (step * 7 % 40) * WRITERS + part;
                             let old = db.get(&id(n)).ok().map_or(0, |c| c.meta().version.get());
                             let next = ChunkVer(old + 1);
-                            let data = [n as u8; 16];
+                            let data = data(n, next);
                             match step % 5 {
                                 0 if old != 0 => db.remove(&id(n)).unwrap(),
                                 1 | 2 => {
@@ -586,6 +592,9 @@ mod tests {
                 }
                 while done.load(Ordering::SeqCst) < WRITERS {
                     db.compact_log().unwrap();
+                    if during % 4 == 0 {
+                        db.compact_once().unwrap();
+                    }
                     during += 1;
                 }
             });
@@ -596,7 +605,8 @@ mod tests {
             assert_eq!(state(&db), before, "round {round}");
             for (meta, _) in before {
                 let n = u32::from_be_bytes(meta.id.as_bytes().try_into().unwrap());
-                assert_eq!(db.get(&meta.id).unwrap().read().unwrap(), [n as u8; 16]);
+                let data = data(n as usize, meta.version);
+                assert_eq!(db.get(&meta.id).unwrap().read().unwrap(), data);
             }
         }
     }

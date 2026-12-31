@@ -74,7 +74,7 @@ fn worker<C: Chains>(chains: C) -> EcWorker<C> {
 }
 
 fn value(seed: usize) -> Bytes {
-    // The test servers have slots of 4 KiB.
+    // The test servers take chunks of up to 4 KiB.
     let len = 1500 + seed * 251;
     (0..len)
         .map(|i| (i.wrapping_mul(31 + seed) >> 3) as u8)

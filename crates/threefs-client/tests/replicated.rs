@@ -91,8 +91,8 @@ fn chain(dir: &Dir, id: ChainId, seed: u64, per_mille: u64) -> Member {
     let net = SimNetwork::new(seed, Default::default()).unwrap();
     for node in PEERS {
         let config = EngineConfig {
-            slot_size: 1 << 15,
-            groups: 2,
+            max_chunk: 1 << 15,
+            regions: 17,
         };
         let name = format!("{}-{seed}-{}", id.get(), node.get());
         let engine = ChunkEngine::open_with_config(&dir.0.join(name), config).unwrap();
@@ -501,8 +501,8 @@ fn everything_survives_a_restart_of_the_whole_cluster() {
         let file = fs.open(&user, at("open"), options).await.unwrap();
         assert_eq!(file.read_at(0, 1 << 20).await.unwrap(), data[..100_000]);
         // Not through the metadata service, which remembers the last answer.
-        // What is free also depends on the disk. One copy counts, and each
-        // chunk takes a whole slot.
+        // What is free also depends on the disk. One copy counts, and a
+        // short chunk takes one page.
         let used = async || {
             let chains = [ChainId(1), ChainId(2)];
             let space = store.stats(&chains).await.unwrap();
@@ -516,7 +516,7 @@ fn everything_survives_a_restart_of_the_whole_cluster() {
         let file = fs.open(&user, at("small"), options).await.unwrap();
         file.write_at(0, data.slice(..10)).await.unwrap();
         file.close().await.unwrap();
-        assert_eq!(used().await - before, 1 << 20);
+        assert_eq!(used().await - before, 4096);
         fs.remove(&user, at("d"), RemoveKind::Recursive)
             .await
             .unwrap();

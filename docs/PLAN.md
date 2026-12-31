@@ -49,9 +49,8 @@ Acceptance:
 ## Phase 2 — pure-Rust chunk engine (`threefs-chunk`, local implementation)
 
 Deliverables:
-- 256-slot extent-group allocator (`[u64; 4]` bitsets, `active_groups` /
-  `allocated_groups` / `unallocated_groups`, size classes from 64 KiB to 64 MiB,
-  configurable small-test geometry so tests stay fast without needing 5,632 FDs).
+- Allocator with size classes from 4 KiB to 64 MiB in one extent file. Regions
+  change their class as needed. Configurable small-test geometry keeps tests fast.
 - Crash-atomic WAL + metadata store mapping `chunk_id -> ChunkMeta`,
   `group_id -> GroupState`, and `chunk_pos -> chunk_id`.
 - Copy-on-write chunk updates and `Arc<Chunk>` read-handle lifetime tracking

@@ -28,8 +28,8 @@ const CHAIN: ChainId = ChainId(1);
 const EPOCH: ChainVersion = ChainVersion(9);
 const KEYS: u8 = 2;
 const CONFIG: EngineConfig = EngineConfig {
-    slot_size: 4096,
-    groups: 2,
+    max_chunk: 4096,
+    regions: 3,
 };
 
 type Reply = Pin<Box<dyn Future<Output = Result<MessagePacket>> + Send>>;

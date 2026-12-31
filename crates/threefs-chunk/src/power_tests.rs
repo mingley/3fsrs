@@ -17,17 +17,20 @@ use threefs_core::{ChunkId, ChunkVer, Result, StatusCode};
 use crate::allocator::Allocator;
 use crate::checkpoint::{LOG, NEXT_LOG};
 use crate::chunk::ExtentFile;
-use crate::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use crate::{ChunkEngine, EngineConfig};
 
 const CONFIG: EngineConfig = EngineConfig {
-    slot_size: 64,
-    groups: 3,
+    max_chunk: 64 << 10,
+    regions: 7,
 };
+/// Slots of the smallest class in a region.
+const SLOTS: usize = 256;
 const BLOCK: usize = 512;
 
 pub(crate) enum Op {
     Write(u64, Vec<u8>),
     Len(u64),
+    Punch(u64, u64),
     Sync,
     LogWrite(u64),
     LogSync(u64),
@@ -106,6 +109,8 @@ pub(crate) struct Disk {
     // Fail the nth sync from now. Linux reports a writeback error only once
     // per descriptor, so later syncs succeed without the lost pages.
     fail_sync: AtomicU32,
+    /// Chunks that cannot be read, by their offset.
+    pub(crate) unreadable: Mutex<Vec<u64>>,
 }
 
 // These shadow the methods that `ExtentFile` derefs to.
@@ -128,6 +133,10 @@ impl ExtentFile {
 
     pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
         self.traced(Op::Len(len), || (**self).set_len(len))
+    }
+
+    pub(crate) fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.traced(Op::Punch(offset, len), || self.punch_hole(offset, len))
     }
 
     pub(crate) fn sync_data(&self) -> io::Result<()> {
@@ -188,6 +197,12 @@ fn value(key: usize, version: u32) -> Vec<u8> {
     word.repeat(8)
 }
 
+/// The same, in slots of four classes.
+fn mixed(key: usize, version: u32) -> Vec<u8> {
+    let pages = [0, 1, 3, 15][(key + version as usize) % 4];
+    value(key, version).repeat(pages * 64 + 1)
+}
+
 /// Committed and pending versions of one key.
 type State = (Option<u32>, Option<u32>);
 
@@ -246,7 +261,7 @@ fn mutate(
             }
             1 | 2 => {
                 step(trace, history, (live, Some(v)), || {
-                    db.stage(id(key), version, &value(key, v))
+                    db.stage(id(key), version, &mixed(key, v))
                 })?;
                 if rng.below(3) == 0 {
                     step(trace, history, (live, None), || {
@@ -271,22 +286,27 @@ fn mutate(
             }
             _ => {
                 live = Some(v);
-                // Data without a record shows nowhere, so it is no step.
+                // Data without a record shows nowhere, so it is no step. It gets
+                // no room if that would take work.
+                let prepare = |v| match db.prepare(id(key), version, &mixed(key, v)) {
+                    Err(e) if e.code() == StatusCode::NoSpace => Ok(None),
+                    result => result.map(Some),
+                };
                 let ahead = match rng.below(3) {
                     0 => {
-                        drop(db.prepare(id(key), version, &value(key, v + 100))?);
-                        Some(db.prepare(id(key), version, &value(key, v))?)
+                        drop(prepare(v + 100)?);
+                        prepare(v)?
                     }
                     _ => None,
                 };
                 step(trace, history, (live, None), || match ahead {
                     Some(prepared) => db.put_prepared(prepared),
-                    None => db.put(id(key), version, &value(key, v)),
+                    None => db.put(id(key), version, &mixed(key, v)),
                 })?;
             }
         }
         if let Some(old) = old {
-            assert_eq!(old.read().unwrap(), value(key, old.meta().version.get()));
+            assert_eq!(old.read().unwrap(), mixed(key, old.meta().version.get()));
         }
     }
     Ok(())
@@ -342,6 +362,10 @@ fn lose_power(
             }
             Op::Len(len) if certain(event.end) || rng.below(2) == 0 => {
                 data.resize(*len as usize, 0);
+            }
+            Op::Punch(offset, len) if certain(event.end) || rng.below(2) == 0 => {
+                let end = data.len().min((offset + len) as usize);
+                data[*offset as usize..end].fill(0);
             }
             // The directory still names the log from before the rename.
             Op::LogWrite(_) | Op::LogSync(_) | Op::LogReserve(_) | Op::LogSwap { .. }
@@ -424,8 +448,17 @@ fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: 
             let bytes = chunk
                 .read()
                 .unwrap_or_else(|e| panic!("{context}: key {key} version {version}: {e}"));
-            assert_eq!(bytes, value(key, version), "{context}: key {key}");
+            assert_eq!(bytes, mixed(key, version), "{context}: key {key}");
         }
+    }
+}
+
+/// Counts a writer out, even one that panics. Others wait for that.
+struct Done<'a>(&'a AtomicUsize);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -433,27 +466,29 @@ fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: 
 fn acknowledged_state_survives_power_loss_at_any_instant() {
     const WRITERS: usize = 8;
     const FILLER: usize = 1000;
+    const FILLERS: usize = 144;
     let runs: u64 = std::env::var("THREEFS_POWER_RUNS").map_or(8, |n| n.parse().unwrap());
     let scratch = Scratch::new("power");
-    let mut swaps = 0;
+    let (mut swaps, mut punches) = (0, 0);
     for seed in 0..runs {
         let mut rng = Rng(seed);
         let root = scratch.0.join(format!("live-{seed}"));
         let db = ChunkEngine::open_with_config(&root, CONFIG).unwrap();
-        // Writers start above a full group whose holes later draw compaction.
+        // The largest class fills several regions, and there are few of them.
+        // So they change hands, and some writes have to make room first.
         let mut histories = BTreeMap::new();
         thread::scope(|scope| {
             let db = &db;
             for part in 0..16 {
                 scope.spawn(move || {
-                    for n in (part..CHUNKS_PER_GROUP).step_by(16) {
+                    for n in (part..FILLERS).step_by(16) {
                         let key = FILLER + n;
-                        db.put(id(key), ChunkVer(1), &value(key, 1)).unwrap();
+                        db.put(id(key), ChunkVer(1), &mixed(key, 1)).unwrap();
                     }
                 });
             }
         });
-        for n in 0..CHUNKS_PER_GROUP {
+        for n in 0..FILLERS {
             histories.insert(
                 FILLER + n,
                 History(vec![(0, Some(0), (Some(1), None))], vec![]),
@@ -488,17 +523,24 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
                 let mut rng = Rng(seed << 8 | key as u64);
                 scope.spawn(move || {
                     // An injected failure ends the run early.
-                    let _ = mutate(db, trace, history, key, &mut rng);
-                    writing.fetch_sub(1, Ordering::SeqCst);
+                    let _done = Done(writing);
+                    let result = mutate(db, trace, history, key, &mut rng);
+                    // There was always room.
+                    assert!(result.is_ok() || db.ensure_healthy().is_err(), "{result:?}");
                 });
             }
+            scope.spawn(move || {
+                while writing.load(Ordering::SeqCst) > 0 && db.tidy().is_ok() {
+                    thread::yield_now();
+                }
+            });
             scope.spawn(
                 move || {
                     while writing.load(Ordering::SeqCst) > 0 && db.compact_log().is_ok() {}
                 },
             );
             scope.spawn(move || {
-                for (n, (key, history)) in keys.take(64).enumerate() {
+                for (n, (key, history)) in keys.enumerate() {
                     if log_fault == Some(n) {
                         db.metadata.writer.lock().unwrap().fail_next_sync();
                     }
@@ -515,10 +557,9 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         let mut events = std::mem::take(&mut *trace.events.lock().unwrap());
         events.sort_by_key(|e| e.begin);
         let end = trace.tick();
-        swaps += events
-            .iter()
-            .filter(|e| matches!(e.op, Op::LogSwap { .. }))
-            .count();
+        let count = |kind: fn(&Op) -> bool| events.iter().filter(|e| kind(&e.op)).count();
+        swaps += count(|op| matches!(op, Op::LogSwap { .. }));
+        punches += count(|op| matches!(op, Op::Punch(..)));
         for n in 0..48 {
             let at = if n == 0 { end } else { rng.below(end) };
             let root = scratch.0.join(format!("cut-{seed}-{n}"));
@@ -528,20 +569,26 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         }
         fs::remove_dir_all(&root).unwrap();
     }
-    assert!(swaps as u64 > runs);
+    assert!(
+        swaps as u64 > runs && 2 * punches as u64 > runs,
+        "{swaps} swaps, {punches} punches"
+    );
 }
 
 #[test]
 fn a_failed_truncation_sync_is_not_hidden_from_writers() {
     let scratch = Scratch::new("truncate-sync");
     let db = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap();
-    for n in 0..=CHUNKS_PER_GROUP {
+    for n in 0..=SLOTS {
         db.put(id(n), ChunkVer(1), &value(n, 1)).unwrap();
     }
-    db.remove(&id(CHUNKS_PER_GROUP)).unwrap();
+    db.remove(&id(SLOTS)).unwrap();
     // Another writer has dirtied its slot but not yet synced it.
     db.remove(&id(0)).unwrap();
-    let lease = db.storage.claim(Allocator::allocate).unwrap();
+    let lease = db
+        .storage
+        .claim(|slots: &Allocator| slots.allocate(64))
+        .unwrap();
     let _dirty = db
         .storage
         .write(id(0), ChunkVer(2), &value(0, 2), lease)
@@ -558,7 +605,7 @@ fn a_failed_truncation_sync_is_not_hidden_from_writers() {
 fn the_log_never_has_two_unsynced_pages() {
     let scratch = Scratch::new("pages");
     let trace = Arc::new(Trace::default());
-    let mut wal = crate::wal::Wal::open(&scratch.0, 64, 3, |_| Ok(())).unwrap();
+    let mut wal = crate::wal::Wal::open(&scratch.0, CONFIG, |_| Ok(())).unwrap();
     let mut end = crate::wal::FILE_HEADER as u64;
     wal.trace = Some(trace.clone());
     let records = |count: usize, len: usize| -> Vec<_> {
@@ -591,7 +638,7 @@ fn the_log_never_has_two_unsynced_pages() {
     }
     assert!(!unsynced && writes > 9);
     let mut replayed = 0;
-    crate::wal::Wal::open(&scratch.0, 64, 3, |_| {
+    crate::wal::Wal::open(&scratch.0, CONFIG, |_| {
         replayed += 1;
         Ok(())
     })
@@ -604,12 +651,12 @@ fn the_log_never_has_two_unsynced_pages() {
 #[test]
 fn a_full_store_writes_deferred_commits_before_giving_up() {
     let config = EngineConfig {
-        groups: 1,
+        regions: 2,
         ..CONFIG
     };
     let scratch = Scratch::new("full");
     let db = ChunkEngine::open_with_config(&scratch.0, config).unwrap();
-    for n in 0..CHUNKS_PER_GROUP - 1 {
+    for n in 0..SLOTS - 1 {
         db.put(id(n), ChunkVer(1), &value(n, 1)).unwrap();
     }
     let reader = db.get(&id(0)).unwrap();
@@ -617,7 +664,7 @@ fn a_full_store_writes_deferred_commits_before_giving_up() {
     db.commit_deferred(&id(0), ChunkVer(2)).unwrap();
     // A reader keeps the slot after the flush, so the store really is full.
     let error = db.stage(id(1), ChunkVer(2), &value(1, 2)).unwrap_err();
-    assert_eq!(error.code(), StatusCode::Unavailable);
+    assert_eq!(error.code(), StatusCode::NoSpace);
     assert_eq!(reader.read().unwrap(), value(0, 1));
     drop(reader);
     db.stage(id(1), ChunkVer(2), &value(1, 2)).unwrap();
@@ -764,6 +811,99 @@ fn a_damaged_version_is_committed_from_a_copy_of_its_bytes() {
         drop(db);
         fs::copy(live.join("extents.bin"), dead.join("extents.bin")).unwrap();
     }
+}
+
+#[test]
+fn small_chunks_in_large_slots_can_use_the_reserve_to_move_together() {
+    let scratch = Scratch::new("exchange");
+    let config = EngineConfig {
+        max_chunk: 64 << 10,
+        regions: 4,
+    };
+    let mut db = ChunkEngine::open_with_config(&scratch.0, config).unwrap();
+    let large = vec![5; 64 << 10];
+    for n in 0..48 {
+        db.put(id(n), ChunkVer(1), &large).unwrap();
+    }
+    let remove = |db: &ChunkEngine, n| {
+        let tombstone = value(n, 2);
+        db.put_from_reserve(id(n), ChunkVer(2), &tombstone).unwrap();
+    };
+    for n in 0..16 {
+        remove(&db, n);
+    }
+    // They fill a region of 16 KiB slots, and only the reserve is free.
+    let region = db.get(&id(0)).unwrap().meta().position.region;
+    assert_eq!(db.storage.allocator.stuck().unwrap().region, region);
+    assert_eq!(db.active_regions(), 3);
+    {
+        let key = id(8);
+        let _busy = db.keys.lock(&key);
+        db.tidy().unwrap();
+        // Only some have moved, so both regions are in use.
+        assert_eq!(db.active_regions(), 4);
+        assert!(db.is_untidy());
+        assert_eq!(db.get(&id(8)).unwrap().meta().position.region, region);
+        assert_ne!(db.get(&id(0)).unwrap().meta().position.region, region);
+        // The reserve still works.
+        remove(&db, 16);
+    }
+    for reopen in [false, true] {
+        if reopen {
+            drop(db);
+            db = ChunkEngine::open_with_config(&scratch.0, config).unwrap();
+        }
+        while db.is_untidy() {
+            db.tidy().unwrap();
+        }
+        assert_eq!(db.active_regions(), 3);
+    }
+    for n in 17..48 {
+        remove(&db, n);
+    }
+    for n in 48..80 {
+        db.put(id(n), ChunkVer(1), &large).unwrap();
+    }
+    assert!(db.put(id(80), ChunkVer(1), &large).is_err());
+    for n in 0..48 {
+        assert_eq!(db.get(&id(n)).unwrap().read().unwrap(), value(n, 2));
+    }
+}
+
+#[test]
+fn an_unreadable_version_is_restored_and_stops_no_other_write() {
+    let scratch = Scratch::new("unreadable");
+    let config = EngineConfig {
+        max_chunk: 64 << 10,
+        regions: 3,
+    };
+    let db = ChunkEngine::open_with_config(&scratch.0, config).unwrap();
+    // Both regions are half full of small chunks, so a large one needs a move.
+    for n in 0..512 {
+        db.put(id(n), ChunkVer(1), &value(n, 1)).unwrap();
+    }
+    for n in (0..512).filter(|n| n % 2 == 0) {
+        db.remove(&id(n)).unwrap();
+    }
+    assert_eq!(db.active_regions(), 2);
+    let bad = [1, 257].map(|n| db.get(&id(n)).unwrap());
+    let unreadable = || db.storage.file.disk.unreadable.lock().unwrap();
+    unreadable().extend(bad.iter().map(|chunk| chunk.offset));
+    let large = vec![5; 64 << 10];
+    let error = db.put(id(600), ChunkVer(1), &large).unwrap_err();
+    assert_eq!(error.code(), StatusCode::NoSpace);
+    assert_eq!(bad[0].read().unwrap_err().code(), StatusCode::Internal);
+    for n in [1, 257] {
+        let data = value(n, 1);
+        assert!(db.commit_from(&id(n), ChunkVer(1), &value(n, 2)).is_err());
+        let new = db.commit_from(&id(n), ChunkVer(1), &data).unwrap();
+        assert_eq!(new.read().unwrap(), data);
+        assert_eq!(db.get(&id(n)).unwrap().read().unwrap(), data);
+    }
+    // The bad places are free now, and the disk may have replaced them.
+    drop(bad);
+    unreadable().clear();
+    db.put(id(600), ChunkVer(1), &large).unwrap();
 }
 
 #[test]

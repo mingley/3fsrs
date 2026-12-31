@@ -217,9 +217,12 @@ message! {
 
 message! { QuerySpace { at: ChainEpoch } }
 message! {
-    /// Room of this one replica. Every chunk takes a whole slot, whatever its
-    /// length. Slots for which the disk has no space left are not counted.
-    ChainSpace { slot_bytes: u32, slots: u64, used: u64 }
+    /// Room of this one replica in bytes. `free` is what new chunks can still
+    /// take, as far as both the target and its disk have space. `capacity` adds
+    /// what is occupied. A chunk with its header takes a multiple of 4 KiB, and
+    /// above 64 KiB up to 1/16 more than its size, so less data fits than `free`
+    /// says. For chunks of a few bytes that is far less.
+    ChainSpace { capacity: u64, free: u64 }
 }
 
 service!(StorageService, Storage {
@@ -246,13 +249,16 @@ message! { QueryEpoch { at: ChainEpoch } }
 message! {
     /// The replica has drained all work of earlier versions and recorded this
     /// one. It never serves an earlier version again, even after a restart.
-    /// No chunk of the replica can be larger than its slots.
-    EpochAdopted { version: ChainVersion, slot_size: u32, room: Room }
+    /// No chunk of the replica, with its header, can exceed `max_chunk` bytes.
+    EpochAdopted { version: ChainVersion, max_chunk: u32, room: Room }
 }
 message! {
-    /// Slots that a replica has left at the moment. Writes that need more
-    /// space should leave `reserve` of them for removals.
-    Room { free: u64, reserve: u64 }
+    /// Space that a replica has left at the moment, in bytes. A chunk takes its
+    /// size rounded up to a slot. `free[n]` is for chunks that need the nth size
+    /// of slots, from the smallest one. It counts only what they can really use,
+    /// so it falls with their size. Writes that need more space than they free
+    /// should leave `reserve`.
+    Room { free: Vec<u64>, reserve: u64 }
 }
 message! {
     /// Every committed chunk of the predecessor is durable at the receiver,

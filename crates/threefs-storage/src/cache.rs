@@ -637,8 +637,8 @@ mod tests {
         let engine = ChunkEngine::open_with_config(
             &dir.0,
             threefs_chunk::EngineConfig {
-                slot_size: 1 << 20,
-                groups: 1,
+                max_chunk: 1 << 20,
+                regions: 17,
             },
         )?;
         let cache = HotChunkCache::default();
@@ -666,7 +666,7 @@ mod tests {
             assert_eq!(a.bytes().slice(10..), new.bytes);
             assert_eq!(a, RawPayload::from(a.bytes().clone()));
 
-            let at = u64::from(current.meta().position.slot) << 20;
+            let at = engine.config().offset(current.meta().position);
             fs::OpenOptions::new()
                 .write(true)
                 .open(dir.0.join("extents.bin"))?
@@ -689,8 +689,8 @@ mod tests {
         let engine = ChunkEngine::open_with_config(
             &dir.0,
             threefs_chunk::EngineConfig {
-                slot_size: 1 << 20,
-                groups: 1,
+                max_chunk: 1 << 20,
+                regions: 17,
             },
         )?;
         let cache = HotChunkCache::default();
@@ -737,8 +737,8 @@ mod tests {
         let engine = ChunkEngine::open_with_config(
             &dir.0,
             threefs_chunk::EngineConfig {
-                slot_size: 1 << 20,
-                groups: 1,
+                max_chunk: 1 << 20,
+                regions: 17,
             },
         )?;
         let cache = HotChunkCache::default();

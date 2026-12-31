@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{ChunkId, ChunkVer, Result};
 
 const WARMUP: usize = 8;
@@ -56,39 +56,37 @@ fn report(name: &str, size: usize, warmup: usize, samples: &mut [Duration]) {
 }
 
 fn run(root: &Path, cycles: usize, size: usize) -> Result<()> {
-    let open = || {
-        ChunkEngine::open_with_config(
-            root,
-            EngineConfig {
-                slot_size: size as u32,
-                groups: 2,
-            },
-        )
+    let config = EngineConfig {
+        max_chunk: size as u32,
+        regions: 3,
     };
+    let open = || ChunkEngine::open_with_config(root, config);
+    // As many as fit into one region.
+    let slots = config.region_size() as usize / size;
     let engine = open()?;
-    let mut versions = [1; CHUNKS_PER_GROUP];
-    let mut fresh = Vec::with_capacity(CHUNKS_PER_GROUP);
+    let mut versions = vec![1; slots];
+    let mut fresh = Vec::with_capacity(slots);
     for (i, &version) in versions.iter().enumerate() {
         let data = payload(i, version, size);
         let id = key(i);
         let chunk = timed(&mut fresh, || engine.put(id, ChunkVer(version), &data))?;
-        assert_eq!(chunk.meta().position.group, 0);
+        assert_eq!(chunk.meta().position.region, 0);
         assert_eq!(usize::from(chunk.meta().position.slot), i);
         assert!(chunk.read()? == data, "new chunk {i} mismatch");
     }
-    assert_eq!(engine.used_slots(), CHUNKS_PER_GROUP);
+    assert_eq!(engine.used_slots(), slots);
 
     let mut overwrite = Vec::with_capacity(cycles + WARMUP);
     let mut compact = Vec::with_capacity(cycles + WARMUP);
     let mut read = Vec::with_capacity(cycles + WARMUP);
     for step in 0..cycles + WARMUP {
-        let i = step % CHUNKS_PER_GROUP;
+        let i = step % slots;
         versions[i] += 1;
         let version = ChunkVer(versions[i]);
         let data = payload(i, versions[i], size);
         let id = key(i);
         let chunk = timed(&mut overwrite, || engine.put(id, version, &data))?;
-        assert_eq!(chunk.meta().position.group, 1);
+        assert_eq!(chunk.meta().position.region, 1);
         drop(chunk);
 
         let moved = timed(&mut compact, || engine.compact_once())?;
@@ -99,16 +97,16 @@ fn run(root: &Path, cycles: usize, size: usize) -> Result<()> {
             let data = chunk.read()?;
             Ok((chunk, data))
         })?;
-        assert_eq!(chunk.meta().position.group, 0);
+        assert_eq!(chunk.meta().position.region, 0);
         assert_eq!(usize::from(chunk.meta().position.slot), i);
         assert_eq!(chunk.meta().version, version);
         assert!(bytes == data, "relocated chunk {i} mismatch");
-        assert_eq!(engine.used_slots(), CHUNKS_PER_GROUP);
+        assert_eq!(engine.used_slots(), slots);
     }
 
     drop(engine);
     let reopened = open()?;
-    assert_eq!(reopened.used_slots(), CHUNKS_PER_GROUP);
+    assert_eq!(reopened.used_slots(), slots);
     for (i, &version) in versions.iter().enumerate() {
         let chunk = reopened.get(&key(i))?;
         assert_eq!(chunk.meta().version, ChunkVer(version));

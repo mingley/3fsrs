@@ -207,7 +207,11 @@ mod tests {
         ChunkMeta {
             id: id.clone(),
             version: ChunkVer(version),
-            position: Position { group: 0, slot: 1 },
+            position: Position {
+                region: 0,
+                class: 0,
+                slot: 1,
+            },
             len: 4096,
             checksum: 0xfeedface,
         }

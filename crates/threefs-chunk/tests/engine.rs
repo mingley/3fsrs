@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
-use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, crc32c};
 
-const SLOT_SIZE: u32 = 64;
+const SLOT_SIZE: u32 = 4096;
+/// Slots of the smallest class in the smallest region.
+const SLOTS: usize = 256;
 
 struct Store(PathBuf);
 
@@ -24,12 +26,13 @@ impl Store {
         Self(path)
     }
 
-    fn open(&self, groups: u32) -> ChunkEngine {
+    /// With this many regions and the reserve.
+    fn open(&self, regions: u32) -> ChunkEngine {
         ChunkEngine::open_with_config(
             &self.0,
             EngineConfig {
-                slot_size: SLOT_SIZE,
-                groups,
+                max_chunk: SLOT_SIZE,
+                regions: regions + 1,
             },
         )
         .unwrap()
@@ -69,13 +72,13 @@ fn replaced_and_deleted_extents_are_pinned_until_the_last_reader() {
 
     // The two retired slots remain in use. A full engine cannot even
     // overwrite an existing ID in place to satisfy a new write.
-    for n in 2..CHUNKS_PER_GROUP {
+    for n in 2..SLOTS {
         engine.put(id(n), ChunkVer(1), b"occupied").unwrap();
     }
-    assert_eq!(engine.used_slots(), CHUNKS_PER_GROUP);
+    assert_eq!(engine.used_slots(), SLOTS);
     fails(
         engine.put(id(2), ChunkVer(2), b"replace"),
-        StatusCode::Unavailable,
+        StatusCode::NoSpace,
     );
     assert_eq!(engine.get(&id(2)).unwrap().read().unwrap(), b"occupied");
     assert_eq!(first.read().unwrap(), b"old");
@@ -87,12 +90,12 @@ fn replaced_and_deleted_extents_are_pinned_until_the_last_reader() {
     assert_eq!(replacement.meta().position, released);
     assert_eq!(second.read().unwrap(), b"new");
     drop(second);
-    assert_eq!(engine.used_slots(), CHUNKS_PER_GROUP - 2);
+    assert_eq!(engine.used_slots(), SLOTS - 2);
     drop(replacement);
     drop(engine);
 
     let reopened = dir.open(1);
-    assert_eq!(reopened.used_slots(), CHUNKS_PER_GROUP - 2);
+    assert_eq!(reopened.used_slots(), SLOTS - 2);
     fails(reopened.get(&id(0)), StatusCode::NotFound);
     assert_eq!(reopened.get(&id(2)).unwrap().read().unwrap(), b"replace");
 }
@@ -190,7 +193,7 @@ fn extent_corruption_surfaces_after_restart_and_is_isolated_to_its_slot() {
         .open(dir.0.join("extents.bin"))
         .unwrap();
     for pos in positions {
-        let index = u64::from(pos.group) * CHUNKS_PER_GROUP as u64 + u64::from(pos.slot);
+        let index = u64::from(pos.region) * SLOTS as u64 + u64::from(pos.slot);
         file.seek(SeekFrom::Start((index + 1) * u64::from(SLOT_SIZE) - 1))
             .unwrap();
         file.write_all(&[0x54]).unwrap();
@@ -221,11 +224,11 @@ fn pattern(index: usize, version: u32) -> [u8; SLOT_SIZE as usize] {
 }
 
 #[test]
-fn readers_hold_consistent_snapshots_during_writes_and_group_compaction() {
+fn readers_hold_consistent_snapshots_during_writes_and_compaction() {
     const EXTRA: usize = 8;
     const HOLES: usize = 24;
-    const HOT: usize = CHUNKS_PER_GROUP + EXTRA - 1;
-    const COLD: usize = CHUNKS_PER_GROUP;
+    const HOT: usize = SLOTS + EXTRA - 1;
+    const COLD: usize = SLOTS;
     const LAST: u32 = 33;
 
     let dir = Store::new();
@@ -238,7 +241,7 @@ fn readers_hold_consistent_snapshots_during_writes_and_group_compaction() {
     }
 
     let old = engine.get(&id(COLD)).unwrap();
-    assert_eq!(old.meta().position.group, 1);
+    assert_eq!(old.meta().position.region, 1);
     let cached = Arc::downgrade(&old);
     let start = Barrier::new(3);
     let (pinned, start_write) = mpsc::sync_channel(0);
@@ -276,31 +279,30 @@ fn readers_hold_consistent_snapshots_during_writes_and_group_compaction() {
         });
         scope.spawn(move || {
             start.wait();
-            let mut moved = 0;
             for _ in 0..EXTRA {
-                moved += engine.compact_once().unwrap();
+                engine.compact_once().unwrap();
             }
-            // The writer may have moved HOT before the compactor got to it.
-            assert!(moved >= EXTRA - 1);
         });
     });
+    // A pass leaves the region alone while HOT has an old reader there.
+    engine.compact_once().unwrap();
 
     let live_slots = HOT + 1 - HOLES;
     assert!(!engine.is_current(&id(COLD), &cached));
-    assert_eq!(engine.get(&id(COLD)).unwrap().meta().position.group, 0);
+    assert_eq!(engine.get(&id(COLD)).unwrap().meta().position.region, 0);
     assert_eq!(old.read().unwrap(), pattern(COLD, 1));
     assert_eq!(engine.used_slots(), live_slots + 1);
-    assert_eq!(engine.active_groups(), 2);
+    assert_eq!(engine.active_regions(), 2);
     let extent_len = || fs::metadata(dir.0.join("extents.bin")).unwrap().len();
-    let group_bytes = CHUNKS_PER_GROUP as u64 * u64::from(SLOT_SIZE);
-    assert_eq!(extent_len(), 2 * group_bytes);
+    let region_bytes = SLOTS as u64 * u64::from(SLOT_SIZE);
+    assert_eq!(extent_len(), 2 * region_bytes);
     drop(old);
     assert_eq!(engine.used_slots(), live_slots);
-    assert_eq!(engine.active_groups(), 1);
+    assert_eq!(engine.active_regions(), 1);
     let engine = Arc::new(engine);
     let pass = engine.compact_background().unwrap();
     assert_eq!(pass.join().unwrap().unwrap(), 0);
-    assert_eq!(extent_len(), group_bytes);
+    assert_eq!(extent_len(), region_bytes);
     drop(engine);
 
     let engine = dir.open(2);
@@ -326,14 +328,14 @@ fn read_handle_fences_reopen_and_geometry_changes_are_rejected() {
         StatusCode::InvalidArgument,
     );
     drop(engine);
-    let try_open = |slot_size, groups| {
-        ChunkEngine::open_with_config(&dir.0, EngineConfig { slot_size, groups })
+    let try_open = |max_chunk, regions| {
+        ChunkEngine::open_with_config(&dir.0, EngineConfig { max_chunk, regions })
     };
-    fails(try_open(SLOT_SIZE, 1), StatusCode::Unavailable);
+    fails(try_open(SLOT_SIZE, 2), StatusCode::Unavailable);
     assert_eq!(reader.read().unwrap(), b"keep");
     drop(reader);
-    fails(try_open(SLOT_SIZE * 2, 1), StatusCode::InvalidArgument);
-    fails(try_open(SLOT_SIZE, 2), StatusCode::InvalidArgument);
+    fails(try_open(SLOT_SIZE * 2, 2), StatusCode::InvalidArgument);
+    fails(try_open(SLOT_SIZE, 3), StatusCode::InvalidArgument);
     let engine = dir.open(1);
     assert_eq!(engine.get(&id(1)).unwrap().read().unwrap(), b"keep");
 }
@@ -373,10 +375,10 @@ fn parallel_writers_share_syncs_and_every_acknowledged_write_survives_reopen() {
     const ROUNDS: u32 = 24;
     let dir = Store::new();
     let engine = dir.open(4);
-    // Fill the first group so that writers start above it. Opening holes in
+    // Fill the first region so that writers start above it. Opening holes in
     // it lets compaction move their chunks down while they keep writing.
     let filler = |n: usize| id(1000 + n);
-    for n in 0..CHUNKS_PER_GROUP {
+    for n in 0..SLOTS {
         engine.put(filler(n), ChunkVer(1), &[7]).unwrap();
     }
     let start = Barrier::new(THREADS);
@@ -405,7 +407,7 @@ fn parallel_writers_share_syncs_and_every_acknowledged_write_survives_reopen() {
         }
         // Relocation and truncation must respect in-flight allocations.
         scope.spawn(|| {
-            for n in 0..CHUNKS_PER_GROUP {
+            for n in 0..SLOTS {
                 engine.remove(&filler(n)).unwrap();
                 if n % 8 == 0 {
                     engine.compact_once().unwrap();

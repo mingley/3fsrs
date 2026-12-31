@@ -128,8 +128,8 @@ fn run(root: &Path) -> Result<()> {
     let engine = ChunkEngine::open_with_config(
         root,
         EngineConfig {
-            slot_size: 8,
-            groups: 20,
+            max_chunk: 4096,
+            regions: 21,
         },
     )?;
     let mut control = Control::default();

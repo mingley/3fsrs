@@ -449,7 +449,7 @@ impl<M: Membership> Node<M> {
                 self.isolate(host);
                 lost.push(host.id);
             } else {
-                target.flush_if_idle();
+                target.tidy_if_idle();
             }
         }
         let routing = self.routing.lock().unwrap().clone();
@@ -1023,7 +1023,7 @@ impl<M: Membership> StoragePeerService for Peer<M> {
         let health = Arc::clone(&target.health);
         Ok(EpochAdopted {
             version: epoch.version(),
-            slot_size: target.engine.config().slot_size,
+            max_chunk: target.engine.config().max_chunk,
             room: health.run(move || target.room(sharing)).await?,
         })
     }

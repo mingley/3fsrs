@@ -18,9 +18,11 @@
 mod allocator;
 mod checkpoint;
 mod chunk;
+mod classes;
 #[cfg(test)]
 mod crash_tests;
 mod group;
+mod movement;
 #[cfg(test)]
 mod power_tests;
 mod recovery;
@@ -40,18 +42,17 @@ use threefs_core::{
     ChunkId, ChunkVer, ImplementationState, Result, StatusCode, SubsystemInfo, ThreeFsError, crc32c,
 };
 
-pub use allocator::Position;
 use allocator::{Allocator, Lease};
+pub use allocator::{Position, RESERVE_LIMIT, Space};
 pub use checkpoint::LogStats;
 use checkpoint::Metadata;
 use chunk::ExtentFile;
 pub use chunk::{BLOCK, BlockSums, Chunk, Unverified};
+pub use classes::{EngineConfig, PAGE};
 use group::{Group, KeyGates};
 use recovery::Recovery;
 pub use scan::{SyncEntry, SyncPage};
 use wal::{Record, Wal};
-
-pub const CHUNKS_PER_GROUP: usize = 256;
 
 fn invalid(message: &str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
@@ -61,44 +62,6 @@ fn corrupt(message: &str) -> ThreeFsError {
 }
 fn missing() -> ThreeFsError {
     ThreeFsError::new(StatusCode::NotFound, "chunk not found")
-}
-
-/// One size class per engine directory. Use separate directories for different
-/// classes. Small powers of two are useful for fault and exhaustion tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EngineConfig {
-    pub slot_size: u32,
-    pub groups: u32,
-}
-
-impl Default for EngineConfig {
-    fn default() -> Self {
-        Self {
-            slot_size: 64 * 1024,
-            groups: 1024,
-        }
-    }
-}
-
-impl EngineConfig {
-    fn group_bytes(self) -> u64 {
-        u64::from(self.slot_size) * CHUNKS_PER_GROUP as u64
-    }
-
-    fn offset(self, pos: Position) -> u64 {
-        u64::from(pos.group) * self.group_bytes() + u64::from(pos.slot) * u64::from(self.slot_size)
-    }
-
-    fn validate(self) -> Result<()> {
-        if !self.slot_size.is_power_of_two()
-            || self.slot_size > 64 * 1024 * 1024
-            || self.groups == 0
-            || u64::from(self.groups) > i64::MAX as u64 / self.group_bytes()
-        {
-            return Err(invalid("invalid slot size or group count"));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,11 +188,15 @@ struct Storage {
     file: Arc<ExtentFile>,
     config: EngineConfig,
     allocator: Allocator,
-    // Shared while claiming a slot, exclusive while truncating free groups.
+    // Shared while claiming a slot, exclusive while truncating free regions.
     layout: RwLock<()>,
     // Lower bound of the file size, raised before use and cut under `layout`.
     len: AtomicU64,
     grow: Mutex<()>,
+    // Held while chunks move or free regions give their blocks back. Whoever
+    // holds it must not wait for a key, since the owner of that key may be
+    // waiting here for a slot.
+    moving: Mutex<()>,
 }
 
 impl Storage {
@@ -247,7 +214,7 @@ impl Storage {
     fn claim(&self, lease: impl FnOnce(&Allocator) -> Result<Lease>) -> Result<Lease> {
         let _layout = self.layout.read().unwrap();
         let lease = lease(&self.allocator)?;
-        let end = (u64::from(lease.position().group) + 1) * self.config.group_bytes();
+        let end = (u64::from(lease.position().region) + 1) * self.config.region_size();
         if self.len.load(Ordering::Acquire) < end {
             let _grow = self.grow.lock().unwrap();
             if self.len.load(Ordering::Acquire) < end {
@@ -313,17 +280,17 @@ impl Prepared {
 /// A local store. Clone an Arc to share it. Opening a second writer on the
 /// same files is rejected even if only old read handles are still alive.
 pub struct ChunkEngine {
-    storage: Storage,
+    storage: Arc<Storage>,
     // Committed entries again, for `get` alone. Even uncontended readers of
     // one lock serialize on its cache line, so spread keys over many.
     lookup: Box<[LookupShard]>,
     metadata: Arc<Metadata>,
-    // The latest background rewrite of the log, running or finished.
+    // The latest background upkeep of both files, running or finished.
     rewriter: Mutex<Option<JoinHandle<()>>>,
     keys: KeyGates,
     data_syncs: Group<()>,
-    // `None` only waits for the deferred commits.
-    log_syncs: Group<Option<Publication>>,
+    // An empty list only waits for the deferred commits.
+    log_syncs: Group<Vec<Publication>>,
     // Extents that an ambiguous log write may own after recovery. Holding
     // them keeps a concurrent write from reusing their slots.
     quarantine: Mutex<Vec<Publication>>,
@@ -370,14 +337,15 @@ impl ChunkEngine {
         let storage = Storage {
             file: Arc::new(file),
             config,
-            allocator: Allocator::new(config.groups),
+            allocator: Allocator::new(config),
             layout: RwLock::default(),
             len: AtomicU64::new(len),
             grow: Mutex::default(),
+            moving: Mutex::default(),
         };
         Metadata::discard_unfinished(root)?;
         let mut recovery = Recovery::new(config);
-        let wal = Wal::open(root, config.slot_size, config.groups, |record| {
+        let wal = Wal::open(root, config, |record| {
             recovery
                 .replay(record)
                 .map_err(|_| corrupt("inconsistent chunk WAL"))
@@ -386,21 +354,24 @@ impl ChunkEngine {
             .finish(&storage)
             .map_err(|_| corrupt("inconsistent chunk WAL"))?;
         index.applied = wal.offset;
-        // Compaction can remove entire trailing groups. Only surviving
+        // Compaction can remove entire trailing regions. Only surviving
         // mappings need to point into the current file.
         if index
             .locations
             .last_key_value()
-            .is_some_and(|(pos, _)| (u64::from(pos.group) + 1) * config.group_bytes() > len)
+            .is_some_and(|(pos, _)| (u64::from(pos.region) + 1) * config.region_size() > len)
         {
             return Err(corrupt("truncated extent file"));
         }
+        let covered = len.div_ceil(config.region_size());
+        let covered = covered.min(config.regions.into()) as u32;
+        storage.allocator.recovered(covered);
         File::open(root)?.sync_all()?;
         if let Some(parent) = root.canonicalize()?.parent() {
             File::open(parent)?.sync_all()?;
         }
         let engine = Self {
-            storage,
+            storage: Arc::new(storage),
             lookup: (0..LOOKUP_SHARDS).map(|_| LookupShard::default()).collect(),
             metadata: Arc::new(Metadata::new(root, config, index, wal)?),
             rewriter: Mutex::default(),
@@ -415,7 +386,7 @@ impl ChunkEngine {
         }
         // A log from before a crash, or from a version without compaction.
         if engine.metadata.due(&engine.metadata.index.read().unwrap()) {
-            engine.rewrite_log_in_background();
+            engine.upkeep_in_background();
         }
         Ok(engine)
     }
@@ -448,7 +419,7 @@ impl ChunkEngine {
 
     /// Log a validated change and make it visible. The caller owns the key.
     fn publish(&self, record: Record, chunk: Option<Arc<Chunk>>) -> Result<()> {
-        self.log(Some(Publication { record, chunk }))
+        self.log(vec![Publication { record, chunk }])
     }
 
     /// Write every commit deferred before this call. Afterwards they are as
@@ -459,11 +430,11 @@ impl ChunkEngine {
         if self.metadata.index.read().unwrap().deferred.is_empty() {
             return Ok(());
         }
-        self.log(None)
+        self.log(Vec::new())
     }
 
-    fn log(&self, change: Option<Publication>) -> Result<()> {
-        self.log_syncs.submit(change, |batch| {
+    fn log(&self, changes: Vec<Publication>) -> Result<()> {
+        self.log_syncs.submit(changes, |batch| {
             self.ensure_healthy()?;
             let batch: Vec<_> = batch.into_iter().flatten().collect();
             let mut wal = self.metadata.writer.lock().expect("chunk writer poisoned");
@@ -496,9 +467,10 @@ impl ChunkEngine {
             index.applied = wal.offset;
             let due = self.metadata.due(&index);
             drop(index);
+            let due = due || self.storage.allocator.is_stale(self.stale_limit());
             drop(wal);
             if due {
-                self.rewrite_log_in_background();
+                self.upkeep_in_background();
             }
             #[cfg(test)]
             crash_tests::cut("published");
@@ -563,17 +535,58 @@ impl ChunkEngine {
         self.storage.allocator.used()
     }
 
-    pub fn active_groups(&self) -> usize {
-        self.storage.allocator.active_groups()
+    pub fn active_regions(&self) -> usize {
+        self.storage.allocator.active_regions()
+    }
+
+    /// Room by what the engine has given out. The disk below may have less.
+    pub fn space(&self) -> Space {
+        self.storage.allocator.space()
+    }
+
+    /// Bytes that new chunks of each class could take, from the smallest to the
+    /// largest one. Not limited by the disk below. Unlike [`Space::free`] this
+    /// leaves out holes that are too small for them and too few to make room by
+    /// moving chunks. Chunks that are in use at the moment can still be in the
+    /// way.
+    pub fn room(&self) -> Vec<u64> {
+        self.storage.allocator.room()
     }
 
     pub fn put(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Arc<Chunk>> {
-        self.write(id, version, data, false)
+        self.write(id, version, data, false, false)
     }
 
     /// Durably prepare a version without publishing it to ordinary readers.
     pub fn stage(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Arc<Chunk>> {
-        self.write(id, version, data, true)
+        self.write(id, version, data, true, false)
+    }
+
+    /// Like [`Self::put`], for data that later lets space be freed, such as a
+    /// tombstone that replaces a value. If no other slot is left, it goes into
+    /// a region that is kept free for this purpose alone, or into any slot
+    /// that is large enough. Only the first helps data of more than
+    /// [`RESERVE_LIMIT`] bytes, so that behaves like `put`.
+    ///
+    /// Each such write should soon free a slot of at least its own size, or it
+    /// will use up the reserve.
+    pub fn put_from_reserve(
+        &self,
+        id: ChunkId,
+        version: ChunkVer,
+        data: &[u8],
+    ) -> Result<Arc<Chunk>> {
+        self.write(id, version, data, false, true)
+    }
+
+    /// Like [`Self::stage`], with the space of [`Self::put_from_reserve`].
+    pub fn stage_from_reserve(
+        &self,
+        id: ChunkId,
+        version: ChunkVer,
+        data: &[u8],
+    ) -> Result<Arc<Chunk>> {
+        self.write(id, version, data, true, true)
     }
 
     fn write(
@@ -582,6 +595,7 @@ impl ChunkEngine {
         version: ChunkVer,
         data: &[u8],
         pending: bool,
+        reserve: bool,
     ) -> Result<Arc<Chunk>> {
         self.check_write(&id, data)?;
         let _key = self.keys.lock(&id);
@@ -590,13 +604,14 @@ impl ChunkEngine {
             .read()
             .unwrap()
             .validate_write(&id, version)?;
-        let chunk = self.persist(id.clone(), version, data)?;
+        let lease = self.allocate(data.len() as u32, reserve)?;
+        let chunk = self.persist(id.clone(), version, data, lease)?;
         self.enter(chunk, pending)
     }
 
     fn check_write(&self, id: &ChunkId, data: &[u8]) -> Result<()> {
         if !(1..=u16::MAX as usize).contains(&id.as_bytes().len())
-            || data.len() > self.storage.config.slot_size as usize
+            || data.len() > self.storage.config.max_chunk as usize
         {
             return Err(invalid("invalid chunk id or oversized data"));
         }
@@ -604,8 +619,13 @@ impl ChunkEngine {
     }
 
     /// Write an extent and sync it. Nothing refers to it yet.
-    fn persist(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Arc<Chunk>> {
-        let lease = self.allocate()?;
+    fn persist(
+        &self,
+        id: ChunkId,
+        version: ChunkVer,
+        data: &[u8],
+        lease: Lease,
+    ) -> Result<Arc<Chunk>> {
         let chunk = self.storage.write(id, version, data, lease)?;
         self.sync_data()?;
         Ok(chunk)
@@ -627,10 +647,12 @@ impl ChunkEngine {
     /// Write and sync the data of a version, but no record of it. No reader,
     /// scan or later opening of the engine can see it. Dropping the result
     /// frees its slot. Any number can exist for one key, and none of them
-    /// keeps the key from being written.
+    /// keeps the key from being written. Since the data may never be used, it
+    /// gets a slot only if one is there already, unlike that of other writes.
     pub fn prepare(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Prepared> {
         self.check_write(&id, data)?;
-        self.persist(id, version, data).map(Prepared)
+        let lease = self.claim(data.len() as u32, false)?;
+        self.persist(id, version, data, lease).map(Prepared)
     }
 
     /// Like [`Self::put`], with data that is durable already.
@@ -656,19 +678,6 @@ impl ChunkEngine {
             .unwrap()
             .validate_write(&id, chunk.meta.version)?;
         self.enter(chunk, pending)
-    }
-
-    /// Claim a slot for a new version. Space held only for deferred commits is
-    /// not lost, so write them before reporting a full disk.
-    fn allocate(&self) -> Result<Lease> {
-        loop {
-            // Look first. Anything released after this is there to be found.
-            let held = !self.metadata.index.read().unwrap().deferred.is_empty();
-            match self.storage.claim(Allocator::allocate) {
-                Err(error) if held && error.code() == StatusCode::Unavailable => self.flush()?,
-                lease => return lease,
-            }
-        }
     }
 
     /// Durably make a staged version the committed one.
@@ -704,7 +713,8 @@ impl ChunkEngine {
         Ok(staged)
     }
 
-    /// Durably commit a version whose stored bytes may be damaged. `data` are
+    /// Durably commit a version whose stored bytes may be damaged or unreadable.
+    /// `data` are
     /// the same bytes from elsewhere, for instance another replica that already
     /// committed this version. Fails with `ChecksumMismatch` if they differ in
     /// length or checksum from what was written here. Repeating it is safe, and
@@ -729,16 +739,12 @@ impl ChunkEngine {
             return Err(corrupt("different data for the same chunk version"));
         }
         let new = match old.read() {
-            Err(error) if error.code() == StatusCode::ChecksumMismatch => {
-                let lease = self.allocate()?;
-                let new = self.storage.write(id.clone(), version, data, lease)?;
-                self.sync_data()?;
-                Some(new)
+            Err(_) => {
+                // It releases the slot of the damaged bytes.
+                let lease = self.allocate(data.len() as u32, true)?;
+                Some(self.persist(id.clone(), version, data, lease)?)
             }
-            intact => {
-                intact?;
-                None
-            }
+            Ok(_) => None,
         };
         // A crash between these records leaves a damaged committed version. It
         // still has its number, so nothing can take its place unnoticed.
@@ -878,7 +884,8 @@ impl ChunkEngine {
         self.metadata.stats()
     }
 
-    fn rewrite_log_in_background(&self) {
+    /// Rewrite the log and give back the blocks of free regions, as needed.
+    fn upkeep_in_background(&self) {
         let mut rewriter = self.rewriter.lock().unwrap();
         if rewriter.as_ref().is_some_and(|r| !r.is_finished()) {
             return;
@@ -890,107 +897,20 @@ impl ChunkEngine {
             ));
             return;
         }
-        let metadata = self.metadata.clone();
+        let (metadata, storage) = (self.metadata.clone(), self.storage.clone());
+        let limit = self.stale_limit();
+        let upkeep = move || {
+            metadata.rewrite_if_due();
+            // An error can wait. The next pass or a compaction meets it too.
+            let _ = storage.release_blocks(&metadata, u32::MAX, limit);
+        };
         match thread::Builder::new()
-            .name("chunk-log".into())
-            .spawn(move || metadata.rewrite_if_due())
+            .name("chunk-upkeep".into())
+            .spawn(upkeep)
         {
             Ok(handle) => *rewriter = Some(handle),
             Err(error) => self.metadata.postpone(error.into()),
         }
-    }
-
-    /// Move committed chunks down into holes. Revalidate each candidate
-    /// while owning its key. Foreground writes of other keys keep running.
-    pub fn compact_once(&self) -> Result<usize> {
-        // Give back what only deferred commits hold.
-        self.flush()?;
-        let mut moved = 0;
-        // Visit at most one group per short index read. A large store must
-        // not allocate a vector of every live position to start a pass.
-        let mut upper = Position {
-            group: self.storage.config.groups,
-            slot: 0,
-        };
-        'groups: loop {
-            let candidates = {
-                let index = self.metadata.index.read().unwrap();
-                let mut iter = index.locations.range(..upper).rev().peekable();
-                let Some((last, _)) = iter.peek() else {
-                    break;
-                };
-                if last.group == 0 {
-                    break;
-                }
-                upper.group = last.group;
-                iter.take_while(|(pos, _)| pos.group == upper.group)
-                    .map(|(pos, _)| *pos)
-                    .collect::<Vec<_>>()
-            };
-            for pos in candidates {
-                self.ensure_healthy()?;
-                let owner = self
-                    .metadata
-                    .index
-                    .read()
-                    .unwrap()
-                    .locations
-                    .get(&pos)
-                    .cloned();
-                let Some(id) = owner else {
-                    continue;
-                };
-                let _key = self.keys.lock(&id);
-                let old = {
-                    let index = self.metadata.index.read().unwrap();
-                    let Some(chunk) = index.committed.get(&id) else {
-                        continue;
-                    };
-                    if chunk.meta.position != pos || index.pending.contains_key(&id) {
-                        continue;
-                    }
-                    chunk.clone()
-                };
-                // This position is live, so failure means no lower group has
-                // a usable hole. Lower source positions cannot help either.
-                let relocated = self.storage.claim(|slots| {
-                    slots.relocate(pos).ok_or_else(|| {
-                        ThreeFsError::new(StatusCode::Unavailable, "no lower extent slot")
-                    })
-                });
-                let Ok(lease) = relocated else {
-                    break 'groups;
-                };
-                let new = self
-                    .storage
-                    .write(id.clone(), old.meta.version, &old.read()?, lease)?;
-                self.sync_data()?;
-                self.publish(Record::Move(new.meta.clone()), Some(new))?;
-                moved += 1;
-            }
-        }
-        // Truncate only groups with no leases, including on retired versions.
-        // No slot can be claimed until the new length is durable.
-        let _layout = self.storage.layout.write().unwrap();
-        self.ensure_healthy()?;
-        let groups = self
-            .storage
-            .allocator
-            .highest_group()
-            .map_or(0, |n| u64::from(n) + 1);
-        let end = groups * self.storage.config.group_bytes();
-        if self.storage.file.metadata()?.len() > end {
-            self.storage.len.store(end, Ordering::Release);
-            self.storage.file.set_len(end)?;
-            #[cfg(test)]
-            crash_tests::cut("truncated");
-            // The kernel reports a writeback error to one sync only. Were this
-            // one separate, it could consume the loss of a concurrent write.
-            self.sync_data()?;
-            #[cfg(test)]
-            crash_tests::cut("truncate_synced");
-        }
-        Ok(moved)
     }
 
     /// Run one maintenance pass in the background. Join to observe I/O errors.

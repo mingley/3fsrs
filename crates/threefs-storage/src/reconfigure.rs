@@ -81,9 +81,9 @@ impl Epoch {
             if self.core.role == PublicTargetState::Syncing {
                 // Every chunk of the chain fits into `limit`, because every
                 // serving member holds it.
-                let slot = self.core.target.engine.config().slot_size;
-                if slot < limit {
-                    let reason = format!("slots of {slot} bytes, but its chain needs {limit}");
+                let max = self.core.target.engine.config().max_chunk;
+                if max < limit {
+                    let reason = format!("chunks of up to {max} bytes, but its chain has {limit}");
                     self.core.target.health.fail(&reason);
                     return Err(unavailable(reason));
                 }
@@ -121,10 +121,10 @@ impl Epoch {
     }
 
     /// No serving member may still answer under an earlier version. Returns
-    /// the size of the smallest slots among all serving members.
+    /// the least of the largest chunks that the serving members can hold.
     async fn await_peers(&self) -> Result<u32> {
         let mut limit = match self.core.role {
-            PublicTargetState::Serving => self.core.target.engine.config().slot_size,
+            PublicTargetState::Serving => self.core.target.engine.config().max_chunk,
             _ => u32::MAX,
         };
         for peer in self
@@ -133,7 +133,7 @@ impl Epoch {
             .serving()
             .filter(|m| m.node != self.core.node)
         {
-            limit = limit.min(self.query(peer.node).await?.slot_size);
+            limit = limit.min(self.query(peer.node).await?.max_chunk);
         }
         Ok(limit)
     }
@@ -157,7 +157,7 @@ impl Epoch {
         for member in self.core.route.serving() {
             rooms.push(self.query(member.node).await?.room);
         }
-        room.learn(mark, rooms.into_iter());
+        room.learn(mark, rooms);
         Ok(())
     }
 

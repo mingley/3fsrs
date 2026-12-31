@@ -47,8 +47,8 @@ fn dirs(root: &Path) -> [PathBuf; 3] {
 /// Committed and pending version.
 fn state(dir: &Path, key: &str) -> (Option<u32>, Option<u32>) {
     let config = EngineConfig {
-        slot_size: 1 << 20,
-        groups: 16,
+        max_chunk: 1 << 20,
+        regions: 256,
     };
     let engine = ChunkEngine::open_with_config(dir, config).unwrap();
     let id = ChunkId::new(key);

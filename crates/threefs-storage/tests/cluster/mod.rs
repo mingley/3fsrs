@@ -34,8 +34,8 @@ pub const LEASE: u64 = 1_000_000;
 /// The authority waits this much longer, in case clocks drift apart.
 pub const MARGIN: u64 = 100_000;
 pub const LAYOUT: EngineConfig = EngineConfig {
-    slot_size: 4096,
-    groups: 8,
+    max_chunk: 4096,
+    regions: 9,
 };
 
 /// Milliseconds of real time. Tests in which servers hang wait less.
@@ -283,7 +283,7 @@ pub fn copy_dir(from: &Path, to: &Path) {
 
 /// Offset, end and operation of each record in a chunk store's log.
 fn records(log: &[u8]) -> Vec<(usize, usize, u8)> {
-    let mut at = if log[7] == 1 { 20 } else { 28 };
+    let mut at = if log[7] == 3 { 20 } else { 28 };
     let mut found = Vec::new();
     while let Some(header) = log.get(at..at + 19) {
         let op = header[8];
@@ -291,7 +291,7 @@ fn records(log: &[u8]) -> Vec<(usize, usize, u8)> {
             break;
         }
         let id = usize::from(u16::from_le_bytes([header[9], header[10]]));
-        let extra = if matches!(op, 1 | 2 | 6) { 17 } else { 0 };
+        let extra = if matches!(op, 1 | 2 | 6) { 19 } else { 0 };
         let end = at + 19 + id + extra;
         found.push((at, end, op));
         at = end;

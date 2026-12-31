@@ -5,7 +5,7 @@
 #[path = "support/workload.rs"]
 mod workload;
 
-use threefs_chunk::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{ChunkId, ChunkVer};
 use workload::{Args, Error, Store};
 
@@ -48,10 +48,12 @@ fn main() -> Result<(), Error> {
     }
     // Room for the live set, plus one replacement in flight per thread.
     let slots = args.threads * (args.keys + 2);
-    let config = EngineConfig {
-        slot_size: args.size as u32,
-        groups: slots.div_ceil(CHUNKS_PER_GROUP) as u32 + 1,
+    let mut config = EngineConfig {
+        max_chunk: args.size as u32,
+        regions: 2,
     };
+    let slots_per_region = config.region_size() as usize / args.size;
+    config.regions += slots.div_ceil(slots_per_region) as u32;
     let engine = Local(ChunkEngine::open_with_config(&args.root, config)?);
     println!("{}", workload::HEADER);
     workload::run("3fsrs", &engine, &args)?;

@@ -104,7 +104,7 @@ pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
             let version = version
                 .parse::<NonZeroU32>()
                 .map_err(|_| invalid("expected a positive u32 VERSION"))?;
-            let limit = u64::from(EngineConfig::default().slot_size);
+            let limit = u64::from(EngineConfig::default().max_chunk);
             let mut data = Vec::new();
             io::stdin().lock().take(limit + 1).read_to_end(&mut data)?;
             if data.len() as u64 > limit {

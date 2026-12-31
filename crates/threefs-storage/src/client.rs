@@ -389,11 +389,7 @@ impl<S: RouteSource> StorageClient<S> {
         for member in route.serving() {
             let left = deadline.saturating_duration_since(Instant::now());
             let space = self.ask(member, &request, left).await?;
-            let free = |space: &ChainSpace| {
-                let slots = space.slots.saturating_sub(space.used);
-                slots.saturating_mul(space.slot_bytes.into())
-            };
-            if fullest.as_ref().is_none_or(|old| free(&space) < free(old)) {
+            if fullest.as_ref().is_none_or(|old| space.free < old.free) {
                 fullest = Some(space);
             }
         }

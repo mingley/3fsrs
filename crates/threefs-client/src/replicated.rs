@@ -862,10 +862,8 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
             free_bytes: 0,
         };
         for space in spaces.await? {
-            let bytes = |slots: u64| slots.saturating_mul(space.slot_bytes.into());
-            let free = bytes(space.slots.saturating_sub(space.used));
-            stats.capacity_bytes = stats.capacity_bytes.saturating_add(bytes(space.slots));
-            stats.free_bytes = stats.free_bytes.saturating_add(free);
+            stats.capacity_bytes = stats.capacity_bytes.saturating_add(space.capacity);
+            stats.free_bytes = stats.free_bytes.saturating_add(space.free);
         }
         Ok(stats)
     }

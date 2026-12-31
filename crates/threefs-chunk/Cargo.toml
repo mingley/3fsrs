@@ -7,7 +7,7 @@ authors.workspace = true
 repository.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Pure-Rust chunk engine with 256-slot extent groups and atomic metadata commits"
+description = "Pure-Rust chunk engine with slots of many sizes and atomic metadata commits"
 
 [features]
 default = []
@@ -18,10 +18,9 @@ io-uring = ["dep:threefs-io"]
 [dependencies]
 threefs-core.workspace = true
 threefs-io = { workspace = true, features = ["io-uring"], optional = true }
-rustix = { version = "1", default-features = false, features = ["std"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 tokio.workspace = true
 
 [lints]

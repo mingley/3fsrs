@@ -10,7 +10,7 @@ This document maps the pinned `deepseek-ai/3FS` (`vnext`) codebase onto the
 | `src/common/utils`, `src/fbs/mgmtd/MgmtdTypes.h`, `src/fbs/storage/Common.h`, `src/fbs/core/user` | `threefs-core` | Strong IDs (`NodeId`, `TargetId`, `ChainId`, `ChainVersion`, `ChunkId`, `InodeId`, `RoutingInfoVersion`, `CrEcMappingId`), `StatusCode`/`ThreeFsError`, CRC32C checksum trait, ACL/user identity, config primitives |
 | `src/common/serde`, `src/fbs/{mgmtd,meta,storage,ec_worker,gc_worker,monitor_collector}` | `threefs-proto` | Rust-native binary message framing, version negotiation, compression flags (including pre-serialized cached payload splicing), and async RPC service traits |
 | `src/common/net`, `src/core/service` | `threefs-net` | `Transport` and `RegisteredBuf` traits, deterministic `SimNetwork` (packet loss, latency, reorder, partition, crash/restart), async TCP transport, and future Linux RDMA (`ibverbs`) backend |
-| `src/storage/chunk_engine` | `threefs-chunk` | Pure-Rust 256-slot extent-group allocator, crash-atomic WAL + metadata store, `Arc<Chunk>` MVCC read-handle isolation, compaction, dirty/uncommitted startup recovery |
+| `src/storage/chunk_engine` | `threefs-chunk` | Pure-Rust allocator with many slot sizes in one file, crash-atomic WAL + metadata store, `Arc<Chunk>` MVCC read-handle isolation, compaction, dirty/uncommitted startup recovery |
 | `src/mgmtd` | `threefs-mgmtd` | Primary lease election & fencing, node registration & heartbeats, monotonic `RoutingInfo` builder/cache, chain tables, target state transitions, `CrEcMappingInfo` registry |
 | `src/storage/{service,update,sync,aio,store,worker}` | `threefs-storage` | CRAQ chain replication (`ReliableUpdate` / `ReliableForwarding`), chunk lock manager, request dedup, `ResyncWorker`, `VerifyWorker`, `HotChunkCache`, `UserQosFairQueue`, async disk I/O |
 | `src/meta`, `src/fdb`, `src/kv`, `src/meta_cache_directory` | `threefs-meta` | `TransactionalKv` trait with a [partitioned in-process store](METADATA.md) (optional FDB adapter planned), stateless POSIX metadata operators, striping & progressive layouts, file sessions, lazy EOF, dir GC, meta cache directory |
@@ -191,11 +191,56 @@ handler futures and explicit disk completion events.
 
 ## 6. Local engine and recovery model
 
-A directory holds one size class, with power-of-two slots through 64 MiB.
-Each sparse group contains 256 slots. A bitmap records live allocations,
-including retired slots still pinned by readers. Memory for unused groups
-is allocated lazily. File growth reserves logical space only. Space exhaustion
-can still surface when writing or syncing a new extent.
+**Slots.** The extent file is divided into regions of equal size. For the default
+largest chunk of 1 MiB that is 16 MiB. A region belongs to one size class from its
+first slot to its last, then any class can have it. Classes are multiples of
+4 KiB up to 64 KiB, and 16 even steps for each doubling above that. They follow
+from the largest chunk, so only that and the number of regions are stored. A log
+record names region, class and slot. Recovery refuses two chunks in one slot and
+two classes in one region, so no two chunks can share a byte. A bitmap for each
+region in use records its slots, including retired ones that readers still pin.
+A chunk goes to the fullest region of its class with a free slot, so others run
+empty. File growth reserves logical space only. A full file system can still
+surface when writing or syncing a new extent.
+
+**Making room.** A write that finds neither a free slot of its class nor a free
+region writes the deferred commits first. Then it takes a slot up to a quarter
+larger, moves small chunks out of larger slots, or empties up to four of the regions that are cheapest to empty, into free
+slots of any sufficient size. After that it takes any larger slot. If nothing
+helped because chunks were in use, it tries again for a quarter of a second, then
+reports that the disk is full. One thread moves chunks at a time, up to 64 chunks
+or 4 MiB for two syncs. It never waits for the owner of a key, who may be waiting
+for room, and moves into free regions only as described below. A region with a pending or prepared
+chunk, or a replaced one that is still being read, stays as it is. Data sent
+ahead of its decision makes no room. It is refused, and the ordinary write follows.
+
+**Reserve.** The last free region is kept for `put_from_reserve` and
+`stage_from_reserve`, which take images up to 16 KiB. A replica uses them for one
+purpose: a tombstone that replaces an existing version of its key. Every tombstone
+fits, and it soon frees the slot of that version. A tombstone for a key that never
+existed gets no such help. Once another region is free, that one is the reserve.
+Tombstones in slots of 16 KiB or more would keep those regions from large chunks
+for good, so they move to slots of 4 KiB once there are any. If there are none and
+only the reserve is free, one region full of them moves into it and takes its
+place.
+
+**Giving space back.** A free region returns its blocks to the file system by
+punching a hole on Linux. Elsewhere only the end of the file is cut off. A region
+becomes free only after the log record that dropped its last chunk is durable, so
+no recovery can refer to it. If a log write fails, its slots stay in use and nothing
+is punched until the directory is opened again. A busy engine keeps some free
+regions as they are, to write them again soon. A storage server tidies a disk whose
+log has not grown between two looks: it empties a region that is at most half full
+and gives back free ones.
+
+**Space.** A target reports bytes: what new chunks can still take, limited by the
+file system below it, and the same plus what is occupied. A chunk with its header
+occupies a multiple of 4 KiB, or up to 1/16 more than its size above 64 KiB. So
+4 KiB of data take 8 KiB, and 70 bytes take 4 KiB. The space lost at the end of
+regions counts as occupied, and the reserve is in neither number. `room` tells for
+each class how much of the free space its chunks can really use: free regions,
+holes that add up to a region, and one larger hole for each chunk. Small chunks in
+larger slots can make it wrong by a region.
 
 Writers of different keys run in parallel. Each sync of the extents or the log
 covers every write that waits for it. A mutation owns its key throughout. It
@@ -204,8 +249,7 @@ index guard before I/O.
 An owned read handle carries its lease and the locked file descriptor.
 A second engine cannot start reusing slots while a handle from an earlier
 engine still exists. CRC32C covers exactly the logical bytes returned.
-Compaction walks high groups in bounded batches, rewrites into lower holes
-and truncates the tail only after the last lease leaves those groups.
+The tail of the file is cut only after the last lease leaves those regions.
 
 The metadata log is replaced once most of it is obsolete. A background thread
 writes the live entries to a second log in short index reads, then copies the
@@ -230,7 +274,7 @@ everything that builds on the commit follows it in the log. A crash before then
 leaves the version pending over the intact previous one. The engine therefore
 keeps the replaced extent until the record is durable. At most 64 commits wait.
 One more is written at once with all others. `flush`, compaction and closing
-write them too, as does an allocation that finds no free slot. The engine has
+write them too, as does a write that finds no free slot. The engine has
 no timer. A storage server flushes a disk whose log has not grown between two
 looks, which are at most half a second apart. A failed log write fences the
 engine as always and leaves both extents in place.
@@ -513,8 +557,8 @@ their slots until C has answered. The other two carry A → B and B → C
 forwarding traffic. Each server accepts the matching client sockets only.
 Its listener closes before dispatch, so there is no public mutation port.
 The cluster lock excludes other CLI invocations and each engine also holds
-its own store lock. Each store uses sixteen groups of 256 one-MiB slots.
-Keep space for copy-on-write replacement and tombstones.
+its own store lock. Each store holds up to 4 GiB in chunks of up to 1 MiB.
+Keep space for copy-on-write replacement.
 
 Startup examines only pending entries after taking all three store locks.
 First commit each intent that matches what the tail holds. Any other
@@ -573,11 +617,11 @@ over the [replicated managers](MANAGEMENT.md) and says how they keep each
 promise. Tests with a simulated clock use the authority of section 7 instead.
 `threefs storage run` starts a server with its background tasks.
 
-**Layout.** Slot size and capacity are chosen when a target is formatted and
-stored in its identity, so targets of one server can differ. The default slot
-of 1 MiB holds the largest chunk. When a replica joins a chain version it asks
-the serving members for their slot sizes. The head refuses a larger image
-before anybody stages it. A returning target with smaller slots than all
+**Layout.** The largest chunk and the capacity are chosen when a target is
+formatted and stored in its identity, so targets of one server can differ. The
+default of 1 MiB fits every chunk with its header. When a replica joins a chain
+version it asks the serving members for their maximum. The head refuses a larger
+image before anybody stages it. A returning target with a smaller maximum than all
 serving members gives itself up, since it could never hold their chunks.
 
 **Lease.** A server counts its lease on its own clock from before it sent the
@@ -626,12 +670,16 @@ stays except after a failed sync or log write.
 **Full disks.** A write that a later replica has no space for would stay staged
 at the head, with an unknown outcome for its client. So
 [the head keeps count](../crates/threefs-storage/src/room.rs). It asks every
-serving member once a second for its free slots, also limited by the file
-system, and counts what it admits in between. Before it stages anything, it
-refuses a write with `NoSpace` that would take the last 1/64 of the slots of any
-member (8 to 1024), or the last 64 MiB plus the size of the metadata log on its
-file system. An overwrite that needs no more bytes than before may use half of
-this reserve, and a removal all of it. `NoSpace` always means that the write had
+serving member once a second how many bytes it has left for chunks of each slot
+size, also limited by the file system. It charges each write the slot that it
+needs, and counts what it admits in between. Before it stages anything, it
+refuses a write with `NoSpace` that would take the last 1/64 of any member's
+capacity (at least four of its largest chunks, at most 1 GiB), or the last 64 MiB
+plus the size of the metadata log on its file system. This reserve is for what the
+count misses. The engine's own reserve for tombstones comes on top. An overwrite
+that fits into a slot of the same size may use half of it. A removal is always
+admitted, unless its tombstone needs a larger slot than the value, which takes
+more than about 65 client channels for a value of 4 KiB. That needs real space. `NoSpace` always means that the write had
 no effect. Clients pass it on at once, and the mount reports `ENOSPC`. If the
 count was wrong and a member refuses a staged write, its client gets
 `Unavailable` or a timeout. The head repeats that write every second and

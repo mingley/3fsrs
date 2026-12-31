@@ -38,10 +38,10 @@ async fn change(c: &Cluster, key: &str, sequence: u64, change: ChunkChange) -> R
 #[tokio::test]
 async fn the_head_refuses_what_a_member_has_no_space_for() -> Result<()> {
     let mut c = Cluster::new("full", 2).await?;
-    // The third one has 256 slots.
+    // The third one has 256 slots besides the engine's own reserve.
     let small = EngineConfig {
-        slot_size: 4096,
-        groups: 1,
+        max_chunk: 4096,
+        regions: 2,
     };
     format_target(&c.path(3), CLUSTER, TargetId(3), small)?;
     c.start(3).await?;
@@ -62,7 +62,7 @@ async fn the_head_refuses_what_a_member_has_no_space_for() -> Result<()> {
         assert!(stored < 256);
     };
     assert_eq!(refused.code(), StatusCode::NoSpace);
-    assert_eq!(stored, 256 - 8);
+    assert_eq!(stored, 256 - 4);
     let last = format!("k{stored}");
     assert!(!is_pending(&c, &last).await);
     c.check(&last, None).await;
@@ -75,17 +75,14 @@ async fn the_head_refuses_what_a_member_has_no_space_for() -> Result<()> {
         StatusCode::NoSpace
     );
 
-    // What takes no more space than before is still possible.
+    // What fits into a slot of the same size is still possible.
     let other = "w".repeat(1000);
     for sequence in 2..40 {
         c.write(1, "k0", sequence, &other).await?;
     }
     c.check("k0", Some(&other)).await;
-    let longer = ChunkChange::Put(Bytes::from("w".repeat(1001)));
-    assert_eq!(
-        code(change(&c, "k0", 40, longer).await),
-        StatusCode::NoSpace
-    );
+    let longer = ChunkChange::Put(Bytes::from("w".repeat(3900)));
+    change(&c, "k0", 40, longer).await?;
     for i in 1..stored {
         change(&c, &format!("k{i}"), 2, ChunkChange::Remove).await?;
     }
@@ -154,5 +151,68 @@ async fn a_full_replica_that_catches_up_leaves_the_chain() -> Result<()> {
     assert!(c.route().syncing().is_none());
     c.write(1, "a", 2, "two").await?;
     c.check("a", Some("two")).await;
+    Ok(())
+}
+
+/// Chunks of 60 KiB, and one member with room for 51 of them in three regions.
+#[tokio::test]
+async fn a_full_chain_can_be_emptied_and_filled_again() -> Result<()> {
+    let clock = ManualClock::default();
+    let mut c = Cluster {
+        root: scratch("emptied"),
+        manager: std::sync::Arc::new(Manager::new(clock.clone(), LEASE)),
+        clock,
+        servers: Default::default(),
+    };
+    for (node, regions) in [(1, 9), (2, 4), (3, 9)] {
+        let layout = EngineConfig {
+            max_chunk: 64 << 10,
+            regions,
+        };
+        format_target(&c.path(node), CLUSTER, TargetId(node.into()), layout)?;
+        c.start(node).await?;
+    }
+    c.manager.apply(threefs_mgmtd::Command::SetChain {
+        id: CHAIN,
+        targets: [1, 2, 3].map(TargetId).to_vec(),
+    })?;
+    c.settle().await;
+    let value = "v".repeat(60_000);
+    let mut removed = 0_usize;
+    for round in 0..6 {
+        let key = |n: usize| format!("{round}-{n}");
+        // A tombstone stays for each removed chunk. All of them together fit
+        // into one region or two. The space of five chunks is held back.
+        let expected = 17 * (3 - removed.div_ceil(256)) - 5;
+        let mut stored = 0;
+        let mut patience = 1000;
+        let refused = loop {
+            match c.write(1, &key(stored), 1, &value).await {
+                Ok(_) => stored += 1,
+                // An idle disk makes room in the background.
+                Err(_) if stored < expected && patience > 0 => {
+                    patience -= 1;
+                    c.servers[&2].check_disks().await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(error) => break error,
+            }
+            c.servers[&1].check_space().await?;
+        };
+        assert_eq!(stored, expected, "round {round}");
+        assert_eq!(refused.code(), StatusCode::NoSpace, "{refused}");
+        assert!(!is_pending(&c, &key(stored)).await);
+        c.check(&key(stored - 1), Some(&value[..2048])).await;
+        // From here on the engine takes nothing but removals.
+        c.servers[&2].fail_writes(TargetId(2), Some(WriteFault::Full))?;
+        for n in 0..stored {
+            change(&c, &key(n), 2, ChunkChange::Remove).await?;
+        }
+        c.check(&key(0), None).await;
+        c.servers[&2].fail_writes(TargetId(2), None)?;
+        c.servers[&1].check_space().await?;
+        assert!(!c.servers[&1].status()[0].full);
+        removed += stored;
+    }
     Ok(())
 }

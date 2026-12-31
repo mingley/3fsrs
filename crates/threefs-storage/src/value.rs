@@ -34,6 +34,8 @@ const SEALED: u8 = 2;
 const ROW_LEN: usize = 16 + 2 + 8 + 4 + 32;
 type Row = [u8; ROW_LEN];
 const _: () = assert!(HEADER_LEN + MAX_RECEIPTS * ROW_LEN + MAX_VALUE <= MAX_IMAGE);
+/// A full disk accepts any tombstone.
+const _: () = assert!(HEADER_LEN + MAX_RECEIPTS * ROW_LEN <= threefs_chunk::RESERVE_LIMIT as usize);
 
 /// A client advances sequence numbers monotonically within each channel.
 /// Only the latest successful sequence per key and channel can be replayed.
@@ -362,6 +364,11 @@ pub(crate) fn locate(start: &[u8], total: usize) -> Option<(usize, usize)> {
 /// Reads only the state byte. The caller validates the image before use.
 pub(crate) fn is_sealed(image: &Image) -> bool {
     image.bytes.get(MAGIC.len()) == Some(&SEALED)
+}
+
+/// Whether the image is no value at all. Reads only the state byte.
+pub(crate) fn is_tombstone(image: &Image) -> bool {
+    image.bytes.get(MAGIC.len()) == Some(&REMOVED)
 }
 
 /// Keep the original header and every retry receipt. The resulting prefix

@@ -93,13 +93,13 @@ fn free_address() -> String {
 }
 
 /// A storage server with one target of a replicated chain and one that holds
-/// fragments in smaller slots, numbered `node` and `node + 10`.
+/// smaller fragments, numbered `node` and `node + 10`.
 fn storage(root: &Scratch, managers: &str, node: u32) -> Process {
-    let targets = [(node, "1024"), (node + 10, "512")].map(|(target, slot)| {
+    let targets = [(node, "1024"), (node + 10, "512")].map(|(target, max)| {
         let dir = root.0.join(format!("target{target}"));
         let dir = dir.to_str().unwrap().to_owned();
         let id = target.to_string();
-        let layout = ["--slot-kib", slot, "--gib", "1"];
+        let layout = ["--max-chunk-kib", max, "--gib", "1"];
         succeed(&[&["storage", "format", &dir, "77", &id], &layout[..]].concat());
         format!("{target}={dir}")
     });

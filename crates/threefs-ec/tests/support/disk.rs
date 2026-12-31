@@ -43,11 +43,11 @@ async fn open_engine(dir: &Path, config: EngineConfig) -> Result<ChunkEngine> {
 }
 
 impl Disks {
-    /// Open or create every store. `slot_size` is for the fragment chains.
-    pub async fn open(root: &Path, layout: &Layout, slot_size: u32) -> Result<Self> {
+    /// Open or create every store. `max_chunk` is for the fragment chains.
+    pub async fn open(root: &Path, layout: &Layout, max_chunk: u32) -> Result<Self> {
         let config = EngineConfig {
-            slot_size,
-            groups: 4,
+            max_chunk,
+            regions: 65,
         };
         let (mut fragments, mut servers) = (Vec::new(), Vec::new());
         for &id in &layout.chains {

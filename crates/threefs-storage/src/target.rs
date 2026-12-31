@@ -30,19 +30,23 @@ use crate::space::space;
 use crate::wire::MAX_IMAGE;
 
 const FILE: &str = "target.identity";
-const MAGIC: &[u8; 8] = b"3FSTGT\0\x03";
+const MAGIC: &[u8; 8] = b"3FSTGT\0\x04";
 const SIZE: usize = 64;
-/// Magic and size of the records of earlier versions, which had no layout.
-const OUTDATED: [(&[u8; 8], u64); 2] = [(b"3FSTGT\0\x01", 64), (b"3FSTGT\0\x02", 56)];
+/// Magic and size of the records of earlier versions, which had no layout or one
+/// with slots of a single size.
+const OUTDATED: [(&[u8; 8], u64); 3] = [
+    (b"3FSTGT\0\x01", 64),
+    (b"3FSTGT\0\x02", 56),
+    (b"3FSTGT\0\x03", 64),
+];
 
-/// Slots for the largest value with all its receipts, and 16 GiB of them.
-/// Every chunk takes a whole slot. Chains of small chunks, for instance of
-/// erasure coded fragments, save space with smaller slots.
+/// Room for the largest value with all its receipts, and 16 GiB in total. Small
+/// chunks take small slots in any layout. With a lower maximum the regions are
+/// smaller too, which suits targets of a few GiB or less.
 pub const DEFAULT_LAYOUT: EngineConfig = EngineConfig {
-    slot_size: MAX_IMAGE as u32,
-    groups: 64,
+    max_chunk: MAX_IMAGE as u32,
+    regions: 1024,
 };
-const MIN_SLOT: u32 = 4096;
 
 /// What the data on this disk is good for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +83,7 @@ fn corrupt() -> ThreeFsError {
 
 impl Record {
     // Network byte order: magic 8, cluster 8, disk 16, target 8, chain 4,
-    // version 4, contents 1, zero 3, slot size 4, groups 4, CRC32C 4.
+    // version 4, contents 1, zero 3, largest chunk 4, regions 4, CRC32C 4.
     fn encode(&self) -> [u8; SIZE] {
         let mut out = [0; SIZE];
         out[..8].copy_from_slice(MAGIC);
@@ -89,8 +93,8 @@ impl Record {
         out[40..44].copy_from_slice(&self.chain.get().to_be_bytes());
         out[44..48].copy_from_slice(&self.version.get().to_be_bytes());
         out[48] = self.contents as u8;
-        out[52..56].copy_from_slice(&self.layout.slot_size.to_be_bytes());
-        out[56..60].copy_from_slice(&self.layout.groups.to_be_bytes());
+        out[52..56].copy_from_slice(&self.layout.max_chunk.to_be_bytes());
+        out[56..60].copy_from_slice(&self.layout.regions.to_be_bytes());
         let crc = crc32c(&out[..60]);
         out[60..].copy_from_slice(&crc.to_be_bytes());
         out
@@ -113,8 +117,8 @@ impl Record {
                 _ => return Err(corrupt()),
             },
             layout: EngineConfig {
-                slot_size: word(52),
-                groups: word(56),
+                max_chunk: word(52),
+                regions: word(56),
             },
         };
         // Also checks the magic, the reserved bytes and the checksum.
@@ -129,9 +133,7 @@ impl Record {
 }
 
 fn is_valid(layout: EngineConfig) -> bool {
-    layout.slot_size.is_power_of_two()
-        && (MIN_SLOT..=DEFAULT_LAYOUT.slot_size).contains(&layout.slot_size)
-        && layout.groups > 0
+    layout.is_valid() && layout.max_chunk <= DEFAULT_LAYOUT.max_chunk
 }
 
 fn load(path: &Path, id: TargetId) -> Result<Record> {
@@ -158,10 +160,10 @@ fn load(path: &Path, id: TargetId) -> Result<Record> {
 /// Prepare an empty directory as a new disk for `target`. A server refuses a
 /// directory without this step, so an unmounted or wiped disk cannot pass for
 /// a replica that holds no chunks. The layout is fixed from here on, see
-/// [`DEFAULT_LAYOUT`]. Slots are a power of two from 4 KiB to 1 MiB.
+/// [`DEFAULT_LAYOUT`]. The largest chunk is a multiple of 4 KiB up to 1 MiB.
 ///
-/// The smallest slots among the serving replicas of a chain limit its chunks.
-/// A target with smaller slots than that cannot join the chain.
+/// The smallest maximum among the serving replicas of a chain limits its chunks.
+/// A target with a smaller one than that cannot join the chain.
 pub fn format_target(
     dir: &Path,
     cluster: u64,
@@ -171,7 +173,7 @@ pub fn format_target(
     if !is_valid(layout) {
         return Err(ThreeFsError::new(
             StatusCode::InvalidArgument,
-            "expected slots of a power of two from 4 KiB to 1 MiB, and at least one group",
+            "expected a largest chunk of a multiple of 4 KiB up to 1 MiB, and two regions or more",
         ));
     }
     fs::create_dir_all(dir)?;
@@ -256,26 +258,35 @@ impl Target {
         let measure = || -> Result<_> {
             let disk = rustix::fs::statvfs(&self.dir).map_err(std::io::Error::from)?;
             let left = disk.f_bavail.saturating_mul(disk.f_frsize) / sharing.max(1) as u64;
+            // The log lives on the same file system. If it cannot grow, the disk
+            // is lost, so no chunk may take the last of the space.
             let log = self.engine.log_stats().bytes;
-            Ok(room::measure(&self.space(sharing)?, left, log))
+            let free = match left < room::LOG_BYTES.saturating_add(log) {
+                true => 0,
+                false => self.space(sharing)?.free,
+            };
+            let room = self.engine.room();
+            Ok(room::measure(self.engine.config(), free, room))
         };
         let room = measure()?;
         // Commits that are not durable yet keep the versions they replaced.
-        if room.free <= 2 * room.reserve && self.engine.deferred_commits() > 0 {
+        let least = room.free.last().copied().unwrap_or_default();
+        if least <= 2 * room.reserve && self.engine.deferred_commits() > 0 {
             self.engine.flush()?;
             return measure();
         }
         Ok(room)
     }
 
-    /// Write deferred commits if nothing else has written the log since the
-    /// last call. Called now and then, and never waits for the disk. A busy
-    /// disk writes them anyway.
-    pub fn flush_if_idle(self: &Arc<Self>) {
+    /// Write deferred commits, move a few chunks together and give free space
+    /// back, if nothing else has written the log since the last call. Called now
+    /// and then, and never waits for the disk. A busy disk writes the commits
+    /// anyway, and has better things to do than the rest.
+    pub fn tidy_if_idle(self: &Arc<Self>) {
         let mut idle = self.idle.lock().unwrap();
         let (length, running) = *idle;
         idle.0 = self.engine.log_stats().bytes;
-        if running || length != idle.0 || self.engine.deferred_commits() == 0 {
+        if running || length != idle.0 || !self.engine.is_untidy() {
             return;
         }
         idle.1 = true;
@@ -285,7 +296,7 @@ impl Target {
             let work = move || {
                 // A failure fences the engine, which the next look will find.
                 if let Some(target) = target.upgrade() {
-                    let result = target.engine.flush();
+                    let result = target.engine.tidy();
                     target.idle.lock().unwrap().1 = false;
                     return result;
                 }
@@ -382,8 +393,8 @@ mod tests {
 
     const CLUSTER: u64 = 7;
     const SMALL: EngineConfig = EngineConfig {
-        slot_size: 4096,
-        groups: 1,
+        max_chunk: 4096,
+        regions: 2,
     };
 
     struct Dir(PathBuf);
@@ -486,8 +497,8 @@ mod tests {
     #[test]
     fn only_layouts_that_some_value_can_use_are_formatted() {
         let dir = Dir::new("layouts");
-        let layout = |slot_size, groups| EngineConfig { slot_size, groups };
-        for bad in [(4096, 0), (2048, 1), (5000, 1), (2 << 20, 1), (0, 1)] {
+        let layout = |max_chunk, regions| EngineConfig { max_chunk, regions };
+        for bad in [(4096, 1), (2048, 2), (5000, 2), (2 << 20, 2), (0, 2)] {
             let refused = format_target(&dir.0, CLUSTER, TargetId(1), layout(bad.0, bad.1));
             assert_eq!(code(refused), Some(StatusCode::InvalidArgument), "{bad:?}");
             assert!(!dir.0.exists());

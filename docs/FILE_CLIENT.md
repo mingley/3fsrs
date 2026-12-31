@@ -52,8 +52,8 @@ metadata servers as separate processes, a 200 MB copy into a mount was correct
 although the head of the chain was killed during it. The copy took 10.5 s
 instead of 2.0 s, because a lost server's lease has to end first. After the
 primary metadata server was killed, the next write returned after 2.0 s. The
-storage servers had slots of 1 MiB, which is the default of `threefs storage
-format`. Smaller slots refuse chunks that do not fit.
+storage servers took chunks of up to 1 MiB, which is the default of `threefs
+storage format`. Targets with a smaller maximum refuse chunks that do not fit.
 
 ## Updates over a network
 
@@ -75,9 +75,9 @@ that write the same bytes at the same time.
 
 ## Limits
 
-- `df` counts the slots of storage targets, one copy of each chain in the chain
-  tables. A chunk takes a whole slot, so files with smaller chunks fit less than
-  it says. Targets on one file system share the space that is left there. The
+- `df` adds up the space of storage targets, one copy of each chain in the chain
+  tables. A chunk takes a multiple of 4 KiB with its header, so small files fit
+  less than it says. Targets on one file system share the space that is left there. The
   metadata service remembers the answer for five seconds.
 - No speed over a network was measured.
 - Access times are not updated by reads.
@@ -241,7 +241,7 @@ device, and the machine used here has none, not even emulated by the kernel. The
 numbers below only show where 3fsrs itself is slow. Three managers, three storage
 servers with four chains, three metadata servers, the mount and the load shared 4
 vCPUs, one disk and loopback TCP. Every write goes to three replicas on that disk.
-Storage used slots of 1 MiB. One run with 16 threads, 2 seconds per timed step,
+Storage used slots of 1 MiB for all chunks. One run with 16 threads, 2 seconds per timed step,
 128 MiB per thread and `--direct`:
 
 | Operation | Rate | p50 | p99 |
