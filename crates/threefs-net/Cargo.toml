@@ -11,8 +11,15 @@ description = "Transport abstraction, deterministic network simulator, and TCP/R
 
 [dependencies]
 bytes.workspace = true
+graviola.workspace = true
+pem.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-graviola.workspace = true
 threefs-proto.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+webpki.workspace = true
 threefs-core.workspace = true
 
 [lints]

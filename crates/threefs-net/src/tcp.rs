@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
 use threefs_proto::MessagePacket;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::auth::{Identity, Peer, Role, Security, Stream};
 use crate::{Clock, Transport, validate_response};
 
 mod frame;
@@ -32,11 +34,11 @@ const SHARED_BYTES: usize = 256 * 1024;
 const MIN_LOAD: usize = SHARED_BYTES / MAX_IN_FLIGHT;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn disconnected() -> ThreeFsError {
+pub(crate) fn disconnected() -> ThreeFsError {
     ThreeFsError::new(StatusCode::Unavailable, "TCP peer disconnected")
 }
 
-fn expired() -> ThreeFsError {
+pub(crate) fn expired() -> ThreeFsError {
     ThreeFsError::new(StatusCode::TimedOut, "TCP deadline elapsed")
 }
 
@@ -98,17 +100,26 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(stream: TcpStream) -> Result<Self> {
-        stream.set_nodelay(true)?;
+    fn open(stream: Stream, peer: Peer) -> Self {
         let (outgoing, queue) = mpsc::channel(MAX_IN_FLIGHT);
         let waiters = Arc::new(Mutex::new(Waiters::default()));
-        tokio::spawn(drive_connection(stream, queue, Arc::clone(&waiters)));
-        Ok(Self {
+        let calls = Arc::clone(&waiters);
+        match stream {
+            Stream::Plain(stream) => {
+                let (reader, writer) = stream.into_split();
+                tokio::spawn(drive_connection(reader, writer, peer, queue, calls));
+            }
+            Stream::Encrypted(stream) => {
+                let (reader, writer) = tokio::io::split(stream);
+                tokio::spawn(drive_connection(reader, writer, peer, queue, calls));
+            }
+        }
+        Self {
             outgoing,
             slots: Semaphore::new(MAX_IN_FLIGHT),
             waiters,
             load: AtomicUsize::new(0),
-        })
+        }
     }
 }
 
@@ -213,24 +224,55 @@ impl TcpTransport {
             let stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(addr))
                 .await
                 .map_err(|_| expired())??;
-            streams.push(stream);
+            stream.set_nodelay(true)?;
+            streams.push((Stream::Plain(stream), Peer::Trusted));
         }
-        Self::from_streams(local, peer, streams)
+        Ok(Self::from_streams(local, peer, streams))
     }
 
-    fn from_streams(local: NodeId, peer: NodeId, streams: Vec<TcpStream>) -> Result<Self> {
-        Ok(Self {
+    /// Like [`TcpTransport::connect_many`], but check who answers and prove
+    /// who asks, unless `security` trusts the network. The server must have
+    /// this role. It must also be the node `peer`, unless `named` is false
+    /// because the caller knows only the address.
+    pub async fn connect_secure(
+        security: &Security,
+        local: NodeId,
+        peer: NodeId,
+        named: bool,
+        role: Role,
+        addr: SocketAddr,
+        connections: usize,
+    ) -> Result<Self> {
+        check_count(connections)?;
+        let mut streams = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let connect = async {
+                let stream = TcpStream::connect(addr).await?;
+                stream.set_nodelay(true)?;
+                security.call(stream, role, named.then_some(peer)).await
+            };
+            streams.push(
+                timeout(DEFAULT_TIMEOUT, connect)
+                    .await
+                    .map_err(|_| expired())??,
+            );
+        }
+        Ok(Self::from_streams(local, peer, streams))
+    }
+
+    fn from_streams(local: NodeId, peer: NodeId, streams: Vec<(Stream, Peer)>) -> Self {
+        Self {
             local,
             peer,
             start: Instant::now(),
             group: Arc::new(Group {
                 connections: streams
                     .into_iter()
-                    .map(Connection::open)
-                    .collect::<Result<_>>()?,
+                    .map(|(stream, peer)| Connection::open(stream, peer))
+                    .collect(),
                 reply: AtomicUsize::new(0),
             }),
-        })
+        }
     }
 
     /// Whether any connection can still carry a call. A client that lost all
@@ -334,11 +376,12 @@ impl Transport for TcpTransport {
 }
 
 async fn drive_connection(
-    stream: TcpStream,
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    peer: Peer,
     mut queue: mpsc::Receiver<Outgoing>,
     waiters: Arc<Mutex<Waiters>>,
 ) {
-    let (mut reader, mut writer) = stream.into_split();
     let read = async {
         let mut frames = FrameReader::new();
         loop {
@@ -387,6 +430,7 @@ async fn drive_connection(
     let result: Result<()> = tokio::select! {
         result = read => result,
         result = write => result,
+        error = peer.distrusted() => Err(error),
     };
     // Close before draining so registrations racing with disconnect either
     // get this error or fail when enqueueing.
@@ -468,16 +512,20 @@ impl TcpServer {
                     "unexpected loopback peer",
                 ));
             }
-            clients.push(client);
+            client.set_nodelay(true)?;
+            server.set_nodelay(true)?;
+            clients.push((Stream::Plain(client), Peer::Trusted));
             accepted.push(server);
         }
         drop(listener);
-        let transport = TcpTransport::from_streams(local, peer, clients)?;
+        let transport = TcpTransport::from_streams(local, peer, clients);
         let slots = Arc::new(Semaphore::new(ServerLimits::default().slots));
-        let handler = Arc::new(handler);
+        let handler = Arc::new(move |_: Option<Identity>, packet| handler(packet));
         let mut streams = JoinSet::new();
         for stream in accepted {
-            streams.spawn(serve(stream, Arc::clone(&handler), Arc::clone(&slots)));
+            let (reader, writer) = stream.into_split();
+            let (handler, slots) = (Arc::clone(&handler), Arc::clone(&slots));
+            streams.spawn(serve(reader, writer, Peer::Trusted, handler, slots));
         }
         // Aborting this task drops the set and with it every connection.
         let task = tokio::spawn(async move { while streams.join_next().await.is_some() {} });
@@ -503,6 +551,24 @@ impl TcpServer {
         F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
     {
+        let handler = move |_: Option<Identity>, packet| handler(packet);
+        Self::bind_secure(addr, limits, &Security::trusted_network(), handler).await
+    }
+
+    /// Like [`TcpServer::bind_with`], but the handler only gets requests that
+    /// the caller's certificate allows. It also learns whose certificate that
+    /// is, to check what only the service knows. If `security` trusts the
+    /// network, every request passes, from nobody in particular.
+    pub async fn bind_secure<F, Fut>(
+        addr: SocketAddr,
+        limits: ServerLimits,
+        security: &Security,
+        handler: F,
+    ) -> Result<Self>
+    where
+        F: Fn(Option<Identity>, MessagePacket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
+    {
         if limits.connections == 0
             || limits.slots <= limits.connections
             || limits.slots > Semaphore::MAX_PERMITS
@@ -515,6 +581,7 @@ impl TcpServer {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let handler = Arc::new(handler);
+        let security = security.clone();
         let task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
             let slots = Arc::new(Semaphore::new(limits.slots));
@@ -522,7 +589,8 @@ impl TcpServer {
                 tokio::select! {
                     client = listener.accept(), if clients.len() < limits.connections => match client {
                         Ok((stream, _)) => {
-                            clients.spawn(serve(stream, Arc::clone(&handler), Arc::clone(&slots)));
+                            let (handler, slots) = (Arc::clone(&handler), Arc::clone(&slots));
+                            clients.spawn(admit(stream, security.clone(), handler, slots));
                         }
                         // Back off on transient resource errors instead of spinning.
                         Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -546,13 +614,48 @@ impl Drop for TcpServer {
     }
 }
 
-async fn serve<F, Fut>(stream: TcpStream, handler: Arc<F>, slots: Arc<Semaphore>) -> Result<()>
+/// Strangers can occupy a connection for this long.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn admit<F, Fut>(
+    stream: TcpStream,
+    security: Security,
+    handler: Arc<F>,
+    slots: Arc<Semaphore>,
+) -> Result<()>
 where
-    F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
+    F: Fn(Option<Identity>, MessagePacket) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
 {
     stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
+    let (stream, peer) = timeout(HANDSHAKE_TIMEOUT, security.answer(stream))
+        .await
+        .map_err(|_| expired())??;
+    match stream {
+        Stream::Plain(stream) => {
+            let (reader, writer) = stream.into_split();
+            serve(reader, writer, peer, handler, slots).await
+        }
+        Stream::Encrypted(stream) => {
+            let (reader, writer) = tokio::io::split(stream);
+            serve(reader, writer, peer, handler, slots).await
+        }
+    }
+}
+
+async fn serve<F, Fut>(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    peer: Peer,
+    handler: Arc<F>,
+    slots: Arc<Semaphore>,
+) -> Result<()>
+where
+    F: Fn(Option<Identity>, MessagePacket) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
+{
+    let distrusted = peer.distrusted();
+    tokio::pin!(distrusted);
     let mut requests = FrameReader::new();
     let mut responses = FrameWriter::new();
     let mut jobs = JoinSet::new();
@@ -573,16 +676,18 @@ where
                     break ThreeFsError::new(StatusCode::InvalidArgument, "expected RPC request");
                 }
                 let handler = Arc::clone(&handler);
+                let (allowed, caller) = (peer.check(&request), peer.identity());
                 jobs.spawn(async move {
                     let budget = match request.header.deadline_micros {
                         0 => DEFAULT_TIMEOUT,
                         deadline => Duration::from_micros(deadline.saturating_sub(request.header.trace_micros)),
                     };
                     let reply = async {
+                        allowed?;
                         if budget.is_zero() {
                             return Err(expired());
                         }
-                        let response = timeout(budget, handler(request.clone())).await.map_err(|_| expired())??;
+                        let response = timeout(budget, handler(caller, request.clone())).await.map_err(|_| expired())??;
                         validate_response(&request.header, &response.header)?;
                         Ok(response)
                     }.await;
@@ -608,6 +713,7 @@ where
                 }
             }
             result = responses.write(&mut writer, |_| true), if !responses.is_empty() => result?,
+            error = &mut distrusted => break error,
         }
     };
     // Responses that already finished do not depend on the failed direction.

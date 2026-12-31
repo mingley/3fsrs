@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::IoSlice;
 use std::pin::Pin;
+use std::task::Poll;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{Result, StatusCode, ThreeFsError};
@@ -184,6 +185,8 @@ pub(super) struct FrameWriter<T> {
     written: usize,
     /// When the first frame has blocked the stream for too long.
     stalled_at: Option<Instant>,
+    /// An encrypted stream may still buffer bytes that it accepted.
+    unflushed: bool,
 }
 
 impl<T> FrameWriter<T> {
@@ -192,6 +195,7 @@ impl<T> FrameWriter<T> {
             frames: VecDeque::new(),
             written: 0,
             stalled_at: None,
+            unflushed: false,
         }
     }
 
@@ -199,8 +203,9 @@ impl<T> FrameWriter<T> {
         self.frames.len()
     }
 
+    /// Whether every byte has reached the socket.
     pub(super) fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.frames.is_empty() && !self.unflushed
     }
 
     /// The caller encodes the header, and handles a packet that has none.
@@ -227,6 +232,13 @@ impl<T> FrameWriter<T> {
         let deadline = *self
             .stalled_at
             .get_or_insert_with(|| Instant::now() + DEFAULT_TIMEOUT);
+        if self.frames.is_empty() {
+            let flush = poll_fn(|cx| Pin::new(&mut *writer).poll_flush(cx));
+            timeout_at(deadline, flush).await.map_err(|_| expired())??;
+            self.unflushed = false;
+            self.stalled_at = None;
+            return Ok(());
+        }
         let mut retry = false;
         let write = poll_fn(|cx| {
             if retry {
@@ -263,6 +275,14 @@ impl<T> FrameWriter<T> {
             0 => Err(disconnected()),
             written => {
                 self.advance(written);
+                if self.frames.is_empty() {
+                    // Do not wait here, so that new frames can join the queue.
+                    let flush = poll_fn(|cx| Poll::Ready(Pin::new(&mut *writer).poll_flush(cx)));
+                    self.unflushed = match flush.await {
+                        Poll::Ready(result) => result.map(|()| false)?,
+                        Poll::Pending => true,
+                    };
+                }
                 Ok(())
             }
         }

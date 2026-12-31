@@ -2,10 +2,12 @@
 //! A deadline limits how long the caller waits. On timeout the remote operation
 //! may already have executed, so retrying a mutation needs service-level deduplication.
 
+mod auth;
 mod buffer;
 mod sim;
 mod tcp;
 
+pub use auth::{CertificateAuthority, Identity, Protection, Role, Security};
 pub use buffer::{BufSlice, OwnedBuf, RegisteredBuf};
 pub use sim::*;
 pub use tcp::*;

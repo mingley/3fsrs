@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{SimNetwork, TcpServer, TcpTransport, Transport};
+use threefs_net::{
+    CertificateAuthority, Identity, Protection, Role, Security, ServerLimits, SimNetwork,
+    TcpServer, TcpTransport, Transport,
+};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{EcEcho, EcEchoResponse, RpcRequest};
 use tokio::task::JoinSet;
@@ -104,6 +107,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let concurrency = param(8)?;
     let threads = param(0)?;
     let connections = param(1)?;
+    let protection = match args.next().as_deref() {
+        None | Some("open") => None,
+        Some("handshake") => Some(Protection::Handshake),
+        Some("encrypted") => Some(Protection::Encrypted),
+        Some(_) => return Err("protection must be open, handshake or encrypted".into()),
+    };
     if args.next().is_some()
         || !(1..=10_000_000).contains(&count)
         || size > 4 * 1024 * 1024
@@ -112,7 +121,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         || threads > 64
         || !(1..=32).contains(&connections)
     {
-        return Err("usage: rpc_bench [calls 1..10000000] [bytes 0..4194304] [concurrency 1..min(calls,64)] [threads 0..64, 0 = current thread] [connections 1..32]".into());
+        return Err("usage: rpc_bench [calls 1..10000000] [bytes 0..4194304] [concurrency 1..min(calls,64)] [threads 0..64, 0 = current thread] [connections 1..32] [open|handshake|encrypted]".into());
     }
     let mut runtime = match threads {
         0 => tokio::runtime::Builder::new_current_thread(),
@@ -123,7 +132,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     // Spawn the driver so that it runs on a worker, not on the blocked thread.
     runtime.enable_all().build()?.block_on(async move {
-        tokio::spawn(bench(count, size, concurrency, threads, connections)).await
+        tokio::spawn(bench(
+            count,
+            size,
+            concurrency,
+            threads,
+            connections,
+            protection,
+        ))
+        .await
     })??;
     Ok(())
 }
@@ -134,6 +151,7 @@ async fn bench(
     concurrency: usize,
     threads: usize,
     connections: usize,
+    protection: Option<Protection>,
 ) -> Result<()> {
     println!(
         "transport,bytes,concurrency,warmup,calls,seconds,rpc_s,bidirectional_MiB_s,p50_us,p95_us,p99_us,max_us"
@@ -144,12 +162,32 @@ async fn bench(
         let _server = sim.bind(SERVER, echo)?;
         measure("simulation", client, concurrency, count, size).await?;
     }
-    let server = TcpServer::bind(
-        ([127, 0, 0, 1], 0).into(),
-        |packet| async move { echo(packet) },
-    )
-    .await?;
-    let tcp = TcpTransport::connect_many(CLIENT, SERVER, server.local_addr(), connections).await?;
+    let (client, server) = match protection {
+        None => Default::default(),
+        Some(protection) => certificates(protection)?,
+    };
+    let addr = ([127, 0, 0, 1], 0).into();
+    let echo = |_: Option<Identity>, packet| async move { echo(packet) };
+    let server = TcpServer::bind_secure(addr, ServerLimits::default(), &server, echo).await?;
+    let addr = server.local_addr();
+    let role = Role::Worker;
+    let tcp = TcpTransport::connect_secure(&client, CLIENT, SERVER, true, role, addr, connections)
+        .await?;
     measure("loopback", tcp, concurrency, count, size).await?;
     Ok(())
+}
+
+/// Client and server of a new cluster.
+fn certificates(protection: Protection) -> Result<(Security, Security)> {
+    let dir = std::env::temp_dir().join(format!("rpc-bench-{}", std::process::id()));
+    let authority = CertificateAuthority::create(&dir.join("ca"))?;
+    let load = |node| {
+        let role = Role::Worker;
+        let path = dir.join(format!("{node}"));
+        authority.issue(Identity { role, node }, 1, &path)?;
+        Security::open(&path, protection)
+    };
+    let loaded = (load(CLIENT)?, load(SERVER)?);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(loaded)
 }

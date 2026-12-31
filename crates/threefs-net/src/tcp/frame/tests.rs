@@ -268,3 +268,51 @@ async fn a_large_allocation_is_reused_only_after_its_packet_and_for_similar_size
     assert!(second == packet(2, 500_000));
     Ok(())
 }
+
+/// Accepts everything at once, like an encrypted stream, but passes it on only
+/// when flushed, and blocks once before that.
+#[derive(Default)]
+struct Buffering {
+    held: Vec<u8>,
+    sent: usize,
+    blocked: bool,
+}
+
+impl AsyncWrite for Buffering {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.held.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.blocked = !self.blocked;
+        if self.blocked {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.sent = self.held.len();
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn bytes_that_the_stream_still_buffers_are_flushed() -> Result<()> {
+    let mut frames = FrameWriter::new();
+    let mut stream = Buffering::default();
+    for id in 0..3 {
+        push(&mut frames, packet(id, 100), ());
+        while !frames.is_empty() {
+            frames.write(&mut stream, |_| true).await?;
+        }
+        assert_eq!(stream.sent, (id as usize + 1) * (HEADER_LEN + 100));
+    }
+    Ok(())
+}
