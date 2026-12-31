@@ -19,7 +19,7 @@ use threefs_mgmtd::{
     ManagerServer, Replica, ReplicaConfig, RoutingInfo, RoutingService, ServerOptions, SteadyClock,
     decode_snapshot, initial_snapshot,
 };
-use threefs_net::{TcpServer, TcpTransport, Transport};
+use threefs_net::{Role, ServerLimits, TcpServer, TcpTransport, Transport};
 use threefs_proto::services::{
     GetConfig, GetRoutingInfo, Label, ListConfigs, ListSessions, Manager, Managers, RpcRequest,
     TagClients,
@@ -127,10 +127,9 @@ async fn serve(dir: &str, addr: SocketAddr, stdout: &mut impl Write) -> Result<(
     let (authority, mut lease) = acquire(dir)?;
     let authority = Arc::new(authority);
     let service = RoutingService::new(Arc::clone(&authority));
-    let server = TcpServer::bind(addr, move |request| {
-        std::future::ready(service.handle(request))
-    })
-    .await?;
+    let handler = move |_, request| std::future::ready(service.handle(request));
+    let security = server_security(addr)?;
+    let server = TcpServer::bind_secure(addr, ServerLimits::default(), &security, handler).await?;
     writeln!(stdout, "listening {}", server.local_addr())?;
     stdout.flush()?;
     loop {
@@ -143,7 +142,9 @@ async fn routing(addr: SocketAddr, stdout: &mut impl Write) -> Result<()> {
     if addr.port() == 0 {
         return Err(invalid("routing requires a nonzero port"));
     }
-    let client = TcpTransport::connect(NodeId(0), PRIMARY, addr).await?;
+    let (security, role) = (security()?, Role::Manager);
+    let client =
+        TcpTransport::connect_secure(&security, NodeId(0), PRIMARY, false, role, addr, 1).await?;
     let request = GetRoutingInfo {
         cluster: 0,
         known_version: RoutingInfoVersion(0),

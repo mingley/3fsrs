@@ -104,7 +104,6 @@ Not measured: separate machines, real network cards, kernel or card offload.
   the damage.
 - Strangers can hold connections for 10 seconds each, and so use up a server's
   connection limit. Use a firewall as well.
-- `threefs mgmtd serve`, the single development process, has no certificates.
 
 ## Tests
 

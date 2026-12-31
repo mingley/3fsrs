@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use threefs_core::{NodeId, RoutingInfoVersion};
 use threefs_mgmtd::{FileStore, RoutingInfo, Store};
-use threefs_net::TcpServer;
+use threefs_net::{CertificateAuthority, Identity, Role, TcpServer};
 use threefs_proto::services::{GetRoutingInfo, RoutingInfo as Reply, RpcRequest};
 
 struct Directory(PathBuf);
@@ -169,4 +169,37 @@ async fn routing_rejects_a_valid_snapshot_with_the_wrong_envelope_version() {
         .output()
         .unwrap();
     failure(output, "VERSION_MISMATCH");
+}
+
+#[test]
+fn a_configured_certificate_also_protects_the_development_server() {
+    let dir = Directory::new();
+    let authority = CertificateAuthority::create(&dir.0.join("authority")).unwrap();
+    let certificate = |role| {
+        let node = NodeId(1);
+        let path = dir.0.join(format!("{role:?}"));
+        authority.issue(Identity { role, node }, 1, &path).unwrap();
+        path
+    };
+    let data = dir.0.join("data");
+    fs::create_dir(&data).unwrap();
+    let mut server = cli("serve")
+        .args([data.to_str().unwrap(), "127.0.0.1:0"])
+        .env("THREEFS_CERTIFICATE_DIR", certificate(Role::Manager))
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let output = server.stdout.as_mut().unwrap();
+    BufReader::new(output).read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("listening ").unwrap();
+    let stranger = cli("routing").arg(addr).output().unwrap();
+    let known = cli("routing")
+        .arg(addr)
+        .env("THREEFS_CERTIFICATE_DIR", certificate(Role::Client))
+        .output()
+        .unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    failure(stranger, "PERMISSION_DENIED");
+    success(known);
 }
