@@ -12,12 +12,19 @@
 the latest report of each. Deleted files, directories and expired sessions are
 not its business. The [metadata service](METADATA.md) collects those itself.
 
-**Status.** It works on chains that the same process coordinates. **There is no
-daemon yet:** `threefs gc-worker` fails explicitly, because the storage service
-does not offer guarded updates and listings over the network. **Storage does not
-record reads yet either.** Rules that depend on them fail with `Unimplemented`
-on real chains and are tested against simulated read times. Eviction by creation
-time works today. No speed was measured.
+**Status.** It works on chains that the same process coordinates.
+`threefs gc-worker` makes one pass over a local cluster. **There is no daemon for
+storage servers yet**, because the storage service does not offer guarded updates
+and listings over the network. **Storage does not record reads yet either.** Rules
+that depend on them fail with `Unimplemented` on real chains and are tested
+against simulated read times. Eviction by creation time works today. No speed was
+measured.
+
+```sh
+threefs gc-worker cache DIR TABLE --max-age=86400 --max-bytes=100000000000
+threefs gc-worker files DIR
+threefs gc-worker blobs DIR TABLE
+```
 
 ## Safety
 

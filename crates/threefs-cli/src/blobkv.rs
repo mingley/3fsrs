@@ -23,7 +23,7 @@ packs chunks and frees the space of old values.";
 const MAX_INPUT: usize = 1 << 30;
 const PAGE: usize = 256;
 
-fn client(store: Chains, table: &str) -> Result<BlobKvClient<Chains>> {
+pub fn client(store: Chains, table: &str) -> Result<BlobKvClient<Chains>> {
     let mut id = [0; 16];
     let name = table.as_bytes();
     if name.is_empty() || name.len() > id.len() {

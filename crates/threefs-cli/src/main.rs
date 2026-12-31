@@ -37,7 +37,7 @@ COMMANDS:
     storage      Operate three local replicas (see threefs storage --help)
     meta         [partial] Serve file system metadata, not yet connected to storage
     ec-worker    [unimplemented] Run the CR-to-EC background worker (Phase 7)
-    gc-worker    [unimplemented] Run the three-phase chain GC worker (Phase 7)
+    gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV locally
     fuse         [partial] Mount a local cluster (see threefs fuse --help)
     fs           [partial] Work with files of a local cluster (see threefs fs --help)
     kvcache      [partial] Work with cached blobs (see threefs kvcache --help)

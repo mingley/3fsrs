@@ -23,7 +23,7 @@ given. Collect frees what interrupted writes left behind.";
 const MAX_INPUT: usize = 1 << 30;
 const PAGE: usize = 256;
 
-fn client(store: Chains, table: &str) -> Result<KvCacheClient<Chains>> {
+pub fn client(store: Chains, table: &str) -> Result<KvCacheClient<Chains>> {
     let placement = Placement::new(local::chain_ids(), local::CHAINS as usize, Spread::Key)?;
     let config = KvCacheConfig::new(table, placement);
     KvCacheClient::new(store, local::client_id(), config)
@@ -66,6 +66,7 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     local::run(async {
         let cache = client(local::chains(dir).await?, table)?;
         let Some(key) = key else {
+            let mut failures = Vec::new();
             for chain in local::chain_ids() {
                 let mut after = None;
                 loop {
@@ -74,10 +75,12 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                         for blob in &page.items {
                             describe(out, &blob.key, &blob.meta)?;
                         }
+                        failures.extend(page.failures);
                         page.next
                     } else {
                         let page = cache.collect(chain, after, PAGE).await?;
                         writeln!(out, "chain {}: {} removed", chain.get(), page.removed)?;
+                        failures.extend(page.failures);
                         page.next
                     };
                     if next.is_none() {
@@ -86,7 +89,13 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                     after = next;
                 }
             }
-            return Ok(());
+            return match failures.first() {
+                Some((_, error)) => Err(ThreeFsError::new(
+                    error.code(),
+                    format!("{} damaged chunks, first: {error}", failures.len()),
+                )),
+                None => Ok(()),
+            };
         };
         match op {
             "put" => {
