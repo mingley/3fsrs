@@ -3,9 +3,11 @@
 //! chunk store. Local rotation requires one exclusive store authority.
 
 mod batch;
+mod cache;
 mod chain;
 mod dispatch;
 mod forward;
+mod gates;
 mod local;
 mod qos;
 mod replica;
