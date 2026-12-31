@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use threefs_core::{ChainId, ChainVersion, NodeId, Result, StatusCode, TargetId, ThreeFsError};
+use threefs_core::{
+    ChainId, ChainVersion, LocalTargetState, NodeId, Result, StatusCode, TargetId, ThreeFsError,
+};
 
 use crate::routing::check_tags;
 use crate::{Command, JoinTarget, MAX_ADDR_BYTES, Observation, RoutingInfo, Tags};
@@ -194,11 +196,14 @@ impl ClusterState {
                 .is_none_or(|(known, at)| known != chain || at < version)
     }
 
+    /// `Offline` confirms nothing. A target can give up under a version that
+    /// it never took part in.
     fn confirms(&self, routing: &RoutingInfo, report: &Observation) -> bool {
-        routing
-            .targets
-            .get(&report.target)
-            .is_some_and(|target| target.chain == Some(report.chain) && target.fault.is_none())
+        report.state != LocalTargetState::Offline
+            && routing
+                .targets
+                .get(&report.target)
+                .is_some_and(|target| target.chain == Some(report.chain) && target.fault.is_none())
             && routing
                 .chains
                 .get(&report.chain)
@@ -249,6 +254,32 @@ impl ClusterState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giving_up_a_target_does_not_confirm_a_chain_version() -> Result<()> {
+        let (node, target, chain) = (NodeId(1), TargetId(1), ChainId(1));
+        let mut routing = RoutingInfo::default();
+        routing.apply(Command::Register(node))?;
+        routing.apply(Command::AddTarget { id: target, node })?;
+        routing.apply(Command::SetChain {
+            id: chain,
+            targets: vec![target],
+        })?;
+        let version = routing.chains[&chain].version;
+        let learns = |state| {
+            let report = Observation {
+                target,
+                chain,
+                version,
+                state,
+            };
+            ClusterState::default().learns(&routing, &[report])
+        };
+        assert!(learns(LocalTargetState::Online));
+        assert!(learns(LocalTargetState::UpToDate));
+        assert!(!learns(LocalTargetState::Offline));
+        Ok(())
+    }
 
     #[test]
     fn groups_change_only_from_the_previous_epoch() -> Result<()> {

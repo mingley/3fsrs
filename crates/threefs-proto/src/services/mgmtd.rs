@@ -67,10 +67,10 @@ message! {
 }
 
 message! {
-    /// Reports for an older chain version are ignored. The chain version must
-    /// already be durable on the target's disk, because the managers refuse a
-    /// disk that knows less. Report `Offline` only after the target stopped
-    /// serving.
+    /// Reports for an older chain version are ignored. Unless the state is
+    /// `Offline`, the chain version must already be durable on the target's
+    /// disk, because the managers refuse a disk that knows less. Report
+    /// `Offline` only after the target stopped serving.
     TargetReport {
         target: TargetId,
         chain: ChainId,
