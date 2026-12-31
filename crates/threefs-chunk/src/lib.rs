@@ -295,6 +295,21 @@ struct LookupShard(RwLock<HashMap<ChunkId, Arc<Chunk>>>);
 
 const LOOKUP_SHARDS: usize = 256;
 
+/// Durable data without a record. See [`ChunkEngine::prepare`].
+#[derive(Debug)]
+pub struct Prepared(Arc<Chunk>);
+
+impl Prepared {
+    pub fn meta(&self) -> &ChunkMeta {
+        &self.0.meta
+    }
+
+    /// See [`Chunk::block_sums`].
+    pub fn block_sums(&self, data: &[u8]) -> Option<BlockSums> {
+        self.0.block_sums(data)
+    }
+}
+
 /// A local store. Clone an Arc to share it. Opening a second writer on the
 /// same files is rejected even if only old read handles are still alive.
 pub struct ChunkEngine {
@@ -568,21 +583,37 @@ impl ChunkEngine {
         data: &[u8],
         pending: bool,
     ) -> Result<Arc<Chunk>> {
-        if !(1..=u16::MAX as usize).contains(&id.as_bytes().len())
-            || data.len() > self.storage.config.slot_size as usize
-        {
-            return Err(invalid("invalid chunk id or oversized data"));
-        }
-        self.ensure_healthy()?;
+        self.check_write(&id, data)?;
         let _key = self.keys.lock(&id);
         self.metadata
             .index
             .read()
             .unwrap()
             .validate_write(&id, version)?;
+        let chunk = self.persist(id.clone(), version, data)?;
+        self.enter(chunk, pending)
+    }
+
+    fn check_write(&self, id: &ChunkId, data: &[u8]) -> Result<()> {
+        if !(1..=u16::MAX as usize).contains(&id.as_bytes().len())
+            || data.len() > self.storage.config.slot_size as usize
+        {
+            return Err(invalid("invalid chunk id or oversized data"));
+        }
+        self.ensure_healthy()
+    }
+
+    /// Write an extent and sync it. Nothing refers to it yet.
+    fn persist(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Arc<Chunk>> {
         let lease = self.allocate()?;
-        let chunk = self.storage.write(id.clone(), version, data, lease)?;
+        let chunk = self.storage.write(id, version, data, lease)?;
         self.sync_data()?;
+        Ok(chunk)
+    }
+
+    /// Log an extent whose data is durable. The caller owns the key and has
+    /// validated the version.
+    fn enter(&self, chunk: Arc<Chunk>, pending: bool) -> Result<Arc<Chunk>> {
         let meta = chunk.meta.clone();
         let record = if pending {
             Record::Stage(meta)
@@ -591,6 +622,40 @@ impl ChunkEngine {
         };
         self.publish(record, Some(chunk.clone()))?;
         Ok(chunk)
+    }
+
+    /// Write and sync the data of a version, but no record of it. No reader,
+    /// scan or later opening of the engine can see it. Dropping the result
+    /// frees its slot. Any number can exist for one key, and none of them
+    /// keeps the key from being written.
+    pub fn prepare(&self, id: ChunkId, version: ChunkVer, data: &[u8]) -> Result<Prepared> {
+        self.check_write(&id, data)?;
+        self.persist(id, version, data).map(Prepared)
+    }
+
+    /// Like [`Self::put`], with data that is durable already.
+    pub fn put_prepared(&self, prepared: Prepared) -> Result<Arc<Chunk>> {
+        self.write_prepared(prepared, false)
+    }
+
+    /// Like [`Self::stage`], with data that is durable already.
+    pub fn stage_prepared(&self, prepared: Prepared) -> Result<Arc<Chunk>> {
+        self.write_prepared(prepared, true)
+    }
+
+    fn write_prepared(&self, Prepared(chunk): Prepared, pending: bool) -> Result<Arc<Chunk>> {
+        if !Arc::ptr_eq(&chunk.file, &self.storage.file) {
+            return Err(invalid("prepared by another engine"));
+        }
+        self.ensure_healthy()?;
+        let id = chunk.meta.id.clone();
+        let _key = self.keys.lock(&id);
+        self.metadata
+            .index
+            .read()
+            .unwrap()
+            .validate_write(&id, chunk.meta.version)?;
+        self.enter(chunk, pending)
     }
 
     /// Claim a slot for a new version. Space held only for deferred commits is

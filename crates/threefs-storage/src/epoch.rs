@@ -86,6 +86,11 @@ impl Core {
         Ok(reply)
     }
 
+    /// Without one, no request here waits for the network.
+    pub fn has_successor(&self) -> bool {
+        self.next.is_some()
+    }
+
     /// Serve one replication or read request addressed to this version. The
     /// permission to do so is checked again after every step, so nothing is
     /// acknowledged by a replica that others may have replaced by now.
@@ -172,6 +177,9 @@ impl Epoch {
         let next = order.get(place + 1).map(|&peer| Successor {
             peer,
             tail: place + 2 == order.len(),
+            // A replica that catches up needs the complete image, because it
+            // may lack the version before.
+            early: (place == 0 && syncing.is_none()).then(|| links.load.clone()),
             transport: Onward {
                 links: Arc::clone(&links),
                 install: syncing == Some(peer),

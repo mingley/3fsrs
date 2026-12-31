@@ -2,7 +2,7 @@
 //! loop to complete each successor call, exactly as a nested RPC. No
 //! threads or wall clocks participate in scheduling the failure cuts.
 
-use super::{Successor, handle};
+use super::{Load, Successor, handle};
 use crate::{Chain, Content, Guard, Mutation, Replica, RequestId, wire::Request};
 use std::fs;
 use std::future::ready;
@@ -30,7 +30,7 @@ const READER: NodeId = NodeId(5);
 fn drive<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = Context::from_waker(Waker::noop());
-    for _ in 0..16 {
+    for _ in 0..32 {
         if let std::task::Poll::Ready(answer) = future.as_mut().poll(&mut context) {
             return answer;
         }
@@ -53,7 +53,7 @@ impl Drop for Cluster {
     }
 }
 
-async fn run(seed: u64, replace: fn(&'static str) -> Mutation) -> Result<()> {
+async fn run(seed: u64, ahead: bool, replace: fn(&'static str) -> Mutation) -> Result<()> {
     let net = SimNetwork::new(
         seed,
         SimConfig {
@@ -103,6 +103,7 @@ async fn run(seed: u64, replace: fn(&'static str) -> Mutation) -> Result<()> {
                 link.set(Successor {
                     peer,
                     tail: peer == C,
+                    early: (ahead && node == A).then(Load::default),
                     transport
                 })
                 .is_ok()
@@ -193,7 +194,9 @@ async fn all_six_directed_cuts_preserve_tail_visibility_and_retry() -> Result<()
             |data: &'static str| Mutation::Put(data.into()),
             |data: &'static str| Mutation::Seal(data.into()),
         ] {
-            run(seed, replace).await?;
+            for ahead in [false, true] {
+                run(seed, ahead, replace).await?;
+            }
         }
     }
     Ok(())

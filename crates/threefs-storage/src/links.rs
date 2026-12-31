@@ -13,6 +13,7 @@ use threefs_proto::MessagePacket;
 use threefs_proto::services::RpcRequest;
 use tokio::time::{Instant, timeout_at};
 
+use crate::forward::Load;
 use crate::wire::Request;
 
 pub(crate) struct Links {
@@ -21,6 +22,7 @@ pub(crate) struct Links {
     start: Instant,
     /// Applies to calls without a deadline, including connecting.
     timeout: Duration,
+    pub load: Load,
     addresses: Mutex<BTreeMap<NodeId, SocketAddr>>,
     /// Keyed by peer and whether the connection is for forwarded writes.
     open: Mutex<BTreeMap<(NodeId, bool), (SocketAddr, TcpTransport)>>,
@@ -37,6 +39,7 @@ impl Links {
             local,
             start: Instant::now(),
             timeout,
+            load: Load::default(),
             addresses: Mutex::default(),
             open: Mutex::default(),
         }

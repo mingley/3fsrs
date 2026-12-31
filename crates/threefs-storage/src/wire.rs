@@ -43,6 +43,8 @@ const READ_BATCH: u16 = 111;
 const LIST: u16 = 112;
 const ASSESS: u16 = 113;
 const RESTORE: u16 = 114;
+const PREPARE: u16 = 115;
+const CONFIRM: u16 = 116;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -72,6 +74,18 @@ pub enum Request {
     /// Commit a staged version whose stored bytes are damaged. The image holds
     /// the same bytes and has been published.
     Restore(Image),
+    /// Write the bytes of an image, but do not stage it yet. No reader and no
+    /// recovery can see them. The header carries the attempt in the place of a
+    /// trace, so that all hops can share one body with the head's own stage.
+    Prepare {
+        attempt: u64,
+        image: Image,
+    },
+    /// Stage what arrived as this attempt, or publish it at the tail.
+    Confirm {
+        attempt: u64,
+        version: ChunkVer,
+    },
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
     /// Inspect after a checksum mismatch, to find out what is damaged.
@@ -183,7 +197,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=RESTORE).contains(&header.method_id)
+        || !(INSPECT..=CONFIRM).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -319,8 +333,9 @@ impl Image {
 }
 
 impl Request {
+    /// Whether a replica with a successor answers only after that one has.
     pub fn is_forward(packet: &MessagePacket) -> bool {
-        packet.header.method_id == FORWARD
+        matches!(packet.header.method_id, FORWARD | PREPARE | CONFIRM)
     }
 
     /// A read-only query about one key, including its staged image.
@@ -386,6 +401,42 @@ impl Request {
         Ok((stage, onward, commit))
     }
 
+    /// Whether this belongs to an image that is sent ahead.
+    pub fn is_early(packet: &MessagePacket) -> bool {
+        matches!(packet.header.method_id, PREPARE | CONFIRM)
+    }
+
+    /// The two messages that replace the forwarding of a stage. The first one
+    /// shares its body.
+    pub fn early_packets(
+        stage: &MessagePacket,
+        attempt: u64,
+    ) -> Result<(MessagePacket, MessagePacket)> {
+        let (chain, epoch, id, Self::Stage(image)) = Self::decode(stage)? else {
+            return Err(invalid());
+        };
+        let mut ahead = stage.clone();
+        ahead.header.method_id = PREPARE;
+        ahead.header.trace_id = attempt;
+        let version = image.version;
+        let confirm = Self::Confirm { attempt, version };
+        let confirm = confirm.packet(chain, epoch, &id, stage.header.request_id)?;
+        Ok((ahead, confirm))
+    }
+
+    /// The local commit that ends a confirmation. `None` for other requests.
+    pub fn confirmed_commit(packet: &MessagePacket) -> Result<Option<MessagePacket>> {
+        if packet.header.method_id != CONFIRM {
+            return Ok(None);
+        }
+        let (chain, epoch, id, Self::Confirm { version, .. }) = Self::decode(packet)? else {
+            return Err(invalid());
+        };
+        Self::Commit(version)
+            .packet(chain, epoch, &id, packet.header.request_id)
+            .map(Some)
+    }
+
     pub fn packet(
         &self,
         chain: ChainId,
@@ -399,6 +450,7 @@ impl Request {
             | Self::Forward(image)
             | Self::Publish(image)
             | Self::Restore(image)
+            | Self::Prepare { image, .. }
             | Self::Install(image) => {
                 if image.bytes.len() > MAX_IMAGE || id.as_bytes().len() > MAX_KEY {
                     return Err(invalid());
@@ -412,6 +464,7 @@ impl Request {
         out.put_u32(chain.get());
         out.put_u32(epoch.get());
         put_id(&mut out, Some(id))?;
+        let mut trace = 0;
         let method = match self {
             Self::Read => READ,
             Self::ReadBatch(rows) => {
@@ -450,6 +503,16 @@ impl Request {
                 image.write(&mut out)?;
                 RESTORE
             }
+            Self::Prepare { attempt, image } => {
+                image.write(&mut out)?;
+                trace = *attempt;
+                PREPARE
+            }
+            Self::Confirm { attempt, version } => {
+                out.put_u64(*attempt);
+                out.put_u32(version.get());
+                CONFIRM
+            }
             Self::Commit(version) => {
                 out.put_u32(version.get());
                 COMMIT
@@ -467,12 +530,9 @@ impl Request {
                 SCAN
             }
         };
-        Ok(MessagePacket::request(
-            ServiceId::Storage,
-            method,
-            rpc_id,
-            out.freeze(),
-        ))
+        let mut packet = MessagePacket::request(ServiceId::Storage, method, rpc_id, out.freeze());
+        packet.header.trace_id = trace;
+        Ok(packet)
     }
 
     pub fn decode(packet: &MessagePacket) -> Result<(ChainId, ChainVersion, ChunkId, Self)> {
@@ -511,6 +571,14 @@ impl Request {
             PUBLISH => Self::Publish(Image::read(&mut input)?),
             INSTALL => Self::Install(Image::read(&mut input)?),
             RESTORE => Self::Restore(Image::read(&mut input)?),
+            PREPARE => Self::Prepare {
+                attempt: packet.header.trace_id,
+                image: Image::read(&mut input)?,
+            },
+            CONFIRM => Self::Confirm {
+                attempt: input.try_get_u64().map_err(|_| invalid())?,
+                version: ChunkVer(input.try_get_u32().map_err(|_| invalid())?),
+            },
             COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
             SCRUB => Self::Scrub {
                 start: get_id(&mut input)?,
@@ -593,6 +661,8 @@ impl Reply {
                 | Request::Publish(_)
                 | Request::Commit(_)
                 | Request::Restore(_)
+                | Request::Prepare { .. }
+                | Request::Confirm { .. }
                 | Request::Install(_),
             ) => {}
             (Self::Covered(prefix), Request::InspectWrite(_)) => {
@@ -680,7 +750,7 @@ impl Reply {
                 3 => Self::Dirty(Some(ChunkVer(input.try_get_u32().map_err(|_| invalid())?))),
                 _ => return Err(invalid()),
             },
-            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT | RESTORE => Self::Ack,
+            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT | RESTORE | PREPARE | CONFIRM => Self::Ack,
             INSPECT | INSPECT_WRITE | VERIFY | ASSESS => {
                 let mask = input.try_get_u8().map_err(|_| invalid())?;
                 match mask {
@@ -928,6 +998,20 @@ mod tests {
                 }),
             ),
             (Request::Restore(image.clone()), Reply::Ack),
+            (
+                Request::Prepare {
+                    attempt: u64::MAX,
+                    image: image.clone(),
+                },
+                Reply::Ack,
+            ),
+            (
+                Request::Confirm {
+                    attempt: 1 << 63,
+                    version: image.version,
+                },
+                Reply::Ack,
+            ),
             (Request::Install(image), Reply::Ack),
             (scan, page),
             (list.clone(), Reply::Listing(rows)),

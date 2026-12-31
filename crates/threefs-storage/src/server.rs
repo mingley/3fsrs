@@ -644,7 +644,7 @@ impl<M: Membership> Node<M> {
         }
         let (chain, version) = Request::address(&packet)?;
         let epoch = self.epoch(chain, Some(version))?;
-        let _relay = if Request::is_forward(&packet) {
+        let _relay = if Request::is_forward(&packet) && epoch.core.has_successor() {
             let relay = self.relays.try_acquire();
             Some(relay.map_err(|_| not_admitted("too many forwarded writes"))?)
         } else {

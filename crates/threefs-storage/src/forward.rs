@@ -1,6 +1,45 @@
-//! Each hop stages locally before contacting its successor. No local key
-//! lock or session admission is held across the network wait. If the session
-//! retires between these steps, recovery sees the durable prefix.
+//! Each hop stages locally before its successor stages or publishes. No local
+//! key lock or session admission is held across the network wait. If the
+//! session retires between these steps, recovery sees the durable prefix.
+//!
+//! # Sending an image ahead
+//!
+//! Waiting for each hop in turn makes a write as slow as three transfers and
+//! six syncs in a row. So unless the head is busy, it sends an image along the
+//! chain (`Prepare`) while it still stages it. Every hop passes it on at once,
+//! writes the data into a free slot and syncs it. Then a small `Confirm` goes down the
+//! chain. It adds the log records in the same order as `Forward` would: a hop
+//! stages, asks its successor, and commits once that one has answered.
+//!
+//! This changes when bytes travel, but no durable state that can arise:
+//!
+//! * **A prepared image is nothing yet.** It has no log record and no place in
+//!   the index. Reads, scans, recovery and other writes of the key do not see
+//!   it, and it is gone after a crash or in the next chain version. So it does
+//!   not matter whether a `Prepare` is lost, repeated or late, or whether the
+//!   head ever stages the image. A late one can at most displace the image of
+//!   a newer attempt.
+//! * **A `Confirm` is a `Forward` or `Publish` with a short name for the
+//!   bytes.** The head sends it only once it has staged the image durably, and
+//!   each hop only once it has staged it as well. The name is the attempt, a
+//!   number that no two attempts share, not even across restarts of a head
+//!   within one chain version. A version number would not do, because a head
+//!   that failed to stage can later write other bytes under the same version.
+//!   So a confirmed image is always the one that the sender has staged. A late
+//!   or repeated `Confirm` acts like a late or repeated `Forward` of that
+//!   image, or finds nothing.
+//! * **Without the image, the old way is left.** A hop that does not hold the
+//!   attempt, or that has any other state of the key than the version before,
+//!   answers `NotFound` and changes nothing. The head then forwards the whole
+//!   image. Hops that have staged it already recognize it by its bytes.
+//!
+//! Hence what is staged at a successor is staged at its predecessor, and what
+//! is published is staged everywhere before, as without preparing. Recovery
+//! relies on both and needs no other rule.
+
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::Transport;
@@ -8,11 +47,43 @@ use threefs_proto::{MessageHeader, MessagePacket};
 
 use crate::wire::{Reply, Request};
 
+/// Send ahead while this node has fewer writes in progress as a head. It only
+/// saves waiting. With more writes than this the processors and the shared
+/// syncs are busy anyway, and the additional messages cost more than they save.
+const MAX_AHEAD: usize = 4;
+
+/// How many writes a node is forwarding as a head.
+#[derive(Clone, Default)]
+pub(crate) struct Load(Arc<AtomicUsize>);
+
+struct Flight<'a>(&'a Load, usize);
+
+impl Load {
+    fn enter(&self) -> Flight<'_> {
+        Flight(self, self.0.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Successor<T> {
     pub peer: NodeId,
     pub tail: bool,
+    /// Only for a head that may send images ahead.
+    pub early: Option<Load>,
     pub transport: T,
+}
+
+/// Unique within this process, and with a random start also among others.
+fn next_attempt() -> u64 {
+    static NEXT: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(std::process::id())));
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn ack(header: &MessageHeader, reply: MessagePacket) -> Result<()> {
@@ -25,6 +96,41 @@ fn ack(header: &MessageHeader, reply: MessagePacket) -> Result<()> {
     Ok(())
 }
 
+impl<T: Transport> Successor<T> {
+    /// The inbound deadline is meaningful only in the sender's clock domain.
+    /// Turn what is left of it into a local one. Do so *before* any local work
+    /// so that this consumes it too.
+    fn deadline(&self, inbound: &MessageHeader) -> Result<u64> {
+        if inbound.deadline_micros == 0 {
+            return Ok(0);
+        }
+        let budget = inbound.deadline_micros.saturating_sub(inbound.trace_micros);
+        if budget == 0 {
+            return Err(ThreeFsError::new(
+                StatusCode::TimedOut,
+                "forwarding deadline elapsed",
+            ));
+        }
+        let deadline = self.transport.now_micros().checked_add(budget);
+        deadline.ok_or_else(|| {
+            ThreeFsError::new(StatusCode::InvalidArgument, "forwarding deadline overflow")
+        })
+    }
+
+    async fn send(&self, mut packet: MessagePacket, deadline: u64) -> Result<()> {
+        packet.header.deadline_micros = deadline;
+        packet.header.trace_micros = self.transport.now_micros();
+        if packet.header.is_expired(packet.header.trace_micros) {
+            return Err(ThreeFsError::new(
+                StatusCode::TimedOut,
+                "deadline elapsed before forwarding",
+            ));
+        }
+        let sent = packet.header;
+        ack(&sent, self.transport.call(self.peer, packet).await?)
+    }
+}
+
 pub(crate) async fn handle<T: Transport, F, Fut>(
     next: Option<&Successor<T>>,
     packet: MessagePacket,
@@ -34,57 +140,64 @@ where
     F: Fn(MessagePacket) -> Fut,
     Fut: Future<Output = Result<MessagePacket>>,
 {
+    let run = async |packet: MessagePacket| {
+        let sent = packet.header;
+        ack(&sent, local(packet).await?)
+    };
     if !Request::is_forward(&packet) {
         return local(packet).await;
+    }
+    if Request::is_early(&packet) {
+        let Some(next) = next else {
+            return local(packet).await;
+        };
+        let deadline = next.deadline(&packet.header)?;
+        if let Some(commit) = Request::confirmed_commit(&packet)? {
+            run(packet.clone()).await?;
+            next.send(packet.clone(), deadline).await?;
+            run(commit).await?;
+        } else {
+            // If the successor misses out, it says so when asked to confirm.
+            let onward = next.send(packet.clone(), deadline);
+            tokio::join!(run(packet.clone()), onward).0?;
+        }
+        return Reply::Ack.packet(&packet);
     }
     let next = next.ok_or_else(|| {
         ThreeFsError::new(StatusCode::VersionMismatch, "no successor for forwarding")
     })?;
-    let (stage, mut onward, commit) = Request::forward_parts(&packet, next.tail)?;
-
-    // The inbound deadline is meaningful only in the sender's clock domain.
-    // Start a local budget *before* staging so local I/O consumes it too.
-    if packet.header.deadline_micros != 0 {
-        let budget = packet
-            .header
-            .deadline_micros
-            .saturating_sub(packet.header.trace_micros);
-        if budget == 0 {
-            return Err(ThreeFsError::new(
-                StatusCode::TimedOut,
-                "forwarding deadline elapsed",
-            ));
-        }
-        onward.header.deadline_micros = next
-            .transport
-            .now_micros()
-            .checked_add(budget)
-            .ok_or_else(|| {
-                ThreeFsError::new(StatusCode::InvalidArgument, "forwarding deadline overflow")
-            })?;
-    }
-
+    let (stage, onward, commit) = Request::forward_parts(&packet, next.tail)?;
+    let deadline = next.deadline(&packet.header)?;
     let mut restore = stage.clone();
-    let staged = stage.header;
-    ack(&staged, local(stage).await?)?;
-    onward.header.trace_micros = next.transport.now_micros();
-    if onward.header.is_expired(onward.header.trace_micros) {
-        return Err(ThreeFsError::new(
-            StatusCode::TimedOut,
-            "deadline elapsed during stage",
-        ));
+    let flight = next.early.as_ref().map(Load::enter);
+    let confirmed = if flight.as_ref().is_some_and(|f| f.1 < MAX_AHEAD) {
+        let (ahead, confirm) = Request::early_packets(&stage, next_attempt())?;
+        // A failure to stage ends the attempt without waiting for the others.
+        let (_, arrived) = tokio::try_join!(run(stage), async {
+            Ok(next.send(ahead, deadline).await.is_ok())
+        })?;
+        if arrived {
+            match next.send(confirm, deadline).await {
+                Err(error) if error.code() == StatusCode::NotFound => false,
+                result => result.map(|()| true)?,
+            }
+        } else {
+            false
+        }
+    } else {
+        run(stage).await?;
+        false
+    };
+    if !confirmed {
+        next.send(onward, deadline).await?;
     }
-    let sent = onward.header;
-    ack(&sent, next.transport.call(next.peer, onward).await?)?;
-    let committed = commit.header;
-    match local(commit).await {
+    match run(commit).await {
         // The staged bytes rotted, but the successor has them and so do we.
         Err(error) if error.code() == StatusCode::ChecksumMismatch => {
             Request::stage_as_restore(&mut restore);
-            let restored = restore.header;
-            ack(&restored, local(restore).await?)?;
+            run(restore).await?;
         }
-        reply => ack(&committed, reply?)?,
+        result => result?,
     }
     Reply::Ack.packet(&packet)
 }
@@ -132,6 +245,7 @@ mod tests {
         let next = Successor {
             peer: NodeId(2),
             tail: false,
+            early: None,
             transport: net.bind(NodeId(1), |_| unreachable!())?,
         };
         net.bind(next.peer, |p| {
@@ -164,6 +278,7 @@ mod tests {
         let next = Successor {
             peer: NodeId(2),
             tail: false,
+            early: None,
             transport: net.bind(NodeId(1), |_| unreachable!())?,
         };
         net.bind(next.peer, |p| {
@@ -182,3 +297,6 @@ mod tests {
 
 #[cfg(test)]
 mod simulation;
+
+#[cfg(test)]
+mod chaos;

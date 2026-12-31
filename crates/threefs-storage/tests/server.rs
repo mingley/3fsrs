@@ -64,7 +64,7 @@ async fn every_replica_serves_and_misdirected_requests_change_nothing() -> Resul
     // The client port knows neither replication nor peer control.
     let transport = TcpTransport::connect(threefs_core::NodeId(9), threefs_core::NodeId(1), head);
     let transport = transport.await?;
-    for method in 100..=114 {
+    for method in 100..=116 {
         let packet = MessagePacket::request(ServiceId::Storage, method, 1, Bytes::new());
         let refused = transport.call(threefs_core::NodeId(1), packet).await;
         assert_eq!(code(refused), StatusCode::Unimplemented);

@@ -271,8 +271,17 @@ fn mutate(
             }
             _ => {
                 live = Some(v);
-                step(trace, history, (live, None), || {
-                    db.put(id(key), version, &value(key, v))
+                // Data without a record shows nowhere, so it is no step.
+                let ahead = match rng.below(3) {
+                    0 => {
+                        drop(db.prepare(id(key), version, &value(key, v + 100))?);
+                        Some(db.prepare(id(key), version, &value(key, v))?)
+                    }
+                    _ => None,
+                };
+                step(trace, history, (live, None), || match ahead {
+                    Some(prepared) => db.put_prepared(prepared),
+                    None => db.put(id(key), version, &value(key, v)),
                 })?;
             }
         }
@@ -755,4 +764,40 @@ fn a_damaged_version_is_committed_from_a_copy_of_its_bytes() {
         drop(db);
         fs::copy(live.join("extents.bin"), dead.join("extents.bin")).unwrap();
     }
+}
+
+#[test]
+fn prepared_data_is_invisible_until_it_is_entered_and_checked_like_a_write() {
+    let scratch = Scratch::new("prepared");
+    let root = scratch.0.join("db");
+    let db = ChunkEngine::open_with_config(&root, CONFIG).unwrap();
+    let key = id(1);
+    db.put(key.clone(), ChunkVer(1), b"old").unwrap();
+    let used = db.used_slots();
+    let prepare = |v, data: &[u8]| db.prepare(key.clone(), ChunkVer(v), data).unwrap();
+    let (first, second, third) = (prepare(2, b"a"), prepare(2, b"b"), prepare(3, b"c"));
+    assert_eq!(db.used_slots(), used + 3);
+    assert_eq!(db.get(&key).unwrap().read().unwrap(), b"old");
+    assert!(db.pending(&key).is_none());
+
+    let staged = db.stage_prepared(second).unwrap();
+    assert_eq!(staged.read().unwrap(), b"b");
+    let error = db.put_prepared(third).unwrap_err();
+    assert_eq!(error.code(), StatusCode::TransactionConflict);
+    db.commit(&key, ChunkVer(2)).unwrap();
+    let error = db.put_prepared(first).unwrap_err();
+    assert_eq!(error.code(), StatusCode::VersionMismatch);
+    drop(staged);
+    assert_eq!(db.used_slots(), used);
+
+    let left = prepare(3, b"lost");
+    let other = ChunkEngine::open_with_config(&scratch.0.join("other"), CONFIG).unwrap();
+    let error = other.put_prepared(left).unwrap_err();
+    assert_eq!(error.code(), StatusCode::InvalidArgument);
+    let left = prepare(3, b"lost");
+    drop((db, left));
+    let db = ChunkEngine::open_with_config(&root, CONFIG).unwrap();
+    assert_eq!(db.get(&key).unwrap().read().unwrap(), b"b");
+    assert!(db.pending(&key).is_none());
+    assert_eq!(db.used_slots(), used);
 }

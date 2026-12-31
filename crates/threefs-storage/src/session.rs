@@ -11,7 +11,7 @@ use threefs_net::{TcpMesh, TcpServer, TcpTransport};
 use threefs_proto::MessagePacket;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
-use crate::forward::{self, Successor};
+use crate::forward::{self, Load, Successor};
 use crate::health::Health;
 use crate::wire::Request;
 use crate::{Chain, LocalRoute, Replica};
@@ -188,6 +188,7 @@ impl Session {
             next = Some(Successor {
                 peer: node,
                 tail: node == route.peers[2],
+                early: (i == 1).then(Load::default),
                 transport,
             });
         }

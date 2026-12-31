@@ -58,7 +58,7 @@ impl Cached {
     }
 }
 
-enum Resident {
+pub(crate) enum Resident {
     Full(Cached),
     /// Only the header and receipts of a large written image. Enough to
     /// prepare the next full overwrite.
@@ -96,6 +96,20 @@ pub(crate) struct Part {
 }
 
 impl Table {
+    /// How to read parts of this image, if it is a large live value.
+    fn of(image: &Image, sums: impl FnOnce(&[u8]) -> Option<BlockSums>) -> Option<Self> {
+        if image.bytes.len() <= INLINE_BYTES {
+            return None;
+        }
+        let prefix = value::covered_prefix(image, u32::MAX).ok()??;
+        Some(Self {
+            sums: sums(&image.bytes)?,
+            data: prefix.bytes.len(),
+            len: image.bytes.len() - prefix.bytes.len(),
+            reads: AtomicU32::new(0),
+        })
+    }
+
     /// `None` if a whole read is the better choice for this range of the
     /// value.
     fn span(&self, range: &Range<usize>) -> Option<Range<usize>> {
@@ -123,6 +137,37 @@ impl Table {
         let span = self.span(range)?;
         let read = chunk.read_blocks_direct(&self.sums, span).await?;
         Some(self.part(chunk, read))
+    }
+}
+
+/// What to keep in memory of an image that was just written.
+pub(crate) struct Retained {
+    value: Option<Resident>,
+    table: Option<Table>,
+}
+
+impl Retained {
+    pub(crate) fn of(image: &Image, sums: impl FnOnce(&[u8]) -> Option<BlockSums>) -> Self {
+        // Copy out of the receive buffer. Even a small slice would retain
+        // the whole block. The write already succeeded, so an image that
+        // cannot be cached is no error.
+        let value = if image.bytes.len() <= INLINE_BYTES {
+            Cached::encoded(image).map(Resident::Full).ok()
+        } else {
+            value::covered_prefix(image, u32::MAX)
+                .ok()
+                .flatten()
+                .map(|prefix| {
+                    Resident::Prefix(Image {
+                        version: prefix.version,
+                        bytes: Bytes::copy_from_slice(&prefix.bytes),
+                    })
+                })
+        };
+        Self {
+            value,
+            table: Table::of(image, sums),
+        }
     }
 }
 
@@ -270,25 +315,16 @@ impl HotChunkCache {
     }
 
     /// Remember how to read parts of this image, if it is a large live value.
-    /// The table belongs to this handle, whether or not it is committed.
     fn learn(&self, chunk: &Arc<Chunk>, image: &Image) {
-        if image.bytes.len() <= INLINE_BYTES {
-            return;
+        if let Some(table) = Table::of(image, |bytes| chunk.block_sums(bytes)) {
+            self.add_table(chunk, table);
         }
-        let Ok(Some(prefix)) = value::covered_prefix(image, u32::MAX) else {
-            return;
-        };
-        let Some(sums) = chunk.block_sums(&image.bytes) else {
-            return;
-        };
+    }
+
+    /// The table belongs to this handle, whether or not it is committed.
+    fn add_table(&self, chunk: &Arc<Chunk>, table: Table) {
         let id = &chunk.meta().id;
-        let charge = sums.size() + id.as_bytes().len() + TABLE_ENTRY_BYTES;
-        let table = Table {
-            sums,
-            data: prefix.bytes.len(),
-            len: image.bytes.len() - prefix.bytes.len(),
-            reads: AtomicU32::new(0),
-        };
+        let charge = table.sums.size() + id.as_bytes().len() + TABLE_ENTRY_BYTES;
         let mut shard = self.tables[shard_of(id)].lock().unwrap();
         let evicted = shard.insert(chunk, Arc::new(table), charge, TABLE_SHARD_BYTES);
         drop(shard);
@@ -445,23 +481,15 @@ impl HotChunkCache {
     /// Remember the bytes just persisted as `chunk`. The RPC layer checked
     /// them on arrival and the engine derived the extent CRC from them.
     pub(crate) fn written(&self, chunk: &Arc<Chunk>, image: &Image) {
-        // Copy out of the receive buffer. Even a small slice would retain
-        // the whole block. The write already succeeded, so an image that
-        // cannot be cached is no error.
-        self.learn(chunk, image);
-        let value = if image.bytes.len() <= INLINE_BYTES {
-            Cached::encoded(image).map(Resident::Full).ok()
-        } else {
-            value::covered_prefix(image, u32::MAX)
-                .ok()
-                .flatten()
-                .map(|prefix| {
-                    Resident::Prefix(Image {
-                        version: prefix.version,
-                        bytes: Bytes::copy_from_slice(&prefix.bytes),
-                    })
-                })
-        };
+        self.remember(chunk, Retained::of(image, |bytes| chunk.block_sums(bytes)));
+    }
+
+    /// Like [`Self::written`], for a chunk whose bytes are gone by now.
+    pub(crate) fn remember(&self, chunk: &Arc<Chunk>, retained: Retained) {
+        if let Some(table) = retained.table {
+            self.add_table(chunk, table);
+        }
+        let value = retained.value;
         if let Some(value) = value {
             self.insert(chunk, value);
         }

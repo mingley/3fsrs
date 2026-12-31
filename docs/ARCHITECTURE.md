@@ -307,6 +307,7 @@ private RPCs assume trusted peers. Between networked servers, only a
    A write waits for three durable steps, because these two commits are
    deferred as in section 6. The staged images are durable already.
    Recovery repeats A's stage to check any existing intent for equality.
+   An idle head sends the image ahead, as described below.
 3. A clean read linearizes at the selected replica. That replica cannot be
    clean and behind a completed tail write because staging precedes tail
    publication. A dirty replica returns only its version floor (six bytes
@@ -322,7 +323,37 @@ private RPCs assume trusted peers. Between networked servers, only a
    deduplication gives up this guarantee. There are 256 receipts per key,
    with no eviction, and 1,032,192 bytes available for logical data.
 
-A crash can thus leave an acknowledged write pending at the head or the middle
+### Sending the image ahead
+
+Passing the whole image from hop to hop costs three transfers and six syncs, one
+after another. While fewer than four writes of a head are in progress, it does
+this instead:
+
+1. A stages the image and sends it to B at the same time. B passes it on to C
+   at once. Both write and sync the data into a free slot, but no log record.
+2. Once A has staged and B has answered, A sends B a short confirmation. B adds
+   its log record and confirms to C, and C adds the record that publishes the
+   write. Commits follow on the way back as before.
+
+There are still six syncs, but the data syncs run in parallel, and so does A's
+log sync. An image without a record is invisible to reads and recovery and
+disappears in a crash. The records appear in the same order as without this,
+so a write staged at one replica is staged at all replicas before it, and
+recovery has no additional case. The confirmation names the attempt, not only
+the version, since a head that failed to stage can later use the same version
+for other bytes. A replica that does not hold the attempt changes nothing, and
+the head sends the whole image as usual. The
+[module documentation](../crates/threefs-storage/src/forward.rs) has the
+complete argument.
+
+With more writes in progress the syncs are shared and the processors are busy,
+so the two additional messages would cost more than they save. A chain with a
+replica that is catching up does not send ahead. A replica holds at most 256
+such images. It drops them when a write would find the disk full.
+
+### Deferred commits after a crash
+
+A crash can leave an acknowledged write pending at the head or the middle
 while others hold it as committed. Nothing is lost, since every replica still
 has the image. A returning server compares its pending writes with the head, and
 the head finishes its own. If the middle still holds one when the next version

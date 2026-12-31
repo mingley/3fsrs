@@ -3,7 +3,7 @@
 //! the chain guard across RPCs, while local locks never span a network wait.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::Poll;
 
 use bytes::Bytes;
-use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, SyncPage};
+use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, Prepared, SyncPage};
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
 };
 use threefs_proto::{MessagePacket, RawPayload};
 
-use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, intact, load};
+use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, Retained, intact, load};
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
@@ -74,6 +74,50 @@ impl KeyLocks {
     }
 }
 
+/// Images that arrived ahead of the decision to stage them, oldest first.
+/// They are an optimization only. Whoever wants one that is gone sends the
+/// complete image instead.
+#[derive(Default)]
+struct Early(Mutex<VecDeque<Arrival>>);
+
+struct Arrival {
+    attempt: u64,
+    data: Prepared,
+    retained: Retained,
+}
+
+/// Bounds the slots held for writes whose head never came back to them.
+const MAX_EARLY: usize = 256;
+
+impl Early {
+    /// Keep one image per key. Space is freed after releasing the lock.
+    fn add(&self, new: Arrival) {
+        let _replaced = self.remove(&new.data.meta().id);
+        let mut arrivals = self.0.lock().unwrap();
+        let _oldest = (arrivals.len() >= MAX_EARLY).then(|| arrivals.pop_front());
+        arrivals.push_back(new);
+        drop(arrivals);
+    }
+
+    fn take(&self, matches: impl Fn(&Arrival) -> bool) -> Option<Arrival> {
+        let mut arrivals = self.0.lock().unwrap();
+        let at = arrivals.iter().position(matches)?;
+        arrivals.remove(at)
+    }
+
+    fn remove(&self, id: &ChunkId) -> Option<Arrival> {
+        self.take(|a| a.data.meta().id == *id)
+    }
+
+    fn clear(&self) -> bool {
+        !std::mem::take(&mut *self.0.lock().unwrap()).is_empty()
+    }
+}
+
+fn not_prepared() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::NotFound, "image did not arrive in advance")
+}
+
 enum ReadState<T = Image> {
     Dirty(Option<ChunkVer>),
     Visible(Option<T>),
@@ -98,6 +142,7 @@ pub struct Replica {
     settles: AtomicBool,
     locks: KeyLocks,
     cache: HotChunkCache,
+    early: Early,
 }
 
 /// Where the image of a clean key will come from.
@@ -196,6 +241,7 @@ impl Replica {
             settles: AtomicBool::new(false),
             locks: KeyLocks::default(),
             cache: HotChunkCache::default(),
+            early: Early::default(),
         }
     }
 
@@ -305,6 +351,11 @@ impl Replica {
             Request::Install(image) => self
                 .locks
                 .run(&id, false, || self.write(&id, image, true))?,
+            // Takes no key lock, so reads of the key go on meanwhile.
+            Request::Prepare { attempt, image } => self.prepare(id, attempt, &image)?,
+            Request::Confirm { attempt, version } => self
+                .locks
+                .run(&id, false, || self.confirm(&id, attempt, version))?,
             Request::Commit(version) => self.locks.run(&id, false, || self.commit(&id, version))?,
             Request::Restore(image) => self.locks.run(&id, false, || {
                 value::check(&image)?;
@@ -891,13 +942,64 @@ impl Replica {
         if incoming <= previous || (!install && incoming - previous != 1) {
             return Err(mismatch("invalid chunk version progression"));
         }
-        let chunk = if self.tail || install {
-            self.engine.put(id.clone(), image.version, &image.bytes)?
-        } else {
-            self.engine.stage(id.clone(), image.version, &image.bytes)?
+        self.early.remove(id);
+        let enter = || {
+            let id = id.clone();
+            if self.tail || install {
+                self.engine.put(id, image.version, &image.bytes)
+            } else {
+                self.engine.stage(id, image.version, &image.bytes)
+            }
         };
+        let chunk = match enter() {
+            // Early images must not make the disk full.
+            Err(e) if e.code() == StatusCode::Unavailable && self.early.clear() => enter(),
+            result => result,
+        }?;
         // Already durable. A staged image stays unreachable until its commit.
         self.cache.written(&chunk, &image);
+        Ok(Reply::Ack)
+    }
+
+    /// Whether `version` is the next one of a key without a write in progress.
+    /// Anything else needs a comparison with the complete image.
+    fn follows(&self, id: &ChunkId, version: ChunkVer) -> Result<bool> {
+        let previous = self.committed(id)?.map_or(0, |c| c.meta().version.get());
+        Ok(self.engine.pending(id).is_none() && previous.checked_add(1) == Some(version.get()))
+    }
+
+    fn prepare(&self, id: ChunkId, attempt: u64, image: &Image) -> Result<Reply> {
+        value::check(image)?;
+        if !self.follows(&id, image.version)? {
+            return Err(not_prepared());
+        }
+        let data = self.engine.prepare(id, image.version, &image.bytes)?;
+        let retained = Retained::of(image, |bytes| data.block_sums(bytes));
+        self.early.add(Arrival {
+            attempt,
+            data,
+            retained,
+        });
+        Ok(Reply::Ack)
+    }
+
+    fn confirm(&self, id: &ChunkId, attempt: u64, version: ChunkVer) -> Result<Reply> {
+        let arrival = self.early.take(|a| {
+            let meta = a.data.meta();
+            a.attempt == attempt && meta.version == version && meta.id == *id
+        });
+        let Some(Arrival { data, retained, .. }) = arrival else {
+            return Err(not_prepared());
+        };
+        if !self.follows(id, version)? {
+            return Err(not_prepared());
+        }
+        let chunk = if self.tail {
+            self.engine.put_prepared(data)?
+        } else {
+            self.engine.stage_prepared(data)?
+        };
+        self.cache.remember(&chunk, retained);
         Ok(Reply::Ack)
     }
 
@@ -1164,6 +1266,7 @@ mod tests {
         let next = Successor {
             peer: NodeId(3),
             tail: true,
+            early: None,
             transport: link,
         };
         let local = |p| ready(middle.handle(p));
@@ -1302,6 +1405,64 @@ mod tests {
         run(&r, Request::Install(image(5, b"five")))?;
         assert!(run(&r, Request::Install(image(4, b"four"))).is_err());
         assert_eq!(r.engine.used_slots(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn early_images_change_nothing_and_give_way_to_real_writes() -> Result<()> {
+        let disk = Disk::new();
+        let config = threefs_chunk::EngineConfig {
+            slot_size: 4096,
+            groups: 1,
+        };
+        let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
+        let slots = threefs_chunk::CHUNKS_PER_GROUP;
+        let r = Replica::new(Arc::clone(&engine), CHAIN, EPOCH, true);
+        let prepare = |key: u16, attempt, version| -> Result<()> {
+            let image = image(version, b"early");
+            let id = ChunkId::new(key.to_be_bytes());
+            let request = Request::Prepare { attempt, image };
+            r.handle(request.packet(CHAIN, EPOCH, &id, 1)?).map(drop)
+        };
+        // A newer attempt replaces the one before. Neither is visible.
+        let id = ChunkId::new([1]);
+        let first = image(1, b"one");
+        let early = |attempt, image| Request::Prepare { attempt, image };
+        let confirm = |attempt, version| Request::Confirm {
+            attempt,
+            version: ChunkVer(version),
+        };
+        run(&r, early(7, image(1, b"other")))?;
+        run(&r, early(8, first.clone()))?;
+        assert_eq!(engine.used_slots(), 1);
+        assert_eq!(run(&r, Request::Read)?, Reply::Visible(None));
+        for wrong in [confirm(7, 1), confirm(8, 2)] {
+            assert_eq!(run(&r, wrong).unwrap_err().code(), StatusCode::NotFound);
+        }
+        run(&r, confirm(8, 1))?;
+        assert_eq!(run(&r, Request::Read)?, Reply::Visible(Some(first)));
+        // It is used once, and only for the version after the current one.
+        for (attempt, version) in [(8, 1), (9, 1), (9, 3)] {
+            let ahead = run(&r, early(attempt, image(version, b"late")));
+            assert_eq!(ahead.unwrap_err().code(), StatusCode::NotFound);
+        }
+        // An ordinary write drops what arrived early for its key.
+        run(&r, early(10, image(2, b"two")))?;
+        run(&r, Request::Publish(image(2, b"two")))?;
+        assert!(run(&r, confirm(10, 2)).is_err());
+        assert_eq!(
+            (engine.used_slots(), engine.get(&id)?.meta().version.get()),
+            (1, 2)
+        );
+
+        // Abandoned images never fill the disk for others.
+        for key in 0..slots as u16 - 1 {
+            prepare(key, 1, 1)?;
+        }
+        assert_eq!(engine.used_slots(), slots);
+        assert!(prepare(999, 1, 1).is_err());
+        run(&r, Request::Publish(image(3, b"three")))?;
+        assert_eq!(engine.used_slots(), 1);
         Ok(())
     }
 
