@@ -169,10 +169,12 @@ struct Progress {
     sent: bool,
 }
 
-/// Callers only need to know that nobody took the request in time.
+/// Callers only need to know that nobody took the request in time. A mismatch
+/// between two versions of a chain would mean nothing to them, or something
+/// else, and they would not try again.
 fn refused(error: ThreeFsError) -> ThreeFsError {
     match error.code() {
-        StatusCode::NotAdmitted => unavailable(error.message()),
+        StatusCode::NotAdmitted | StatusCode::VersionMismatch => unavailable(error.message()),
         _ => error,
     }
 }

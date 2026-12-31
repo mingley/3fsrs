@@ -195,7 +195,7 @@ async fn mutations_keep_their_tag_and_follow_the_head() -> Result<()> {
     setup.fail([VersionMismatch; 1000]);
     let short = Duration::from_millis(100);
     let refused = setup.client.call(setup.write(CHAIN)?, short).await;
-    assert_eq!(code(refused), Some(VersionMismatch));
+    assert_eq!(code(refused), Some(Unavailable));
     setup.fail([]);
     let absent = setup.client.call(setup.write(ChainId(9))?, BUDGET).await;
     assert_eq!(code(absent), Some(StatusCode::NotFound));
