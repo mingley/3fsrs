@@ -102,7 +102,25 @@ impl Store for MemoryStore {
 }
 
 #[derive(Debug)]
-struct Exclusive(File);
+pub(crate) struct Exclusive(File);
+
+impl Exclusive {
+    pub(crate) fn acquire(path: &Path) -> Result<Self> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                ThreeFsError::new(StatusCode::Unavailable, "authority already open")
+            }
+            TryLockError::Error(error) => error.into(),
+        })?;
+        Ok(Self(lock))
+    }
+}
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
@@ -130,19 +148,7 @@ impl FileStore {
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
         let directory = File::open(&root)?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(LOCK))?;
-        lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => {
-                ThreeFsError::new(StatusCode::Unavailable, "authority already open")
-            }
-            TryLockError::Error(error) => error.into(),
-        })?;
-        let mut lock = Exclusive(lock);
+        let mut lock = Exclusive::acquire(&root.join(LOCK))?;
         if let Some(parent) = root.parent() {
             File::open(parent)?.sync_all()?;
         }

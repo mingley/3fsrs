@@ -4,7 +4,9 @@
 //! competing opens and survives restarts. It is not a replicated consensus
 //! service. Only the authority measures time. Clients never supply "now".
 
+pub mod consensus;
 mod relay;
+mod replica;
 mod routing;
 mod store;
 
@@ -20,6 +22,7 @@ use threefs_core::{
 use threefs_net::Clock;
 
 pub use relay::{RoutingService, RoutingSource, decode_snapshot};
+pub use replica::*;
 pub use routing::*;
 pub use store::{FileStore, MAX_STATE_BYTES, MemoryStore, Store};
 

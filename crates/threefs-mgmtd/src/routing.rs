@@ -279,6 +279,17 @@ impl RoutingInfo {
                 if addr.is_empty() || addr.len() > MAX_ADDR_BYTES {
                     return Err(invalid("invalid node address"));
                 }
+                // An online node may still serve under its lease. A process that
+                // took over the same address must have replaced it.
+                if let Some(old) = self.nodes.get(&id)
+                    && old.online
+                    && old.addr.as_ref().is_some_and(|old| *old != addr)
+                {
+                    return Err(ThreeFsError::new(
+                        StatusCode::Unavailable,
+                        "node is still online at another address",
+                    ));
+                }
                 self.set_online(id);
                 let incarnation = self.version.0.checked_add(1).ok_or_else(exhausted)?;
                 let node = self.nodes.get_mut(&id).ok_or_else(missing)?;
@@ -895,7 +906,8 @@ mod tests {
         }
         // A restart keeps the targets and only changes the incarnation.
         let chains = r.chains.clone();
-        r.apply(join("a:2", &[A, B]))?;
+        assert!(r.apply(join("a:2", &[A, B])).is_err());
+        r.apply(join("a:1", &[A, B]))?;
         assert_eq!(r.chains, chains);
         let incarnation = r.nodes[&node].incarnation;
         assert_eq!(incarnation, r.version.get());
@@ -932,6 +944,8 @@ mod tests {
         assert_eq!(r.version.get(), version + 1);
         assert_eq!(r.targets[&A].public, Public::Serving);
         assert_eq!(r.targets[&B].public, Public::Serving);
+        r.apply(Expire(vec![node]))?;
+        r.apply(join("a:2", &[A, B]))?;
         let foreign = Join {
             node: NodeId(2),
             addr: "b:1".into(),
