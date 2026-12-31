@@ -173,6 +173,27 @@ machine, one run of 2 seconds each:
 
 Scattered small overwrites gain nothing from this: each still rewrites its chunk.
 
+### Many small reads
+
+`FsClient::read_many` takes any number of reads, of any open files, and sends
+those for the same chain together. Each has its own result, equal to that of an
+ordinary read. A read that meets a hole or the end of the file is repeated the
+ordinary way, so batches gain nothing there.
+
+`batch_load` reads 4 KiB blocks from anywhere in 16 files. Medians of three runs
+of 1.5 seconds on a cluster of separate processes, which shared 4 vCPUs with the
+load. All data was in the page cache of the servers:
+
+| Reads under way | One by one | Batches of 16 | Batches of 256 | Batches of 1024 |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 60,953/s | 72,760/s | | |
+| 256 | 127,414/s | 209,246/s | 152,648/s | |
+| 4096 | 114,418/s | 266,792/s | 379,943/s | 393,287/s |
+
+A mount of the same cluster gave 42,136/s with 16 threads. One batch of 256 at a
+time is slower than sixteen batches of 16, because nothing is under way while
+the client handles the answers.
+
 ### Metadata from every server
 
 Backups of the metadata service can answer reads. A backup asks the primary how

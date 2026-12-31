@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use support::{Flaky, Rng, chains, pattern, run};
 use threefs_client::fs::{BlobDirectory, ChainTables, PutMode, RemoteMeta, StoredFiles};
-use threefs_client::{File, FsClient, FsConfig, OpenOptions};
+use threefs_client::{File, FsClient, FsConfig, OpenOptions, ReadAt};
 use threefs_core::{
     ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, Result, StatusCode, ThreeFsError, Uid,
     UserInfo,
@@ -1241,6 +1241,51 @@ fn a_reader_of_a_growing_file_sees_no_gap() {
             };
             tokio::join!(write, read(&reader), read(&writer));
             assert_eq!(reader.read_at(0, 1 << 20).await.unwrap().len(), 20 * 2700);
+        });
+    }
+}
+
+#[test]
+fn many_reads_at_once_are_ordinary_reads() {
+    for seed in 0..40 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let (fs, other) = (cluster.client(), cluster.client());
+            let mut rng = Rng(seed + 1);
+            let both = OpenOptions::new(Access::ReadWrite).create(0o644);
+            let mut files = Vec::new();
+            for name in ["a", "b", "c"] {
+                let file = fs.open(&root(), at(name), both.clone()).await.unwrap();
+                // Holes stay between the writes.
+                for _ in 0..4 {
+                    let data = pattern(rng.below(3000) as usize, seed + 9);
+                    file.write_at(rng.below(9000), data).await.unwrap();
+                }
+                files.push(file);
+            }
+            files[1].sync().await.unwrap();
+            let only = OpenOptions::new(Access::Read);
+            files.push(other.open(&root(), at("b"), only).await.unwrap());
+            let only = OpenOptions::new(Access::Write);
+            files.push(fs.open(&root(), at("a"), only).await.unwrap());
+
+            let mut reads = Vec::new();
+            for _ in 0..rng.below(60) {
+                reads.push(ReadAt {
+                    file: &files[rng.below(files.len() as u64) as usize],
+                    offset: rng.below(13_000),
+                    len: rng.below(4) as usize * rng.below(1500) as usize,
+                });
+            }
+            let answers = fs.read_many(&reads).await;
+            assert_eq!(answers.len(), reads.len());
+            for (read, answer) in reads.iter().zip(answers) {
+                let expected = read.file.read_at(read.offset, read.len).await;
+                match expected {
+                    Ok(data) => assert_eq!(answer.unwrap(), data, "seed {seed}"),
+                    Err(error) => assert_eq!(code(answer), error.code()),
+                }
+            }
         });
     }
 }

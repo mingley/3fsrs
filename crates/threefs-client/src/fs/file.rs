@@ -17,6 +17,7 @@ use threefs_proto::services::{
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use super::combine::Combiner;
+use super::data::Plan;
 use super::{FileData, FsClient, call, now};
 use crate::codec::invalid;
 use crate::store::FileStore;
@@ -285,6 +286,18 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             }
             return Ok(read(current).await?.data);
         }
+    }
+
+    /// Whether this file was opened through `fs`.
+    pub(super) fn belongs_to(&self, fs: &FsClient<M, S>) -> bool {
+        Arc::ptr_eq(&self.fs.0, &fs.0)
+    }
+
+    /// Prepare a read for [`FsClient::read_many`].
+    pub(super) fn plan(&self, offset: u64, len: usize) -> Result<(Plan, u64)> {
+        self.check(Access::Read)?;
+        let plan = self.data().plan(offset, len)?;
+        Ok((plan, self.state().known_length()))
     }
 
     /// Write all bytes. They are durable when this returns. The length is

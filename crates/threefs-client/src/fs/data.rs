@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 
 use super::combine::Combiner;
 use crate::codec::{corrupt, invalid};
-use crate::store::{Fetch, FileStore, Task, fetch, join_all};
+use crate::store::{Fetch, FileStore, Task, Versioned, fetch, join_all};
 
 const PAGE: usize = 256;
 
@@ -167,6 +167,65 @@ struct Piece {
     len: usize,
 }
 
+/// A read that is ready to be sent.
+pub(super) struct Plan {
+    pieces: Vec<Piece>,
+    pub reads: Vec<Fetch>,
+    offset: u64,
+    len: usize,
+}
+
+impl Plan {
+    /// Put the answers to all of `reads` together. `length` is the file length
+    /// as far as known.
+    pub fn finish(
+        &self,
+        answers: impl IntoIterator<Item = Result<Option<Versioned>>>,
+        length: u64,
+    ) -> Result<ReadOutcome> {
+        let (pieces, offset, len) = (&self.pieces, self.offset, self.len);
+        let mut parts = Vec::with_capacity(pieces.len());
+        for answer in answers {
+            parts.push(answer?.map(|found| found.data).unwrap_or_default());
+        }
+        // The file reaches at least to the last stored byte.
+        let stored = pieces
+            .iter()
+            .zip(&parts)
+            .filter(|(_, part)| !part.is_empty())
+            .map(|(piece, part)| piece.start + part.len())
+            .max()
+            .unwrap_or(0);
+        let known = length.saturating_sub(offset).min(len as u64) as usize;
+        let total = stored.max(known);
+        let sparse = pieces
+            .iter()
+            .zip(&parts)
+            .any(|(piece, part)| part.len() < piece.len);
+        if let [part] = &parts[..]
+            && part.len() == total
+        {
+            return Ok(ReadOutcome {
+                data: part.clone(),
+                sparse,
+            });
+        }
+        let mut data = BytesMut::with_capacity(total);
+        for (piece, part) in pieces.iter().zip(&parts) {
+            if piece.start >= total {
+                break;
+            }
+            data.resize(piece.start, 0);
+            data.extend_from_slice(part);
+        }
+        data.resize(total, 0);
+        Ok(ReadOutcome {
+            data: data.freeze(),
+            sparse,
+        })
+    }
+}
+
 impl FileData {
     /// Like [`Self::new`], but waits for a chain table that the managers may
     /// have published a moment ago.
@@ -246,6 +305,26 @@ impl FileData {
         Ok(pieces)
     }
 
+    /// The pieces of a range, and the storage reads for them.
+    pub(super) fn plan(&self, offset: u64, len: usize) -> Result<Plan> {
+        let pieces = self.split(offset, len)?;
+        let fetch = |piece: &Piece| Fetch {
+            chain: self.chain(piece.chunk),
+            range: ReadRange {
+                id: self.id(piece.chunk),
+                offset: piece.offset,
+                len: piece.len as u32,
+            },
+        };
+        let reads = pieces.iter().map(fetch).collect();
+        Ok(Plan {
+            pieces,
+            reads,
+            offset,
+            len,
+        })
+    }
+
     /// Read up to `len` bytes. `length` is the file length as far as known.
     /// Bytes that storage holds beyond it are returned too, since another
     /// writer may have added them.
@@ -257,57 +336,8 @@ impl FileData {
         len: usize,
         length: u64,
     ) -> Result<ReadOutcome> {
-        let pieces = self.split(offset, len)?;
-        let reads: Vec<_> = pieces
-            .iter()
-            .map(|piece| Fetch {
-                chain: self.chain(piece.chunk),
-                range: ReadRange {
-                    id: self.id(piece.chunk),
-                    offset: piece.offset,
-                    len: piece.len as u32,
-                },
-            })
-            .collect();
-        let mut parts = Vec::with_capacity(pieces.len());
-        for answer in fetch(store, concurrency, &reads).await {
-            parts.push(answer?.map(|found| found.data).unwrap_or_default());
-        }
-        // The file reaches at least to the last stored byte.
-        let stored = pieces
-            .iter()
-            .zip(&parts)
-            .filter(|(_, part)| !part.is_empty())
-            .map(|(piece, part)| piece.start + part.len())
-            .max()
-            .unwrap_or(0);
-        let known = length.saturating_sub(offset).min(len as u64) as usize;
-        let total = stored.max(known);
-        let sparse = pieces
-            .iter()
-            .zip(&parts)
-            .any(|(piece, part)| part.len() < piece.len);
-        if let [part] = &parts[..]
-            && part.len() == total
-        {
-            return Ok(ReadOutcome {
-                data: part.clone(),
-                sparse,
-            });
-        }
-        let mut data = BytesMut::with_capacity(total);
-        for (piece, part) in pieces.iter().zip(&parts) {
-            if piece.start >= total {
-                break;
-            }
-            data.resize(piece.start, 0);
-            data.extend_from_slice(part);
-        }
-        data.resize(total, 0);
-        Ok(ReadOutcome {
-            data: data.freeze(),
-            sparse,
-        })
+        let plan = self.plan(offset, len)?;
+        plan.finish(fetch(store, concurrency, &plan.reads).await, length)
     }
 
     /// Write all bytes. On an error, any of the chunks may have changed.

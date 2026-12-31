@@ -38,7 +38,7 @@ pub use remote::RemoteMeta;
 pub use storage::StoredFiles;
 
 use crate::codec::invalid;
-use crate::store::{FileStore, Task, join_all};
+use crate::store::{FileStore, Task, fetch, join_all};
 
 /// Sessions ended by one request. Each needs a look into storage.
 const PRUNE_BATCH: usize = 16;
@@ -187,6 +187,13 @@ struct Shared<M, S> {
 
 /// Clones share one client identity.
 pub struct FsClient<M, S>(Arc<Shared<M, S>>);
+
+/// One of the reads of [`FsClient::read_many`].
+pub struct ReadAt<'a, M: MetaService + Send, S: FileStore> {
+    pub file: &'a File<M, S>,
+    pub offset: u64,
+    pub len: usize,
+}
 
 impl<M, S> Clone for FsClient<M, S> {
     fn clone(&self) -> Self {
@@ -361,6 +368,57 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
             file.truncate(0).await?;
         }
         Ok(file)
+    }
+
+    /// Many reads as [`File::read_at`] does them, each with its own result, in
+    /// the order of `reads`. Reads that go to the same chain travel together,
+    /// also those of different files, so that small ones cost much less than
+    /// one by one.
+    pub async fn read_many(&self, reads: &[ReadAt<'_, M, S>]) -> Vec<Result<Bytes>> {
+        let limit = self.0.config.concurrency;
+        let mut wanted = Vec::new();
+        let mut plans = Vec::with_capacity(reads.len());
+        for read in reads {
+            let plan = if read.file.belongs_to(self) {
+                read.file.plan(read.offset, read.len).map(Some)
+            } else {
+                Ok(None)
+            };
+            if let Ok(Some((plan, _))) = &plan {
+                wanted.extend_from_slice(&plan.reads);
+            }
+            plans.push(plan);
+        }
+        let mut answers = fetch(&self.0.store, limit, &wanted).await.into_iter();
+        let mut done = Vec::with_capacity(reads.len());
+        let mut again: Vec<Task<'_, _>> = Vec::new();
+        let mut places = Vec::new();
+        for (index, plan) in plans.into_iter().enumerate() {
+            let outcome = match plan {
+                Ok(Some((plan, length))) => {
+                    let answers = answers.by_ref().take(plan.reads.len());
+                    plan.finish(answers.collect::<Vec<_>>(), length).map(Some)
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            done.push(match outcome {
+                Ok(Some(outcome)) if !outcome.sparse => Ok(outcome.data),
+                // Near the end of the file, in a hole or after a move. Only the
+                // ordinary read knows what to do there.
+                Ok(_) => {
+                    let read = &reads[index];
+                    again.push(Box::pin(read.file.read_at(read.offset, read.len)));
+                    places.push(index);
+                    Ok(Bytes::new())
+                }
+                Err(error) => Err(error),
+            });
+        }
+        for (index, data) in places.into_iter().zip(join_all(limit, again).await) {
+            done[index] = data;
+        }
+        done
     }
 
     /// Set the length of a file that need not be open.

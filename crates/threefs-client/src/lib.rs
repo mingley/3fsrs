@@ -25,7 +25,7 @@ mod stripes;
 pub use blobkv::{BlobKvClient, BlobKvConfig};
 pub use cluster::{Cluster, ClusterConfig};
 pub use codec::{Attrs, MAX_ATTRS};
-pub use fs::{File, FsClient, FsConfig, OpenOptions};
+pub use fs::{File, FsClient, FsConfig, OpenOptions, ReadAt};
 pub use kvcache::{KvCacheClient, KvCacheConfig};
 pub use networked::{NetworkStore, Servers};
 pub use placement::{MAX_WIDTH, Placement, Spread};
