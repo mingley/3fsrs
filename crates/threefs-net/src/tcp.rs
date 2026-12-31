@@ -30,9 +30,6 @@ const SHARED_BYTES: usize = 256 * 1024;
 /// Every call counts for at least this much, so that calls move on to another
 /// connection before they would have to wait for an in-flight slot.
 const MIN_LOAD: usize = SHARED_BYTES / MAX_IN_FLIGHT;
-// Includes connections waiting for their next frame. Leave capacity for
-// busy peers even when all the other connections are idle.
-const MAX_SERVER_SLOTS: usize = 128;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn disconnected() -> ThreeFsError {
@@ -393,6 +390,24 @@ async fn drive_connection(
     }
 }
 
+/// What one [`TcpServer`] accepts at a time. Further clients wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerLimits {
+    pub connections: usize,
+    /// Requests in progress on all connections together. An idle connection
+    /// holds one slot for its next request, so allow for busy ones as well.
+    pub slots: usize,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            connections: MAX_CONNECTIONS,
+            slots: 4 * MAX_CONNECTIONS,
+        }
+    }
+}
+
 /// Dropping the server stops accepting and cancels its connections and
 /// handler tasks. The handler must yield while waiting on other services.
 pub struct TcpServer {
@@ -450,7 +465,7 @@ impl TcpServer {
         }
         drop(listener);
         let transport = TcpTransport::from_streams(local, peer, clients)?;
-        let slots = Arc::new(Semaphore::new(MAX_SERVER_SLOTS));
+        let slots = Arc::new(Semaphore::new(ServerLimits::default().slots));
         let handler = Arc::new(handler);
         let mut streams = JoinSet::new();
         for stream in accepted {
@@ -466,15 +481,38 @@ impl TcpServer {
         F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
     {
+        Self::bind_with(addr, ServerLimits::default(), handler).await
+    }
+
+    /// Like [`TcpServer::bind`], for more or fewer clients. The process also
+    /// needs one file descriptor for each connection.
+    pub async fn bind_with<F, Fut>(
+        addr: SocketAddr,
+        limits: ServerLimits,
+        handler: F,
+    ) -> Result<Self>
+    where
+        F: Fn(MessagePacket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
+    {
+        if limits.connections == 0
+            || limits.slots <= limits.connections
+            || limits.slots > Semaphore::MAX_PERMITS
+        {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "a TCP server needs more slots than connections",
+            ));
+        }
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let handler = Arc::new(handler);
         let task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
-            let slots = Arc::new(Semaphore::new(MAX_SERVER_SLOTS));
+            let slots = Arc::new(Semaphore::new(limits.slots));
             loop {
                 tokio::select! {
-                    client = listener.accept(), if clients.len() < MAX_CONNECTIONS => match client {
+                    client = listener.accept(), if clients.len() < limits.connections => match client {
                         Ok((stream, _)) => {
                             clients.spawn(serve(stream, Arc::clone(&handler), Arc::clone(&slots)));
                         }

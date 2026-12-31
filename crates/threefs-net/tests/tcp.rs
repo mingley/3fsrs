@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{Clock, TcpServer, TcpTransport, Transport};
+use threefs_net::{Clock, ServerLimits, TcpServer, TcpTransport, Transport};
 use threefs_proto::{MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessagePacket, ServiceId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -428,5 +428,45 @@ async fn small_calls_move_on_before_they_wait_for_a_slot() -> Result<()> {
         .expect("waited for a slot while another connection had some")?;
     assert_eq!(reply.payload.as_bytes(), b"quick");
     assert_eq!(blocked.len(), 100);
+    Ok(())
+}
+
+#[tokio::test]
+async fn servers_accept_as_many_connections_as_configured() -> Result<()> {
+    let echo = |packet: MessagePacket| {
+        std::future::ready(Ok(packet.response(packet.payload.bytes().clone())))
+    };
+    let limits = |connections, slots| ServerLimits { connections, slots };
+    assert!(
+        TcpServer::bind_with(loopback(), limits(8, 8), echo)
+            .await
+            .is_err()
+    );
+
+    let server = TcpServer::bind_with(loopback(), limits(100, 200), echo).await?;
+    let mut clients = Vec::new();
+    for _ in 0..100 {
+        let client = TcpTransport::connect(CLIENT, PEER, server.local_addr()).await?;
+        client.call(PEER, request("open")).await?;
+        clients.push(client);
+    }
+    // All of them stay usable while the others are idle.
+    for client in &clients {
+        client.call(PEER, request("again")).await?;
+    }
+
+    let server = TcpServer::bind_with(loopback(), limits(1, 2), echo).await?;
+    let first = TcpTransport::connect(CLIENT, PEER, server.local_addr()).await?;
+    first.call(PEER, request("first")).await?;
+    let second = TcpTransport::connect(CLIENT, PEER, server.local_addr()).await?;
+    let waiting = second.call(PEER, request("second"));
+    tokio::pin!(waiting);
+    assert!(
+        timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(first);
+    timeout(TEST_TIMEOUT, waiting).await.expect("admitted")?;
     Ok(())
 }
