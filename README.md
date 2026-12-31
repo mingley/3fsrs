@@ -49,7 +49,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | `threefs-net` | Transport abstraction: deterministic simulator first, TCP second, opt-in Linux RDMA later |
 | `threefs-chunk` | Pure-Rust chunk engine (256-slot extent groups, atomic metadata store, `Arc<Chunk>` isolation) |
 | `threefs-io` | Extent reads through Linux io_uring, optional and off by default |
-| `threefs-mgmtd` | Cluster manager: primary leases, heartbeats, monotonic `RoutingInfo`, chain tables, CR/EC mappings |
+| `threefs-mgmtd` | Cluster manager replicated with Raft: node leases, heartbeats, monotonic `RoutingInfo`, chain tables, CR/EC mappings |
 | `threefs-storage` | Storage server: CRAQ chain replication, chunk locks, resync/verify workers, QoS fair queuing |
 | `threefs-meta` | Stateless POSIX metadata over transactional KV: inodes, dentries, layouts, sessions, lazy EOF |
 | `threefs-ec` | Pure-Rust Reed-Solomon (`k+m`) erasure coding and background CR-to-EC conversion/resync worker |
@@ -166,6 +166,26 @@ target/release/threefs chunk get "$store" model
 
 Run `target/release/threefs chunk --help` for deletion and compaction.
 The store is local to its directory and has no replicas.
+
+### Run replicated managers
+
+Format one directory per manager with the same cluster number and list, then
+run each in its own terminal or host. ADDR is where the others reach it.
+
+```sh
+work=$(mktemp -d)
+all="1=127.0.0.1:7001 2=127.0.0.1:7002 3=127.0.0.1:7003"
+for id in 1 2 3; do
+  target/release/threefs mgmtd format "$work/$id" 77 "$id" $all
+  target/release/threefs mgmtd run "$work/$id" "127.0.0.1:700$id" &
+done
+sleep 4 # the first election
+target/release/threefs mgmtd managers 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
+```
+
+Stop the one marked `leader` and repeat the last command. Another leads after
+about two seconds. `threefs mgmtd --help` shows how to replace a manager. See
+[replicated management](docs/MANAGEMENT.md) for guarantees and limits.
 
 ### Serve a local routing snapshot
 

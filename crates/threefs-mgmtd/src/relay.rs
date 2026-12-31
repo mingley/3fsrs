@@ -122,6 +122,12 @@ impl RoutingService {
         self.answer(&packet, GetRoutingInfo::decode_request(&packet)?)
     }
 
+    /// The typed form, for callers without a request packet.
+    pub fn query(&self, query: GetRoutingInfo) -> Result<Reply> {
+        let packet = query.encode_request(0)?;
+        GetRoutingInfo::decode_response(0, &self.answer(&packet, query)?)
+    }
+
     fn answer(&self, packet: &MessagePacket, query: GetRoutingInfo) -> Result<MessagePacket> {
         let snapshot = self.authority.confirmed_snapshot()?;
         let version = snapshot.version;

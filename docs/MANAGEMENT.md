@@ -1,0 +1,96 @@
+# Replicated management
+
+Three or five managers share the routing table. They agree on every change
+through Raft, and the consensus leader is the management primary. Losing a
+minority costs one election and no data.
+
+## Why not a separate database
+
+Upstream elects its primary with a lease in FoundationDB. By default the
+[lease lasts 60 s and is renewed every 10 s][config], so a crashed primary can
+block changes for up to a minute, and the database is a second cluster to run.
+Here the log, the election and the lease are one mechanism in one process.
+
+We considered existing crates. The `raft` crate had its last release in 2023
+and seeds its timeouts from a global generator. `openraft` brings its own
+asynchronous runtime layer. Both would weaken the rule that one seed replays
+an entire run. The [core](../crates/threefs-mgmtd/src/consensus/core.rs) is
+therefore our own, and takes messages and the time as arguments. It includes
+pre-votes, a leader that resigns without a majority, single-member changes and
+snapshots. The cost is that we have to test it as hard as its users would.
+
+## Rules
+
+- **Durability.** A manager answers only after its term, vote and entries are
+  synced. Each sync appends one checksummed record. Damage before a valid
+  record stops the manager. A failed write or sync also stops it.
+- **Reads.** A leader answers from memory while it holds a lease, which counts
+  from when it sent a request that a majority answered. It lasts three quarters
+  of the election timeout. Members refuse votes for the full timeout after
+  they heard a leader, and after a restart.
+- **Storage nodes.** A heartbeat grants a serving lease for three quarters of
+  the node timeout (7.5 of 10 s). The node counts from before it sent the
+  heartbeat. The leader waits for the full timeout from when it arrived, gives
+  no lease while an expiry is being committed, and after an election first
+  gives every node a full interval. A node is thus never offline in any
+  routing table while it may still serve.
+- **Processes.** Registration returns an incarnation that fences earlier
+  processes with the same ID. Another address is refused until the old lease
+  has ended.
+- **Chains.** A target must be offline before it can leave a chain, as it
+  could otherwise answer reads from the old epoch.
+- **Commands.** The client attaches the routing version it expects, so a retry
+  cannot apply a command twice. After an unknown outcome it reports
+  `TimedOut` instead of guessing.
+
+These guarantees need clocks whose rates differ by less than a quarter. Their
+readings are never compared. Linux clocks include time in suspend. A virtual
+machine that is paused without its clock advancing breaks this assumption.
+
+## Tests
+
+The [simulation](../crates/threefs-mgmtd/tests/consensus.rs) runs managers and
+storage nodes with drifting clocks, lost, delayed and reordered messages,
+one-way partitions, crashes before and after a disk write, and membership
+changes. After every event it checks for a second active leader, stale reads,
+different content for one version, and a node that is offline during its lease.
+`THREEFS_SEEDS=1500 cargo test --release -p threefs-mgmtd --test consensus`
+searches further than the default of 12 schedules.
+
+To check the tests, we broke the code in twelve ways, such as a longer lease,
+a vote that is not synced, or an old entry committed by counting copies. The
+simulation found six. The other six need rare interleavings and have direct
+tests, which found them all.
+
+[Process tests](../crates/threefs-cli/tests/managers.rs) kill managers with
+SIGKILL and replace one. [TCP tests](../crates/threefs-mgmtd/tests/cluster.rs)
+check that storage nodes keep their leases through failovers and lose them
+without a majority. No test ran on several machines or cut power to a disk.
+
+## Measurements
+
+`cargo run --release -p threefs-mgmtd --example failover -- DIRECTORY` on
+2026-12-31, with three managers, their disks and all callers on one 4-vCPU
+virtual machine, one run:
+
+| Operation | Callers | Rate | Median | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Durable command on a majority | 1 | 1,049/s | 0.86 ms | 2.4 ms |
+| Durable command on a majority | 16 | 8,222/s | 1.7 ms | 6.0 ms |
+| Heartbeat with a lease | 16 | 114,493/s | 0.13 ms | 0.29 ms |
+| Leader stopped until the next command commits | 1 | 15 rounds | 1.9 s | 2.6 s (max) |
+
+The command here registers one of 16 nodes. Every change copies and validates
+the whole table, so commands get slower as it grows. Upstream was not run. Its
+60 s is a configured default, not a measurement.
+
+## Not implemented
+
+Compared with [upstream's service][service]: distribution of configuration
+files, client sessions, node and universal tags, disabling nodes or targets,
+listing orphan targets, and administrator authentication. Traffic is neither
+authenticated nor encrypted. Followers do not answer routing reads. One server
+accepts at most 32 connections, a limit of the shared TCP server.
+
+[config]: https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/mgmtd/service/MgmtdConfig.h#L12-L17
+[service]: https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/fbs/mgmtd/MgmtdServiceDef.h

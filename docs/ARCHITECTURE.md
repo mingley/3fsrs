@@ -231,11 +231,12 @@ The replication layer retains tombstones and retry identities instead.
 
 ## 7. Management authority
 
-All candidates in a deployment must share **one** linearizable authority.
-The current implementation supports a single process with memory or local
-disk persistence. Using a different directory on each host would permit two
-primaries. A replicated transactional backend is necessary before independent
-hosts can safely elect a primary.
+A deployment runs three or five managers that agree through Raft. See
+[replicated management](MANAGEMENT.md) for its rules, tests and limits. The
+rest of this section describes the routing model that both forms share, and
+the single process authority for local development. That form keeps its state
+in one directory. Using a different directory on each host would permit two
+primaries.
 
 The authority alone reads a monotonic clock. A lease binds node ID, epoch and
 an exclusive end time. Acquisition persists the next epoch before returning a
@@ -258,8 +259,8 @@ A relay checks for a live primary on each query. One caller serializes and
 compresses the versioned snapshot on a cache miss. Other callers share those
 bytes but get distinct response headers. Reconfirming after a cold fill
 prevents a long serialization from masking an expired lease. The simulation
-models candidate partitions using a shared authority. It does not model
-replication of the authority itself.
+models candidate partitions using a shared authority. The replicated form has
+its own simulation.
 
 ## 8. Fixed-epoch replication
 

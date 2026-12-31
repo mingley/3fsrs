@@ -69,7 +69,10 @@ Acceptance:
 - Corrupted on-disk bytes always surface explicit checksum errors.
 - Local microbenchmarks record allocation, write, read, and compaction latency.
 
-## Phase 3 — management daemon (`threefs-mgmtd`, shared local authority)
+## Phase 3 — management daemon (`threefs-mgmtd`)
+
+The authority is [replicated with Raft](MANAGEMENT.md), which also lists what
+upstream's service has beyond the deliverables here.
 
 Deliverables:
 - Persistent mgmtd store trait + durable local implementation.

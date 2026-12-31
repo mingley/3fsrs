@@ -15,7 +15,7 @@ tests exist and pass.
 | --- | --- | --- | --- |
 | `tests/common/` (net, serde, utils, kv) | `threefs-core`, `threefs-proto`, `threefs-net` | Phase 1 | `pass` for the scoped suites below. KV and remaining C++ tests are `unimplemented` |
 | `src/storage/chunk_engine` tests & stress examples | `threefs-chunk` | Phase 2 | `pass` for local coverage below, upstream long-running stress suite `not_run` |
-| `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority and relay, distributed consensus `unimplemented` |
+| `tests/mgmtd/` (store, lease, routing cache, relay, chaos) | `threefs-mgmtd` | Phase 3 | `pass` for the shared authority, relay and [replicated managers](MANAGEMENT.md) on one machine. Configuration distribution, client sessions, tags and authentication are `unimplemented` |
 | `tests/storage/` (CRAQ update, sync, verify, cluster, QoS) | `threefs-storage` | Phase 4 | `pass` for local replication, vector reads, rotation, repair and caller admission. Multi-host reconfiguration, online repair and device scheduling are `unimplemented` |
 | `tests/meta/` & `tests/meta_cache_directory/` | `threefs-meta` | Phase 5 | `partial` ([design and results](METADATA.md)): names, attributes, sessions, garbage collection and a durable KV with a strict serializability checker under power loss. The KV is one unreplicated process. Missing: read sessions, blob directories, the meta cache directory, and a storage client in the daemon |
 | `tests/integration/` & `tests/client/` (FS client, layouts, queries) | `threefs-client`, `threefs-cli` | Phase 6 | `unimplemented` |
@@ -110,8 +110,10 @@ under concurrent calls. The simulated managers exchange RPCs through a
 test adapter using leases on one authority. A delayed mutation crosses a
 failover boundary and must be fenced. The seeded test compares snapshots
 and packet traces across 384 steps for each seed (0, 1013 and u64::MAX).
-The loopback relay tests exercise the real typed routing RPC. No independent
-quorum, authenticated admin control plane or multi-machine election is tested.
+The loopback relay tests exercise the real typed routing RPC. The
+[replicated managers](MANAGEMENT.md#tests) have their own simulation, TCP and
+process tests. No authenticated control plane or multi-machine election is
+tested.
 
 ### Fixed-epoch storage
 

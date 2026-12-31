@@ -1,18 +1,24 @@
 //! A lease-fenced management authority with immutable routing snapshots.
 //!
-//! All contenders must use the **same** authority. A local file store fences
-//! competing opens and survives restarts. It is not a replicated consensus
-//! service. Only the authority measures time. Clients never supply "now".
+//! [`Replica`] shares one authority among several managers through consensus,
+//! and [`ManagerServer`] runs it over TCP. [`ManagerClient`] finds the leader,
+//! and [`NodeAgent`] keeps a storage node registered and its lease current.
+//!
+//! [`Authority`] is the single process form for local development. A file
+//! store fences competing opens and survives restarts. All contenders must
+//! use the same one. Clients never supply "now" to either form.
 
+mod agent;
+mod client;
 pub mod consensus;
 mod relay;
 mod replica;
 mod routing;
+mod server;
 mod store;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use threefs_core::{
@@ -21,9 +27,13 @@ use threefs_core::{
 };
 use threefs_net::Clock;
 
+pub use agent::*;
+pub use client::*;
 pub use relay::{RoutingService, RoutingSource, decode_snapshot};
+pub(crate) use replica::NOT_LEADER;
 pub use replica::*;
 pub use routing::*;
+pub use server::*;
 pub use store::{FileStore, MAX_STATE_BYTES, MemoryStore, Store};
 
 /// A point-in-time token. Its fields are fencing information, not a credential.
@@ -261,17 +271,29 @@ impl Authority {
     }
 }
 
-pub struct SteadyClock(Instant);
+/// Monotonic time since this clock was created, including any time that the
+/// machine was suspended. A lease would outlive its deadline otherwise.
+#[derive(Debug, Clone, Copy)]
+pub struct SteadyClock(u64);
+
+fn uptime_micros() -> u64 {
+    #[cfg(target_os = "linux")]
+    let clock = rustix::time::ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = rustix::time::ClockId::Monotonic;
+    let time = rustix::time::clock_gettime(clock);
+    time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1000
+}
 
 impl Default for SteadyClock {
     fn default() -> Self {
-        Self(Instant::now())
+        Self(uptime_micros())
     }
 }
 
 impl Clock for SteadyClock {
     fn now_micros(&self) -> u64 {
-        self.0.elapsed().as_micros() as u64
+        uptime_micros() - self.0
     }
 }
 

@@ -407,6 +407,7 @@ name = "threefs-mgmtd"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "rustix",
  "serde",
  "serde_json",
  "threefs-core",

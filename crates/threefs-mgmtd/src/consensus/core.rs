@@ -510,7 +510,7 @@ impl Core {
     fn writable(&self) -> Result<()> {
         match self.role {
             Role::Leader { start, .. } if self.commit >= start => Ok(()),
-            _ => Err(refused("not the management leader")),
+            _ => Err(refused(crate::NOT_LEADER)),
         }
     }
 
@@ -554,7 +554,7 @@ impl Core {
                     }
                     Some(old) if !old.voter && member.voter => {
                         let Role::Leader { peers, .. } = &self.role else {
-                            return Err(refused("not the management leader"));
+                            return Err(refused(crate::NOT_LEADER));
                         };
                         let current = peers.get(&id).is_some_and(|peer| {
                             peer.matched >= self.commit

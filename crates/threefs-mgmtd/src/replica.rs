@@ -45,6 +45,25 @@ pub struct ReplicaConfig {
     pub seed: u64,
 }
 
+impl Default for ReplicaConfig {
+    /// Suited to managers in one site with disks that sync in well under a
+    /// second. A failover takes about two to three seconds.
+    fn default() -> Self {
+        Self {
+            timing: Timing {
+                heartbeat_micros: 250_000,
+                election_micros: 1_500_000,
+            },
+            node_timeout_micros: 10_000_000,
+            compact_entries: 4096,
+            seed: std::hash::BuildHasher::hash_one(
+                &std::hash::RandomState::new(),
+                std::process::id(),
+            ),
+        }
+    }
+}
+
 impl ReplicaConfig {
     /// Leave a quarter for differences in clock rate.
     fn node_lease(&self) -> u64 {
@@ -146,8 +165,11 @@ fn invalid(message: &str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
 }
 
+/// Another manager leads, or none does. The request had no effect.
+pub(crate) const NOT_LEADER: &str = "not the management leader";
+
 fn not_leader() -> ThreeFsError {
-    unavailable("not the management leader")
+    unavailable(NOT_LEADER)
 }
 
 fn encode_routing(routing: &RoutingInfo) -> Result<Bytes> {

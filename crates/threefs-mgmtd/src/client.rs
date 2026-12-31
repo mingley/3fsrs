@@ -1,0 +1,274 @@
+//! Finds the management leader and follows it through failovers.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
+use threefs_proto::services::{
+    ChangeManager, GetManagers, GetRoutingInfo, Managers, Mutate, RpcRequest,
+};
+use tokio::time::Instant;
+
+use crate::server::{Link, within};
+use crate::{Command, NOT_LEADER, RoutingInfo, decode_snapshot};
+
+const ATTEMPT: Duration = Duration::from_secs(2);
+const PAUSE: Duration = Duration::from_millis(50);
+/// The peer ID of a manager that is known only by address.
+const UNKNOWN: NodeId = NodeId(0);
+
+struct Known {
+    links: BTreeMap<String, Arc<Link>>,
+    /// Addresses to try, best guess first.
+    order: Vec<String>,
+}
+
+/// Cheap to share behind an `Arc`. All calls reuse one stream per manager.
+pub struct ManagerClient {
+    local: NodeId,
+    cluster: u64,
+    seeds: Vec<String>,
+    known: Mutex<Known>,
+}
+
+/// A failure before the leader can have acted on the request.
+fn harmless(error: &ThreeFsError) -> bool {
+    error.code() == StatusCode::Unavailable && error.message() == NOT_LEADER
+}
+
+fn retryable(error: &ThreeFsError) -> bool {
+    matches!(error.code(), StatusCode::Unavailable | StatusCode::TimedOut)
+}
+
+impl ManagerClient {
+    /// `managers` are addresses of any members. The client learns the others.
+    pub fn new(local: NodeId, cluster: u64, managers: Vec<String>) -> Result<Self> {
+        if managers.is_empty() {
+            return Err(ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "no manager address",
+            ));
+        }
+        Ok(Self {
+            local,
+            cluster,
+            known: Mutex::new(Known {
+                links: BTreeMap::new(),
+                order: managers.clone(),
+            }),
+            seeds: managers,
+        })
+    }
+
+    /// Learn the cluster ID from the first manager that answers. A storage
+    /// node should have it configured instead, to notice a wrong address.
+    pub async fn discover(local: NodeId, managers: Vec<String>, budget: Duration) -> Result<Self> {
+        let mut client = Self::new(local, 0, managers)?;
+        client.cluster = within(budget, async {
+            loop {
+                if let Some(managers) = client.survey().await {
+                    return Ok(managers.cluster);
+                }
+                tokio::time::sleep(PAUSE).await;
+            }
+        })
+        .await?;
+        Ok(client)
+    }
+
+    pub fn cluster(&self) -> u64 {
+        self.cluster
+    }
+
+    fn link(&self, addr: &str) -> Arc<Link> {
+        let mut known = self.known.lock().unwrap();
+        let link = known
+            .links
+            .entry(addr.to_owned())
+            .or_insert_with(|| Arc::new(Link::new(self.local, UNKNOWN, addr.to_owned())));
+        Arc::clone(link)
+    }
+
+    async fn ask<R: RpcRequest>(
+        &self,
+        addr: &str,
+        request: &R,
+        budget: Duration,
+    ) -> Result<R::Response> {
+        let packet = request.encode_request(1)?;
+        let reply = self.link(addr).call(packet, budget).await?;
+        R::decode_response(1, &reply)
+    }
+
+    /// Ask everyone who leads, and prefer the answer with the latest term.
+    async fn survey(&self) -> Option<Managers> {
+        let order = self.known.lock().unwrap().order.clone();
+        let mut best: Option<Managers> = None;
+        for addr in order {
+            // Includes a cluster ID of zero while discovering it.
+            let Ok(managers) = self.ask(&addr, &GetManagers {}, ATTEMPT / 4).await else {
+                continue;
+            };
+            if self.cluster != 0 && managers.cluster != self.cluster {
+                continue;
+            }
+            let newer = best.as_ref().is_none_or(|best| {
+                (managers.leader.is_some(), managers.term) > (best.leader.is_some(), best.term)
+            });
+            if newer {
+                best = Some(managers);
+            }
+        }
+        let managers = best?;
+        let leader = managers.leader;
+        let mut order: Vec<_> = managers
+            .members
+            .iter()
+            .filter(|member| Some(member.node) == leader)
+            .chain(
+                managers
+                    .members
+                    .iter()
+                    .filter(|member| Some(member.node) != leader),
+            )
+            .map(|member| member.addr.clone())
+            .collect();
+        for seed in &self.seeds {
+            if !order.contains(seed) {
+                order.push(seed.clone());
+            }
+        }
+        let mut known = self.known.lock().unwrap();
+        known.links.retain(|addr, _| order.contains(addr));
+        known.order = order;
+        Some(managers)
+    }
+
+    /// The managers as one of them knows them, not necessarily the leader.
+    pub async fn managers(&self, budget: Duration) -> Result<Managers> {
+        within(budget, async {
+            loop {
+                if let Some(managers) = self.survey().await {
+                    return Ok(managers);
+                }
+                tokio::time::sleep(PAUSE).await;
+            }
+        })
+        .await
+    }
+
+    /// Send to the leader, and again while the outcome is a failover. Only
+    /// for requests that may be repeated.
+    pub async fn call<R: RpcRequest>(&self, request: &R, budget: Duration) -> Result<R::Response> {
+        self.attempt(request, budget).await.0
+    }
+
+    /// Also returns whether an earlier attempt may have taken effect.
+    async fn attempt<R: RpcRequest>(
+        &self,
+        request: &R,
+        budget: Duration,
+    ) -> (Result<R::Response>, bool) {
+        let deadline = Instant::now() + budget;
+        let mut uncertain = false;
+        loop {
+            let addr = self.known.lock().unwrap().order[0].clone();
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match self.ask(&addr, request, left.min(ATTEMPT)).await {
+                Err(error) if retryable(&error) => error,
+                result => return (result, uncertain),
+            };
+            uncertain |= !harmless(&error);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left <= PAUSE {
+                return (Err(error), uncertain);
+            }
+            tokio::time::sleep(PAUSE).await;
+            let _ = tokio::time::timeout(left - PAUSE, self.survey()).await;
+        }
+    }
+
+    /// The current routing table, or None if `known` is still current.
+    pub async fn routing(
+        &self,
+        known: RoutingInfoVersion,
+        budget: Duration,
+    ) -> Result<Option<RoutingInfo>> {
+        let request = GetRoutingInfo {
+            known_version: known,
+        };
+        let reply = self.call(&request, budget).await?;
+        if reply.snapshot.is_empty() {
+            return Ok(None);
+        }
+        let routing = decode_snapshot(&reply.snapshot)?;
+        if routing.version != reply.version {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "inconsistent routing reply",
+            ));
+        }
+        Ok(Some(routing))
+    }
+
+    /// Apply a routing command exactly once. `TimedOut` means that it may or
+    /// may not have been applied, so read the routing table to find out.
+    pub async fn apply(&self, command: &Command, budget: Duration) -> Result<RoutingInfoVersion> {
+        let deadline = Instant::now() + budget;
+        let command =
+            Bytes::from(serde_json::to_vec(command).map_err(|error| {
+                ThreeFsError::new(StatusCode::InvalidArgument, error.to_string())
+            })?);
+        let mut version = RoutingInfoVersion(0);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(routing) = self.routing(version, left).await? {
+                version = routing.version;
+            }
+            let request = Mutate {
+                cluster: self.cluster,
+                expected: Some(version),
+                command: command.clone(),
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.attempt(&request, left).await {
+                (Ok(revision), _) => return Ok(revision.version),
+                (Err(error), true) if error.code() == StatusCode::VersionMismatch => {
+                    return Err(ThreeFsError::new(
+                        StatusCode::TimedOut,
+                        "routing changed during a failover, the command may be part of it",
+                    ));
+                }
+                // Someone else changed the table first, so nothing happened.
+                (Err(error), false)
+                    if error.code() == StatusCode::VersionMismatch && Instant::now() < deadline => {
+                }
+                (Err(error), _) => return Err(error),
+            }
+        }
+    }
+
+    pub async fn change_manager(
+        &self,
+        node: NodeId,
+        member: Option<threefs_proto::services::Manager>,
+        budget: Duration,
+    ) -> Result<Managers> {
+        let request = ChangeManager {
+            cluster: self.cluster,
+            node,
+            member,
+        };
+        match self.attempt(&request, budget).await {
+            // An earlier attempt had already removed it.
+            (Err(error), true)
+                if request.member.is_none() && error.code() == StatusCode::NotFound =>
+            {
+                self.managers(ATTEMPT).await
+            }
+            (result, _) => result,
+        }
+    }
+}
