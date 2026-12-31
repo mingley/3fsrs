@@ -36,11 +36,30 @@ the end of the file makes one, because only the current length tells them
 apart. Writes make none until a sync. `sync_lazy` lets the service skip the
 durable update while the file grows within its last chunk.
 
+## Updates over a network
+
+A reply can get lost, and the request can still arrive later. Storage could
+recognise repeated requests by a receipt per client, but a chunk has room for
+only 256 clients in its lifetime. A `ChainStore` over a network leaves no
+receipts. Every update names the version of the chunk that it replaces, so each
+copy of it applies at most once and never after a later update.
+
+The client remembers the versions of up to 65,536 chunks that it wrote. The
+first write to a chunk therefore costs a small read, and so does a write after
+another client changed the chunk. A new or removed chunk has a version too.
+
+After a lost reply the client looks at the chunk. If its bytes are there, the
+write is done. If not, it writes again. In one case others can notice: the
+write had applied, and another client then overwrote the same bytes before this
+one looked. The repetition puts the older bytes back. This takes two clients
+that write the same bytes at the same time.
+
 ## Limits
 
 - `ReplicatedStore` keeps data on three-way replicated chains, but only on
-  chains that run in the client's own process. Apart from the readahead below,
-  no speed was measured.
+  chains that run in the client's own process. The logic for updates over a
+  network is there and tested with simulated losses and delays. The connection
+  to storage servers is not.
 - An exact length costs a listing of all chunks of the file until storage can
   list backwards. Free space is not reported for replicated chains.
 - Access times are not updated by reads.

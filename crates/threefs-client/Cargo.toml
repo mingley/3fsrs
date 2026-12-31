@@ -30,6 +30,7 @@ rustix = { version = "1", default-features = false, features = ["std", "mount", 
 
 [dev-dependencies]
 threefs-chunk.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

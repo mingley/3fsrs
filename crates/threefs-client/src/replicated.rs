@@ -1,9 +1,8 @@
-//! [`FileStore`] on replicated chains whose coordinators run in this process,
-//! including values that erasure coding moved into stripes.
+//! [`FileStore`] on replicated chains, including values that erasure coding moved into stripes.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -16,10 +15,56 @@ use threefs_net::{TcpMesh, Transport};
 use threefs_proto::services::FilesystemStats;
 use threefs_storage::{
     Chain, Content, EntryState, Guard, ListPage, ListQuery, LocalChain, MAX_LIST_ROWS, MAX_VALUE,
-    Mutation, ReadRange, RequestId,
+    Mutation, ReadRange, RequestId, Versioned as Stored,
 };
 
 use crate::store::{ChunkStore, Decision, Expect, FileStore, Task, Versioned, join_all};
+
+/// Why an update has no result.
+#[derive(Debug)]
+pub struct Failed {
+    pub error: ThreeFsError,
+    /// The update certainly had no effect and never will. Otherwise it may
+    /// have applied, or may still apply.
+    pub harmless: bool,
+}
+
+/// How a [`ChainStore`] reaches chains. Each call is one attempt.
+pub trait Coordinators: Send + Sync {
+    /// Whether an update that returned an error may still apply afterwards.
+    /// Then every update has to name the version that it replaces.
+    const DELAYED: bool;
+
+    fn available(&self, chain: ChainId) -> bool;
+
+    /// Attempts at a read before a pause makes sense.
+    fn choices(&self, chain: ChainId) -> Result<usize>;
+
+    /// `turn` spreads reads over the replicas. The next turn must ask a
+    /// different one, unless a single attempt already tries all of them.
+    fn read(
+        &self,
+        chain: ChainId,
+        turn: usize,
+        ranges: &[ReadRange],
+    ) -> impl Future<Output = Result<Vec<Stored>>> + Send;
+
+    fn list(
+        &self,
+        chain: ChainId,
+        turn: usize,
+        query: &ListQuery,
+    ) -> impl Future<Output = Result<ListPage>> + Send;
+
+    /// Without a retry receipt.
+    fn update(
+        &self,
+        chain: ChainId,
+        id: &ChunkId,
+        guard: Guard,
+        op: Mutation,
+    ) -> impl Future<Output = std::result::Result<ChunkVer, Failed>> + Send;
+}
 
 /// One chain and its members in order.
 pub trait Replicas: Send + Sync {
@@ -53,53 +98,135 @@ impl<T: Transport> Replicas for (Chain<T>, Vec<NodeId>) {
     }
 }
 
+/// Chains whose only coordinators run in this process.
+pub struct InProcess<C>(BTreeMap<ChainId, Arc<C>>);
+
+impl<C: Replicas> InProcess<C> {
+    fn chain(&self, id: ChainId) -> Result<&C> {
+        self.0.get(&id).map(|chain| &**chain).ok_or_else(|| {
+            ThreeFsError::new(StatusCode::VersionMismatch, format!("no chain {id:?} here"))
+        })
+    }
+
+    fn peer(chain: &C, turn: usize) -> Result<NodeId> {
+        let peers = chain.peers();
+        if peers.is_empty() {
+            return Err(ThreeFsError::new(StatusCode::Unavailable, "empty chain"));
+        }
+        Ok(peers[turn % peers.len()])
+    }
+}
+
+impl<C: Replicas> Coordinators for InProcess<C> {
+    const DELAYED: bool = false;
+
+    fn available(&self, chain: ChainId) -> bool {
+        self.0.contains_key(&chain)
+    }
+
+    fn choices(&self, chain: ChainId) -> Result<usize> {
+        Ok(self.chain(chain)?.peers().len())
+    }
+
+    async fn read(&self, chain: ChainId, turn: usize, ranges: &[ReadRange]) -> Result<Vec<Stored>> {
+        let chain = self.chain(chain)?;
+        let at = Self::peer(chain, turn)?;
+        chain.chain().read_batch_versioned(at, ranges).await
+    }
+
+    async fn list(&self, chain: ChainId, turn: usize, query: &ListQuery) -> Result<ListPage> {
+        let chain = self.chain(chain)?;
+        chain.chain().list(Self::peer(chain, turn)?, query).await
+    }
+
+    async fn update(
+        &self,
+        chain: ChainId,
+        id: &ChunkId,
+        guard: Guard,
+        op: Mutation,
+    ) -> std::result::Result<ChunkVer, Failed> {
+        let chain = self.chain(chain).map_err(|error| Failed {
+            error,
+            harmless: true,
+        })?;
+        // Unused without receipts.
+        let request = RequestId {
+            client: ClientId(1),
+            channel: ChannelId(1),
+            sequence: ChannelSeqNum(1),
+        };
+        let flags = FeatureFlags::SKIP_DEDUPLICATION;
+        let result = chain.chain().update_if(id, request, guard, op, flags).await;
+        result.map_err(|error| Failed {
+            error,
+            harmless: false,
+        })
+    }
+}
+
 /// Chains by ID. Reads rotate over the replicas and pass over failed ones.
 /// Failed calls are repeated for a limited time.
 ///
 /// Updates leave no retry receipts, because a chunk has room for only 256
-/// clients in its lifetime. That is safe while each chain has one coordinator
-/// that this store calls directly: an attempt that returned cannot take effect
-/// after a later update of the same key. Do not put a network between the two.
+/// clients in its lifetime. If an update can be delayed on its way, it names
+/// the version that it replaces instead, so that it applies at most once and
+/// never after a later update. The last version of recently written chunks is
+/// remembered. A wrong one costs another round trip.
 ///
 /// After a lost reply, a guarded update counts as applied if the key holds
 /// exactly what it would have left behind. Someone else may have written the
 /// same value. Values that must tell their writers apart have to differ.
 ///
+/// An unguarded write whose reply was lost is repeated if its bytes are not
+/// there. If it had applied, and another client then overwrote the same bytes
+/// while this call was still in progress, the repetition puts them back.
+///
 /// Values that erasure coding moved into stripes read like any other, also
 /// with fragments missing. A partial write brings the value back first. The
 /// chains of the fragments must be here as well.
-pub struct ReplicatedStore<C>(EcStore<Group<C>>);
+pub struct ChainStore<B>(EcStore<Group<B>>);
 
-struct Group<C> {
-    chains: BTreeMap<ChainId, Arc<C>>,
+/// A [`ChainStore`] over coordinators in this process.
+pub type ReplicatedStore<C> = ChainStore<InProcess<C>>;
+
+struct Group<B> {
+    backend: B,
     retry_for: Duration,
     turn: AtomicUsize,
+    versions: Mutex<HashMap<(ChainId, ChunkId), ChunkVer>>,
 }
 
+/// Versions to remember. All are forgotten when there are more.
+const VERSIONS: usize = 1 << 16;
 /// Times that a value may turn into a stripe again during one partial write.
 const RESTORES: usize = 8;
 /// Stripes of one batch that are read at the same time.
 const STRIPES: usize = 16;
 
-fn is_transient(error: &ThreeFsError) -> bool {
-    matches!(
-        error.code(),
-        StatusCode::Unavailable | StatusCode::TimedOut | StatusCode::TransactionConflict
-    )
+/// A pause that grows, up to a point in time.
+struct Patience {
+    end: Instant,
+    pause: Duration,
 }
 
-/// Ask one replica after the other until one answers.
-macro_rules! read {
-    ($store:expr, $chain:expr, |$at:ident| $call:expr) => {{
-        let mut rotation = $store.rotation($chain)?;
-        loop {
-            let $at = rotation.at();
-            match $call.await {
-                Err(error) if is_transient(&error) => rotation.advance(error).await?,
-                result => break result,
-            }
+impl Patience {
+    fn new(limit: Duration) -> Self {
+        Self {
+            end: Instant::now() + limit,
+            pause: Duration::from_millis(1),
         }
-    }};
+    }
+
+    /// Wait before another attempt. False if the time is over.
+    async fn wait(&mut self) -> bool {
+        if Instant::now() + self.pause >= self.end {
+            return false;
+        }
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(Duration::from_millis(500));
+        true
+    }
 }
 
 /// An update that was decided, and whether an earlier attempt had an unknown
@@ -109,21 +236,50 @@ struct Settled {
     doubt: Option<ThreeFsError>,
 }
 
-impl<C: Replicas> ReplicatedStore<C> {
+/// Whether a chunk looks as `op` leaves it.
+fn shows(found: &Content, op: &Mutation) -> bool {
+    match (found, op) {
+        (Content::Data(found), Mutation::Put(data)) => found == data,
+        (Content::Data(found), Mutation::Write { offset, data }) => {
+            let part = found.get(*offset as usize..);
+            part.is_some_and(|part| part.starts_with(data))
+        }
+        (Content::Data(found), Mutation::Truncate(len)) => found.len() == *len as usize,
+        (Content::Absent, Mutation::Remove) => true,
+        _ => false,
+    }
+}
+
+impl<C: Replicas> ChainStore<InProcess<C>> {
     pub fn new(chains: impl IntoIterator<Item = (ChainId, Arc<C>)>, retry_for: Duration) -> Self {
+        Self::over(InProcess(chains.into_iter().collect()), retry_for)
+    }
+}
+
+impl<B: Coordinators> ChainStore<B> {
+    pub fn over(backend: B, retry_for: Duration) -> Self {
         Self(EcStore::new(Group {
-            chains: chains.into_iter().collect(),
+            backend,
             retry_for,
             turn: AtomicUsize::new(0),
+            versions: Mutex::default(),
         }))
     }
 
-    fn group(&self) -> &Group<C> {
+    pub fn backend(&self) -> &B {
+        &self.group().backend
+    }
+
+    fn group(&self) -> &Group<B> {
         self.0.chains()
     }
 
-    /// An unguarded update that storage refuses on a striped value.
+    /// An update of whatever is there. Fails with `NotFound` where the
+    /// mutation needs an existing chunk.
     async fn edit(&self, chain: ChainId, id: &ChunkId, op: Mutation) -> Result<()> {
+        if B::DELAYED {
+            return self.edit_version(chain, id, op).await;
+        }
         let mut restores = 0;
         loop {
             let result = self.group().update(chain, id, Guard::Any, op.clone()).await;
@@ -141,110 +297,209 @@ impl<C: Replicas> ReplicatedStore<C> {
             restores += 1;
         }
     }
-}
 
-impl<C: Replicas> Group<C> {
-    fn chain(&self, id: ChainId) -> Result<&C> {
-        self.chains.get(&id).map(|chain| &**chain).ok_or_else(|| {
-            ThreeFsError::new(StatusCode::VersionMismatch, format!("no chain {id:?} here"))
-        })
-    }
-
-    async fn update(&self, chain: ChainId, id: &ChunkId, guard: Guard, op: Mutation) -> Settled {
-        let chain = match self.chain(chain) {
-            Ok(chain) => chain.chain(),
-            Err(error) => {
-                return Settled {
-                    result: Err(error),
-                    doubt: None,
-                };
-            }
-        };
-        // Unused without receipts.
-        let request = RequestId {
-            client: ClientId(1),
-            channel: ChannelId(1),
-            sequence: ChannelSeqNum(1),
-        };
-        let end = Instant::now() + self.retry_for;
-        let mut pause = Duration::from_millis(1);
+    async fn edit_version(&self, chain: ChainId, id: &ChunkId, op: Mutation) -> Result<()> {
+        let group = self.group();
+        let mut patience = Patience::new(group.retry_for);
+        let mut known = group.known(chain, id);
         let mut doubt = None;
+        let mut races = 0_u32;
         loop {
-            let flags = FeatureFlags::SKIP_DEDUPLICATION;
-            let result = chain.update_if(id, request, guard, op.clone(), flags).await;
-            match result {
-                Err(error) if is_transient(&error) && Instant::now() + pause < end => {
-                    doubt = Some(error);
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(Duration::from_millis(500));
+            let version = match known.take() {
+                Some(version) => version,
+                None => {
+                    // After a lost reply, look for what the update left.
+                    let found = match doubt {
+                        Some(_) => group.whole(chain, id).await?,
+                        None => group.versioned(chain, id, 0, 1).await?,
+                    };
+                    if doubt.is_some() && shows(&found.content, &op) {
+                        group.learn(chain, id, found.version);
+                        return Ok(());
+                    }
+                    match (&found.content, &op) {
+                        (Content::Absent, Mutation::Remove | Mutation::Truncate(_)) => {
+                            return Err(ThreeFsError::new(StatusCode::NotFound, "chunk not found"));
+                        }
+                        (Content::Sealed(_), Mutation::Write { .. } | Mutation::Truncate(_)) => {
+                            self.0.replicate(chain, id).await?
+                        }
+                        _ => found.version,
+                    }
                 }
-                result => return Settled { result, doubt },
+            };
+            let guard = Guard::Version(version);
+            let settled = group.update(chain, id, guard, op.clone()).await;
+            doubt = settled.doubt.or(doubt);
+            match settled.result {
+                Ok(_) => return Ok(()),
+                Err(error) if error.code() == StatusCode::PreconditionFailed => {
+                    // The first miss is usually an outdated version. Later
+                    // ones are races that other writers have won.
+                    races += 1;
+                    if races > 4 && !patience.wait().await {
+                        return Err(ThreeFsError::new(
+                            StatusCode::TransactionConflict,
+                            "chunk changes too often",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
             }
         }
     }
 
-    /// Decide a guarded update. `data` is the value it leaves behind.
+    /// Decide a guarded update.
     async fn guarded(
         &self,
         chain: ChainId,
         id: ChunkId,
         expect: Expect,
         op: Mutation,
-        data: Option<Bytes>,
     ) -> Result<Decision> {
-        let guard = match expect {
-            Expect::Absent => Guard::Absent,
-            Expect::Version(version) => Guard::Version(version),
-        };
-        let Settled { result, doubt } = self.update(chain, &id, guard, op).await;
-        match result {
-            Ok(version) => return Ok(Decision::Applied(version)),
-            Err(error) if error.code() != StatusCode::PreconditionFailed => return Err(error),
-            Err(_) => {}
-        }
-        let Some(doubt) = doubt else {
-            return Ok(Decision::Conflict);
-        };
-        // An earlier attempt may be what broke the guard.
-        let current = self.whole(chain, &id).await?;
-        let ours = match (&current.content, &data) {
-            (Content::Absent, None) => true,
-            (Content::Data(found), Some(data)) => found == data,
-            _ => false,
-        };
-        match expect {
-            Expect::Version(ChunkVer(old)) if current.version.get() == old + 1 => {
-                // Exactly one update followed the expected version.
-                Ok(if ours {
-                    Decision::Applied(current.version)
-                } else {
-                    Decision::Conflict
-                })
+        let group = self.group();
+        let mut patience = Patience::new(group.retry_for);
+        loop {
+            let guard = match expect {
+                Expect::Version(version) => Guard::Version(version),
+                Expect::Absent if !B::DELAYED => Guard::Absent,
+                Expect::Absent => {
+                    // A delayed copy must not apply after a later removal.
+                    let found = group.versioned(chain, &id, 0, 1).await?;
+                    if !matches!(found.content, Content::Absent) {
+                        return Ok(Decision::Conflict);
+                    }
+                    Guard::Version(found.version)
+                }
+            };
+            let Settled { result, doubt } = group.update(chain, &id, guard, op.clone()).await;
+            match result {
+                Ok(version) => return Ok(Decision::Applied(version)),
+                Err(error) if error.code() != StatusCode::PreconditionFailed => return Err(error),
+                Err(_) => {}
             }
-            // Versions only grow, so the expected one never existed.
-            Expect::Version(old) if current.version <= old => Ok(Decision::Conflict),
-            Expect::Absent if ours => Ok(Decision::Applied(current.version)),
-            _ => Err(doubt),
+            let Some(doubt) = doubt else {
+                if expect == Expect::Absent && B::DELAYED {
+                    // Written since the check, but perhaps removed again.
+                    if patience.wait().await {
+                        continue;
+                    }
+                    return Err(ThreeFsError::new(
+                        StatusCode::TransactionConflict,
+                        "chunk changes too often",
+                    ));
+                }
+                return Ok(Decision::Conflict);
+            };
+            // An earlier attempt may be what broke the guard.
+            let current = group.whole(chain, &id).await?;
+            let ours = shows(&current.content, &op);
+            return match guard {
+                Guard::Version(ChunkVer(old)) if current.version.get() == old + 1 => {
+                    // Exactly one update followed the expected version.
+                    Ok(if ours {
+                        Decision::Applied(current.version)
+                    } else {
+                        Decision::Conflict
+                    })
+                }
+                // Versions only grow, so the expected one never existed.
+                Guard::Version(old) if current.version <= old => Ok(Decision::Conflict),
+                Guard::Absent if ours => Ok(Decision::Applied(current.version)),
+                _ => Err(doubt),
+            };
+        }
+    }
+}
+
+impl<B: Coordinators> Group<B> {
+    fn is_transient(error: &ThreeFsError) -> bool {
+        match error.code() {
+            StatusCode::Unavailable | StatusCode::TimedOut | StatusCode::TransactionConflict => {
+                true
+            }
+            // Servers and routing disagree for a moment while a chain changes.
+            StatusCode::VersionMismatch => B::DELAYED,
+            _ => false,
         }
     }
 
-    fn rotation(&self, chain: &C) -> Result<Rotation> {
-        let peers = chain.peers();
-        if peers.is_empty() {
-            return Err(ThreeFsError::new(StatusCode::Unavailable, "empty chain"));
+    fn known(&self, chain: ChainId, id: &ChunkId) -> Option<ChunkVer> {
+        let versions = self.versions.lock().expect("version lock");
+        versions.get(&(chain, id.clone())).copied()
+    }
+
+    fn learn(&self, chain: ChainId, id: &ChunkId, version: ChunkVer) {
+        if !B::DELAYED {
+            return;
         }
+        let mut versions = self.versions.lock().expect("version lock");
+        if versions.len() >= VERSIONS {
+            versions.clear();
+        }
+        versions.insert((chain, id.clone()), version);
+    }
+
+    fn forget(&self, chain: ChainId, id: &ChunkId) {
+        if B::DELAYED {
+            let mut versions = self.versions.lock().expect("version lock");
+            versions.remove(&(chain, id.clone()));
+        }
+    }
+
+    /// Repeat an update until its outcome is certain or the time is over.
+    async fn update(&self, chain: ChainId, id: &ChunkId, guard: Guard, op: Mutation) -> Settled {
+        debug_assert!(!B::DELAYED || matches!(guard, Guard::Version(_)));
+        let mut patience = Patience::new(self.retry_for);
+        let mut doubt = None;
+        loop {
+            let failed = match self.backend.update(chain, id, guard, op.clone()).await {
+                Ok(version) => {
+                    self.learn(chain, id, version);
+                    let result = Ok(version);
+                    return Settled { result, doubt };
+                }
+                Err(failed) => failed,
+            };
+            let transient = Self::is_transient(&failed.error);
+            if transient && !failed.harmless {
+                doubt = Some(failed.error.clone());
+            }
+            if !transient || !patience.wait().await {
+                self.forget(chain, id);
+                let result = Err(failed.error);
+                return Settled { result, doubt };
+            }
+        }
+    }
+
+    async fn read(&self, chain: ChainId, ranges: &[ReadRange]) -> Result<Vec<Stored>> {
+        let mut rotation = self.rotation(chain)?;
+        loop {
+            match self.backend.read(chain, rotation.turn, ranges).await {
+                Err(error) if Self::is_transient(&error) => rotation.advance(error).await?,
+                result => return result,
+            }
+        }
+    }
+
+    async fn page(&self, chain: ChainId, query: &ListQuery) -> Result<ListPage> {
+        let mut rotation = self.rotation(chain)?;
+        loop {
+            match self.backend.list(chain, rotation.turn, query).await {
+                Err(error) if Self::is_transient(&error) => rotation.advance(error).await?,
+                result => return result,
+            }
+        }
+    }
+
+    fn rotation(&self, chain: ChainId) -> Result<Rotation> {
         Ok(Rotation {
-            turn: self.turn.fetch_add(1, Ordering::Relaxed) % peers.len(),
-            peers,
+            turn: self.turn.fetch_add(1, Ordering::Relaxed),
+            choices: self.backend.choices(chain)?.max(1),
             failures: 0,
-            end: Instant::now() + self.retry_for,
-            pause: Duration::from_millis(1),
+            patience: Patience::new(self.retry_for),
         })
-    }
-
-    async fn whole(&self, chain: ChainId, id: &ChunkId) -> Result<threefs_storage::Versioned> {
-        let chain = self.chain(chain)?;
-        read!(self, chain, |at| chain.chain().read_versioned(at, id))
     }
 
     async fn versioned(
@@ -253,61 +508,47 @@ impl<C: Replicas> Group<C> {
         id: &ChunkId,
         offset: u32,
         len: u32,
-    ) -> Result<threefs_storage::Versioned> {
+    ) -> Result<Stored> {
         let limit = MAX_VALUE as u32;
-        let ranges = [ReadRange {
+        let range = ReadRange {
             id: id.clone(),
             offset: offset.min(limit),
             // Storage has no empty ranges.
             len: len.clamp(1, limit),
-        }];
-        let chain = self.chain(chain)?;
-        let mut found = read!(self, chain, |at| chain
-            .chain()
-            .read_batch_versioned(at, &ranges))?;
-        Ok(found.remove(0))
+        };
+        Ok(self.read(chain, &[range]).await?.remove(0))
     }
 
-    async fn page(&self, chain: ChainId, query: &ListQuery) -> Result<ListPage> {
-        let chain = self.chain(chain)?;
-        read!(self, chain, |at| chain.chain().list(at, query))
+    async fn whole(&self, chain: ChainId, id: &ChunkId) -> Result<Stored> {
+        self.versioned(chain, id, 0, MAX_VALUE as u32).await
     }
 }
 
 /// The replica to ask next.
 struct Rotation {
-    peers: Vec<NodeId>,
     turn: usize,
+    choices: usize,
     failures: usize,
-    end: Instant,
-    pause: Duration,
+    patience: Patience,
 }
 
 impl Rotation {
-    fn at(&self) -> NodeId {
-        self.peers[self.turn]
-    }
-
     /// Turn to another replica, after a pause once all have failed. Returns
     /// the error when the time is over.
     async fn advance(&mut self, error: ThreeFsError) -> Result<()> {
-        self.turn = (self.turn + 1) % self.peers.len();
+        self.turn = self.turn.wrapping_add(1);
         self.failures += 1;
-        if self.failures.is_multiple_of(self.peers.len()) {
-            if Instant::now() + self.pause >= self.end {
-                return Err(error);
-            }
-            tokio::time::sleep(self.pause).await;
-            self.pause = (self.pause * 2).min(Duration::from_millis(500));
+        if self.failures.is_multiple_of(self.choices) && !self.patience.wait().await {
+            return Err(error);
         }
         Ok(())
     }
 }
 
 /// What reading and restoring stripes needs.
-impl<C: Replicas> Chains for Group<C> {
+impl<B: Coordinators> Chains for Group<B> {
     fn available(&self, chain: ChainId) -> bool {
-        self.chains.contains_key(&chain)
+        self.backend.available(chain)
     }
 
     async fn read(
@@ -372,13 +613,9 @@ impl<C: Replicas> Chains for Group<C> {
     }
 }
 
-impl<C: Replicas> ChunkStore for ReplicatedStore<C> {
+impl<B: Coordinators> ChunkStore for ChainStore<B> {
     async fn read(&self, chain: ChainId, ranges: Vec<ReadRange>) -> Result<Vec<Option<Versioned>>> {
-        let group = self.group();
-        let replicas = group.chain(chain)?;
-        let found = read!(group, replicas, |at| replicas
-            .chain()
-            .read_batch_versioned(at, &ranges))?;
+        let found = self.group().read(chain, &ranges).await?;
         let mut values = Vec::with_capacity(found.len());
         let mut striped: Vec<Task<'_, _>> = Vec::new();
         for (index, found) in found.into_iter().enumerate() {
@@ -412,16 +649,13 @@ impl<C: Replicas> ChunkStore for ReplicatedStore<C> {
         data: Bytes,
         expect: Expect,
     ) -> Result<Decision> {
-        let op = Mutation::Put(data.clone());
-        self.group()
-            .guarded(chain, id, expect, op, Some(data))
-            .await
+        self.guarded(chain, id, expect, Mutation::Put(data)).await
     }
 
     async fn remove(&self, chain: ChainId, id: ChunkId, version: ChunkVer) -> Result<Decision> {
         let expect = Expect::Version(version);
         let op = Mutation::Remove;
-        self.group().guarded(chain, id, expect, op, None).await
+        self.guarded(chain, id, expect, op).await
     }
 
     async fn list(
@@ -451,7 +685,7 @@ impl<C: Replicas> ChunkStore for ReplicatedStore<C> {
     }
 }
 
-impl<C: Replicas> FileStore for ReplicatedStore<C> {
+impl<B: Coordinators> FileStore for ChainStore<B> {
     async fn write(&self, chain: ChainId, id: ChunkId, offset: u32, data: Bytes) -> Result<()> {
         self.edit(chain, &id, Mutation::Write { offset, data })
             .await
@@ -461,30 +695,24 @@ impl<C: Replicas> FileStore for ReplicatedStore<C> {
         loop {
             match self.edit(chain, &id, Mutation::Truncate(len)).await {
                 Err(error) if error.code() == StatusCode::NotFound => {}
-                result => return result.map(|_| ()),
+                result => return result,
             }
             let zeros = Mutation::Put(vec![0; len as usize].into());
             match self
-                .group()
-                .update(chain, &id, Guard::Absent, zeros)
-                .await
-                .result
+                .guarded(chain, id.clone(), Expect::Absent, zeros)
+                .await?
             {
+                Decision::Applied(_) => return Ok(()),
                 // Someone created it meanwhile, possibly an earlier attempt.
-                Err(error) if error.code() == StatusCode::PreconditionFailed => {}
-                result => return result.map(|_| ()),
+                Decision::Conflict => {}
             }
         }
     }
 
     async fn discard(&self, chain: ChainId, id: ChunkId) -> Result<()> {
-        let removed = self
-            .group()
-            .update(chain, &id, Guard::Any, Mutation::Remove)
-            .await;
-        match removed.result {
+        match self.edit(chain, &id, Mutation::Remove).await {
             Err(error) if error.code() == StatusCode::NotFound => Ok(()),
-            result => result.map(|_| ()),
+            result => result,
         }
     }
 

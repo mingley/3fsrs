@@ -7,10 +7,10 @@ ordered listing by prefix. The `ChunkStore` trait states that contract.
 
 **Status.** Two stores implement the trait. `MemoryStore` is volatile and local
 to one process. `ReplicatedStore` runs on three-way replicated chains whose
-coordinators run in the client's process, such as `LocalChain`. A network
-between client and coordinator needs another adapter, because this one repeats
-updates without retry receipts. Nothing here has been benchmarked against
-DeepSeek 3FS.
+coordinators run in the client's process, such as `LocalChain`. It is one form
+of `ChainStore`, which can also repeat [updates over a
+network](FILE_CLIENT.md#updates-over-a-network) safely, but is not connected to
+storage servers yet. Nothing here has been benchmarked against DeepSeek 3FS.
 
 ## What differs from upstream, and why
 
