@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
 
+use tokio::time::Instant;
+
 use crate::chains::{Chains, Change, State, Versioned};
-use crate::join::join;
+use crate::join::{first, join};
 use crate::stripe::{Descriptor, Layout, Nonce, StripeName};
 use crate::{EncodingArgs, ReedSolomon};
 
@@ -24,6 +27,10 @@ pub enum Sealed {
     /// Another update came first and won. Nothing changed.
     Superseded,
 }
+
+/// A stripe whose fragments are all stored, but that no key refers to yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared(Descriptor);
 
 /// A key's value with its version, wherever the bytes are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +51,44 @@ fn superseded(error: &ThreeFsError) -> bool {
 pub struct EcStore<C> {
     chains: C,
     codes: Mutex<HashMap<EncodingArgs, Arc<ReedSolomon>>>,
+    hedge: Option<Hedge>,
+}
+
+/// After a chain was slow, how long until another read tries it again.
+const AVOID: Duration = Duration::from_secs(10);
+/// How long that read waits. A chain that is back answers sooner.
+const PROBE: Duration = Duration::from_millis(50);
+
+/// When to stop waiting for a fragment and rebuild it from others.
+struct Hedge {
+    after: Duration,
+    /// Chains that were too slow, with when to try them again.
+    slow: Mutex<HashMap<ChainId, Instant>>,
+}
+
+impl Hedge {
+    /// How long to wait for the chain. None while it is avoided. One caller at
+    /// a time tries it again.
+    fn patience(&self, chain: ChainId) -> Option<Duration> {
+        let mut slow = self.slow.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(retry) = slow.get_mut(&chain) else {
+            return Some(self.after);
+        };
+        let now = Instant::now();
+        (now >= *retry).then(|| {
+            *retry = now + AVOID;
+            PROBE.min(self.after)
+        })
+    }
+
+    fn note(&self, chain: ChainId, answered: bool) {
+        let mut slow = self.slow.lock().unwrap_or_else(PoisonError::into_inner);
+        if answered {
+            slow.remove(&chain);
+        } else {
+            slow.insert(chain, Instant::now() + AVOID);
+        }
+    }
 }
 
 impl<C: Chains> EcStore<C> {
@@ -51,7 +96,21 @@ impl<C: Chains> EcStore<C> {
         Self {
             chains,
             codes: Mutex::default(),
+            hedge: None,
         }
+    }
+
+    /// Rebuild a fragment from others if its chain has not answered after
+    /// this time. For chains that wait patiently for a lost server: most
+    /// fragments have no other replica. If too few chains answer in time, a
+    /// read still waits for as long as they do. Needs a Tokio timer.
+    #[must_use]
+    pub fn hedged(mut self, after: Duration) -> Self {
+        self.hedge = Some(Hedge {
+            after,
+            slow: Mutex::default(),
+        });
+        self
     }
 
     pub fn chains(&self) -> &C {
@@ -80,7 +139,25 @@ impl<C: Chains> EcStore<C> {
         layout: &Layout,
         unique: u64,
     ) -> Result<Sealed> {
-        self.stripe(source, id, expected, data, layout, Nonce::direct(unique))
+        let stripe = self
+            .prepare(source, id, expected, data, layout, unique)
+            .await?;
+        self.seal(source, id, &stripe).await
+    }
+
+    /// The first half of [`Self::write_striped`]: store every fragment. No key
+    /// refers to them yet, so this can fail or be cancelled at any point
+    /// without an effect on the value.
+    pub async fn prepare(
+        &self,
+        source: ChainId,
+        id: &ChunkId,
+        expected: ChunkVer,
+        data: &Bytes,
+        layout: &Layout,
+        unique: u64,
+    ) -> Result<Prepared> {
+        self.fragment(source, id, expected, data, layout, Nonce::direct(unique))
             .await
     }
 
@@ -93,11 +170,13 @@ impl<C: Chains> EcStore<C> {
         data: &Bytes,
         layout: &Layout,
     ) -> Result<Sealed> {
-        self.stripe(source, id, base, data, layout, Nonce::conversion(layout))
-            .await
+        let stripe = self
+            .fragment(source, id, base, data, layout, Nonce::conversion(layout))
+            .await?;
+        self.seal(source, id, &stripe).await
     }
 
-    async fn stripe(
+    async fn fragment(
         &self,
         source: ChainId,
         id: &ChunkId,
@@ -105,7 +184,7 @@ impl<C: Chains> EcStore<C> {
         data: &Bytes,
         layout: &Layout,
         nonce: Nonce,
-    ) -> Result<Sealed> {
+    ) -> Result<Prepared> {
         let len = u32::try_from(data.len())
             .map_err(|_| ThreeFsError::new(StatusCode::InvalidArgument, "value too long"))?;
         let fragments = self.code(layout.encoding)?.split(data)?;
@@ -125,8 +204,16 @@ impl<C: Chains> EcStore<C> {
         for written in join(usize::MAX, writes).await {
             written?;
         }
+        Ok(Prepared(stripe))
+    }
+
+    /// Make a prepared stripe the value of its key, if the key is still at the
+    /// version that it was prepared for.
+    pub async fn seal(&self, source: ChainId, id: &ChunkId, stripe: &Prepared) -> Result<Sealed> {
+        let Prepared(stripe) = stripe;
+        let name = stripe.name(source, id);
         let seal = Change::Seal(stripe.encode());
-        let Err(error) = self.chains.update(source, id, base, seal).await else {
+        let Err(error) = self.chains.update(source, id, stripe.base, seal).await else {
             return Ok(Sealed::Yes);
         };
         // A lost reply, or another worker sealing this very stripe, also counts.
@@ -134,7 +221,7 @@ impl<C: Chains> EcStore<C> {
             state: State::Sealed(current),
             ..
         } = self.chains.read(source, id, 0, 0).await?
-            && Descriptor::decode(&current)? == stripe
+            && Descriptor::decode(&current)? == *stripe
         {
             return Ok(Sealed::Yes);
         }
@@ -286,13 +373,27 @@ impl<C: Chains> EcStore<C> {
         stripe: &Descriptor,
         index: usize,
         range: Range<u32>,
+        patient: bool,
     ) -> Result<Bytes> {
         let placed = stripe.fragments[index];
         let (key, len) = (name.fragment(index), range.end - range.start);
-        let found = self
-            .chains
-            .read(placed.chain, &key, range.start, len)
-            .await?;
+        let read = self.chains.read(placed.chain, &key, range.start, len);
+        let found = match &self.hedge {
+            Some(hedge) if !patient => {
+                let Some(limit) = hedge.patience(placed.chain) else {
+                    return Err(unavailable("the chain was slow a moment ago"));
+                };
+                let found = tokio::time::timeout(limit, read).await;
+                let answered = found.as_ref().is_ok_and(|found| {
+                    !found.as_ref().is_err_and(|error| {
+                        matches!(error.code(), StatusCode::Unavailable | StatusCode::TimedOut)
+                    })
+                });
+                hedge.note(placed.chain, answered);
+                found.map_err(|_| unavailable("no answer in time"))??
+            }
+            _ => read.await?,
+        };
         let State::Data(bytes) = found.state else {
             return Err(unavailable("missing fragment"));
         };
@@ -313,7 +414,7 @@ impl<C: Chains> EcStore<C> {
     ) -> Result<Vec<Bytes>> {
         let reads = wanted
             .iter()
-            .map(|(index, range)| self.fetch(name, stripe, *index, range.clone()));
+            .map(|(index, range)| self.fetch(name, stripe, *index, range.clone(), false));
         let mut pieces = join(usize::MAX, reads).await;
         let lost: Vec<usize> = (0..pieces.len()).filter(|&i| pieces[i].is_err()).collect();
         if !lost.is_empty() {
@@ -334,9 +435,17 @@ impl<C: Chains> EcStore<C> {
                         (*index, piece.slice(start..start + span.len()))
                     })
                 });
-            let rebuilt = self
-                .rebuild(name, stripe, &missing, span.clone(), at_hand.collect())
-                .await?;
+            let at_hand = at_hand.collect();
+            let rebuilt = match self
+                .rebuild(name, stripe, &missing, span.clone(), at_hand)
+                .await
+            {
+                Err(error) if self.hedge.is_some() && error.code() == StatusCode::Unavailable => {
+                    self.await_enough(name, stripe, &missing, span.clone())
+                        .await?
+                }
+                rebuilt => rebuilt?,
+            };
             for (&i, bytes) in lost.iter().zip(rebuilt) {
                 let range = &wanted[i].1;
                 let start = (range.start - span.start) as usize;
@@ -371,7 +480,7 @@ impl<C: Chains> EcStore<C> {
             }
             let reads = batch
                 .iter()
-                .map(|&index| self.fetch(name, stripe, index, range.clone()));
+                .map(|&index| self.fetch(name, stripe, index, range.clone(), false));
             let results = join(usize::MAX, reads).await;
             at_hand.extend(
                 batch
@@ -380,6 +489,58 @@ impl<C: Chains> EcStore<C> {
                     .filter_map(|(index, result)| Some((index, result.ok()?))),
             );
         }
+        self.decode(stripe, missing, range, &at_hand)
+    }
+
+    /// Like [`Self::rebuild`], but asks every chain, also the slow ones, and
+    /// takes the first `k` answers.
+    async fn await_enough(
+        &self,
+        name: &StripeName,
+        stripe: &Descriptor,
+        missing: &[usize],
+        range: Range<u32>,
+    ) -> Result<Vec<Bytes>> {
+        let needed = stripe.encoding.data_fragments as usize;
+        let reads = (0..stripe.fragments.len()).map(|index| {
+            let range = range.clone();
+            async move {
+                let bytes = self.fetch(name, stripe, index, range, true).await?;
+                Ok::<_, ThreeFsError>((index, bytes))
+            }
+        });
+        let found = first(needed, reads).await;
+        if found.len() < needed {
+            return Err(unavailable(
+                "too few fragments survive to rebuild the value",
+            ));
+        }
+        let arrived = |index| found.iter().find(|(have, _)| *have == index);
+        let lost: Vec<_> = missing
+            .iter()
+            .copied()
+            .filter(|&i| arrived(i).is_none())
+            .collect();
+        let mut decoded = self.decode(stripe, &lost, range, &found)?.into_iter();
+        let pieces = missing.iter().map(|&index| match arrived(index) {
+            Some((_, bytes)) => bytes.clone(),
+            None => decoded.next().expect("one piece per lost fragment"),
+        });
+        Ok(pieces.collect())
+    }
+
+    /// The `missing` fragments from exactly `k` others.
+    fn decode(
+        &self,
+        stripe: &Descriptor,
+        missing: &[usize],
+        range: Range<u32>,
+        at_hand: &[(usize, Bytes)],
+    ) -> Result<Vec<Bytes>> {
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let code = self.code(stripe.encoding)?;
         let present: Vec<_> = at_hand.iter().map(|(index, _)| *index).collect();
         let sources: Vec<_> = at_hand.iter().map(|(_, bytes)| bytes.as_ref()).collect();
         let mut out = vec![0; range.len() * missing.len()];

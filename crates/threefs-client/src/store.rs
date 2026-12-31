@@ -90,6 +90,18 @@ pub trait FileStore: ChunkStore {
         data: Bytes,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// Write a chunk of a large file from start to end. The chunk must not
+    /// hold more bytes than `data`. An implementation can choose a form that
+    /// takes less space, if it is as durable.
+    fn write_full(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        data: Bytes,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.write(chain, id, 0, data)
+    }
+
     /// Set the exact length, creating the chunk or adding zeros as needed.
     fn resize(
         &self,
@@ -160,6 +172,15 @@ impl<S: FileStore> FileStore for Arc<S> {
         data: Bytes,
     ) -> impl Future<Output = Result<()>> + Send {
         (**self).write(chain, id, offset, data)
+    }
+
+    fn write_full(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        data: Bytes,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).write_full(chain, id, data)
     }
 
     fn resize(

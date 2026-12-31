@@ -112,6 +112,10 @@ pub struct FsConfig {
     /// How long a metadata call is repeated while the service is unreachable.
     /// Must stay below the time for which the service remembers requests.
     pub retry_for: Duration,
+    /// Full chunks from this offset on may be stored as erasure-coded
+    /// stripes, if the storage has a place for them. Everything before it is
+    /// replicated at first, and so are partial writes. None turns it off.
+    pub stripe_from: Option<u64>,
 }
 
 impl Default for FsConfig {
@@ -119,6 +123,7 @@ impl Default for FsConfig {
         Self {
             concurrency: 16,
             retry_for: Duration::from_secs(60),
+            stripe_from: Some(64 << 20),
         }
     }
 }

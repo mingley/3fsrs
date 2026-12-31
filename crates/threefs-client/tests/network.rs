@@ -1,6 +1,7 @@
 //! Clients and chains with a network in between: updates that arrive late or
 //! more than once, and storage servers that fail during the work.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use threefs_client::kvcache::{BlobKey, ReadBlob, WriteBlob};
 use threefs_client::{
     ChainStore, ChunkStore, Coordinators, Decision, Expect, Failed, FileStore, FsClient, FsConfig,
     KvCacheClient, KvCacheConfig, MemoryStore, NetworkStore, OpenOptions, Placement, Spread,
+    StripeLayouts,
 };
 use threefs_core::{
     ChainId, ChainTableId, ChainTableVersion, ChunkId, ChunkVer, ClientId, Gid, NodeId, Result,
@@ -37,18 +39,21 @@ fn lost() -> ThreeFsError {
     ThreeFsError::new(StatusCode::TimedOut, "no reply")
 }
 
-type Update = (ChunkId, Guard, Mutation);
+type Key = (ChainId, ChunkId);
+type Update = (Key, Guard, Mutation);
 
-/// One chain in memory behind a bad network. A call that times out may have
+/// Chains in memory behind a bad network. A call that times out may have
 /// applied, may never apply, or may apply at any later time, even twice.
 struct Late {
     rng: Mutex<Rng>,
     /// Per mille.
     lose: u64,
-    values: Mutex<std::collections::BTreeMap<ChunkId, (u32, Option<Bytes>)>>,
+    values: Mutex<BTreeMap<Key, (u32, Content)>>,
     travelling: Mutex<Vec<Update>>,
     /// Late arrivals that found their guard broken.
     refused: Mutex<usize>,
+    /// No call to this chain gets an answer.
+    dead: Mutex<Option<ChainId>>,
 }
 
 impl Late {
@@ -59,6 +64,7 @@ impl Late {
             values: Mutex::default(),
             travelling: Mutex::default(),
             refused: Mutex::default(),
+            dead: Mutex::default(),
         }
     }
 
@@ -68,25 +74,31 @@ impl Late {
 
     fn apply(&self, (id, guard, op): Update) -> Result<ChunkVer> {
         let mut values = self.values.lock().unwrap();
-        let (version, data) = values.get(&id).cloned().unwrap_or((0, None));
+        let (version, data) = values.get(&id).cloned().unwrap_or((0, Content::Absent));
         assert!(matches!(guard, Guard::Version(_)), "unguarded update");
         if guard != Guard::Version(ChunkVer(version)) {
             return Err(ThreeFsError::new(StatusCode::PreconditionFailed, "guard"));
         }
+        let bytes = || match &data {
+            Content::Data(data) => Ok(data.to_vec()),
+            Content::Absent => Ok(Vec::new()),
+            Content::Sealed(_) => Err(ThreeFsError::new(StatusCode::InvalidArgument, "sealed")),
+        };
         let next = match op {
-            Mutation::Put(data) => Some(data),
-            Mutation::Remove => None,
+            Mutation::Put(data) => Content::Data(data),
+            Mutation::Seal(descriptor) => Content::Sealed(descriptor),
+            Mutation::Remove => Content::Absent,
             Mutation::Write { offset, data: part } => {
-                let mut data = data.unwrap_or_default().to_vec();
+                let mut data = bytes()?;
                 let offset = offset as usize;
                 data.resize(data.len().max(offset + part.len()), 0);
                 data[offset..offset + part.len()].copy_from_slice(&part);
-                Some(data.into())
+                Content::Data(data.into())
             }
             Mutation::Resize(len) => {
-                let mut data = data.unwrap_or_default().to_vec();
+                let mut data = bytes()?;
                 data.resize(len as usize, 0);
-                Some(data.into())
+                Content::Data(data.into())
             }
             other => panic!("unexpected {other:?}"),
         };
@@ -125,20 +137,24 @@ impl Coordinators for Late {
         Err(ThreeFsError::unimplemented("free space of this simulation"))
     }
 
-    async fn read(&self, _: ChainId, _: usize, ranges: &[ReadRange]) -> Result<Vec<Stored>> {
+    async fn read(&self, chain: ChainId, _: usize, ranges: &[ReadRange]) -> Result<Vec<Stored>> {
         tokio::task::yield_now().await;
         self.arrive();
-        if self.dice(1000) < self.lose {
+        if self.dice(1000) < self.lose || *self.dead.lock().unwrap() == Some(chain) {
             return Err(lost());
         }
         let values = self.values.lock().unwrap();
         let find = |range: &ReadRange| {
-            let (version, data) = values.get(&range.id).cloned().unwrap_or((0, None));
-            let content = data.map_or(Content::Absent, |data| {
-                let start = data.len().min(range.offset as usize);
-                let end = data.len().min(start + range.len as usize);
-                Content::Data(data.slice(start..end))
-            });
+            let found = values.get(&(chain, range.id.clone())).cloned();
+            let (version, content) = found.unwrap_or((0, Content::Absent));
+            let content = match content {
+                Content::Data(data) => {
+                    let start = data.len().min(range.offset as usize);
+                    let end = data.len().min(start + range.len as usize);
+                    Content::Data(data.slice(start..end))
+                }
+                other => other,
+            };
             Stored {
                 version: ChunkVer(version),
                 content,
@@ -147,14 +163,20 @@ impl Coordinators for Late {
         Ok(ranges.iter().map(find).collect())
     }
 
-    async fn list(&self, _: ChainId, _: usize, query: &ListQuery) -> Result<ListPage> {
+    async fn list(&self, chain: ChainId, _: usize, query: &ListQuery) -> Result<ListPage> {
         self.arrive();
         let values = self.values.lock().unwrap();
-        let rows = values.iter().filter_map(|(id, (version, data))| {
+        let here = values.iter().filter(|((at, _), _)| *at == chain);
+        let rows = here.filter_map(|((_, id), (version, content))| {
+            let state = match content {
+                Content::Data(data) => EntryState::Live(data.len() as u32),
+                Content::Sealed(descriptor) => EntryState::Sealed(descriptor.clone()),
+                Content::Absent => return None,
+            };
             Some(ListEntry {
                 id: id.clone(),
                 version: ChunkVer(*version),
-                state: EntryState::Live(data.as_ref()?.len() as u32),
+                state,
             })
         });
         assert!(!query.reverse, "not needed here");
@@ -170,7 +192,7 @@ impl Coordinators for Late {
 
     async fn update(
         &self,
-        _: ChainId,
+        chain: ChainId,
         id: &ChunkId,
         guard: Guard,
         op: Mutation,
@@ -181,7 +203,10 @@ impl Coordinators for Late {
             error,
             harmless: false,
         };
-        let update = (id.clone(), guard, op);
+        if *self.dead.lock().unwrap() == Some(chain) {
+            return Err(unknown(lost()));
+        }
+        let update = ((chain, id.clone()), guard, op);
         if self.dice(1000) >= self.lose {
             return self.apply(update).map_err(unknown);
         }
@@ -197,6 +222,15 @@ impl Coordinators for Late {
     }
 }
 
+fn layout() -> threefs_ec::Layout {
+    let encoding = threefs_ec::EncodingArgs {
+        matrix: threefs_ec::MatrixKind::Cauchy,
+        data_fragments: 2,
+        parity_fragments: 1,
+    };
+    threefs_ec::Layout::new(encoding, [11, 12, 13].map(ChainId).to_vec()).unwrap()
+}
+
 async fn get(store: &impl ChunkStore, id: &ChunkId) -> Option<threefs_client::Versioned> {
     let range = ReadRange {
         id: id.clone(),
@@ -207,15 +241,22 @@ async fn get(store: &impl ChunkStore, id: &ChunkId) -> Option<threefs_client::Ve
 }
 
 /// Once a call has returned, no copy of it changes anything, so one caller
-/// sees exactly what it did.
+/// sees exactly what it did. Full chunks go to stripes, also while one chain of
+/// fragments does not answer.
 #[tokio::test(start_paused = true)]
 async fn delayed_copies_of_an_update_never_apply_later() {
-    let mut refused = 0;
+    let (mut refused, mut stripes) = (0, [0, 0]);
     for seed in 0..60 {
+        let layouts = StripeLayouts::default();
+        layouts.set([(CHAIN, Arc::new(layout()))]);
         let store = ChainStore::over(Late::new(seed, 300), Duration::from_secs(600));
+        let store = store.with_stripes(layouts);
         let memory = MemoryStore::default();
         let mut rng = Rng(seed ^ 77);
         for step in 0..200 {
+            if step == 100 && seed % 2 == 0 {
+                *store.backend().dead.lock().unwrap() = Some(ChainId(12));
+            }
             let id = ChunkId::new([b'k', rng.below(3) as u8]);
             let (ours, model) = (get(&store, &id).await, get(&memory, &id).await);
             assert_eq!(
@@ -225,7 +266,18 @@ async fn delayed_copies_of_an_update_never_apply_later() {
             );
             let data = pattern(1 + rng.below(50) as usize, rng.next());
             let len = rng.below(80) as u32;
-            match rng.below(5) {
+            match rng.below(7) {
+                5 | 6 => {
+                    // Longer than whatever may be there.
+                    let data = pattern(140, rng.next());
+                    let write = store.write_full(CHAIN, id.clone(), data.clone());
+                    write.await.unwrap();
+                    let key = (CHAIN, id.clone());
+                    let sealed = store.backend().values.lock().unwrap().get(&key).cloned();
+                    let sealed = matches!(sealed, Some((_, Content::Sealed(_))));
+                    stripes[usize::from(sealed)] += 1;
+                    memory.write(CHAIN, id, 0, data).await.unwrap();
+                }
                 0 => {
                     let write = store.write(CHAIN, id.clone(), len, data.clone());
                     write.await.unwrap();
@@ -261,6 +313,7 @@ async fn delayed_copies_of_an_update_never_apply_later() {
         refused += *store.backend().refused.lock().unwrap();
     }
     assert!(refused > 500, "{refused}");
+    assert!(stripes.iter().all(|&count| count > 300), "{stripes:?}");
 }
 
 /// Each task owns a few bytes of one chunk. None of its completed writes may

@@ -304,6 +304,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
                 &shared.store,
                 &self.combiner,
                 shared.config.concurrency,
+                shared.config.stripe_from,
                 offset,
                 data,
             )

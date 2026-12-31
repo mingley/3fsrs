@@ -164,16 +164,82 @@ What limits these numbers:
   hosts the byte counts carry over, but the speed ratios need a new measurement.
 * `convert` runs in the writer's path to measure the total work. A background
   worker would hide its latency from the writer, not its cost.
-* A lost chain fails at once. A chain that hangs costs its timeout first, since
-  reads are not hedged.
+* A lost chain fails at once here. [Across a network](#large-files-of-the-file-client)
+  the first reads after a loss wait for a time limit.
 * The 4 KiB reads repeat over 160 chunks, which favors the replicas' cache. On a miss
   a replica reads and checks the whole 960 KiB chunk, a fragment only 120 KiB, which
   shows in the higher p99 of the replicated chain.
 
 Direct striping does not suit small or partial writes: a partial write of a stripe
-first turns the chunk back into copies. Whether the file client should choose it, for
-example for large sequential files, is a separate change. A fault test interrupts a
-direct write at every operation and finds the old value or the new one, whole.
+first turns the chunk back into copies. A fault test interrupts a direct write at
+every operation and finds the old value or the new one, whole.
+
+### Large files of the file client
+
+`FsClient` writes a chunk directly as a stripe if all of this holds:
+
+* The write covers the whole chunk, and the chunk starts at 64 MiB or later in its
+  file (`FsConfig::stripe_from`). Small files, and the start of large ones, are
+  replicated until the worker finds them cold.
+* The chunk is new or already a stripe. One that is held as copies stays that way.
+* The chain has a mapping, and every one of its fragment chains serves.
+
+If the fragments are not all durable within 3 s, the chunk is replicated instead, and
+so are the next ones of that chain for 10 s. A write that returned is as durable as
+the code allows: 4+2 survives the loss of two servers like three copies do, 2+1 only
+the loss of one.
+
+`stripe_load` in `threefs-cli` measures it on eight separate processes on one machine
+with four vCPUs, one disk and loopback: a manager, a metadata server and six storage
+servers. Chunks have 512 KiB. Eight files of 64 MiB are written at the same time, in
+steps of 4 MiB, three times in turn. Medians, with ranges in parentheses:
+
+| Per user byte | Three copies | 4+2 stripes |
+|---|---:|---:|
+| Written to disk | 3.06 | 1.69 (1.62–1.83) |
+| Kept on disk | 3.02 | 1.57 |
+| Sent over the network | 3.01 | 1.51 |
+| CPU seconds per GiB, all processes | 6.68 (6.12–6.86) | 6.76 (6.40–6.80) |
+| Write speed, MiB/s | 435 (393–441) | 443 (395–499) |
+
+**The gain is half the traffic and half the space, not speed on this machine.** Here
+the CPU is the limit, and both ways need the same. Where disks or the network between
+servers are the limit, half the bytes should matter, but that was not measured. A
+single client sends 1.5 bytes per user byte itself in place of 1, so one client
+behind a slow link of its own gets slower.
+
+The price is paid by readers, and by whoever changes a finished file. One run,
+p50 / p99 in ms:
+
+| | Three copies | 4+2 stripes |
+|---|---:|---:|
+| Read all files once, MiB/s | 1,835 | 1,288 |
+| The same after one server was lost | 2,407 | 1,412 |
+| Read 4 KiB | 0.29 / 0.82 | 0.50 / 1.14 |
+| Read 512 KiB | 0.80 / 1.48 | 1.15 / 2.19 |
+| Read 512 KiB after one server was lost | 0.71 / 1.08 | 1.52 / 2.97 |
+| First 4 KiB change in a chunk | 5.5 / 9.8 | 12.6 / 24.8 |
+| Second change in the same chunk | 4.7 / 6.5 | 5.3 / 6.7 |
+
+A lost server is noticed by the first read that waits 0.5 s for it. After that, reads
+rebuild its fragments at once, and one read every 10 s looks whether it is back, for
+at most 50 ms. Before this change the file client had no such limit. It kept waiting
+for a lost fragment chain, also for chunks that the worker had converted.
+
+Limits:
+
+* A descriptor takes a whole slot in each replicated target. An unused slot costs one
+  disk block, but a slot that held data before keeps its space. The replicated targets
+  need as many slots as there are chunks, striped or not.
+* Fragments of deleted or replaced stripes go away when the worker runs, not before.
+* Writes through a mount are striped only if one system call covers a whole chunk,
+  because each call has to be durable when it returns.
+
+[A test](../crates/threefs-cli/tests/stripes.rs) kills storage servers under four
+writers, drops other writers in the middle, and runs an impatient worker on the same
+chunks. All data stays correct, only fragments in use remain, and it still reads
+after two more servers are gone. The simulation in `threefs-client/tests/network.rs`
+loses and delays messages at every step.
 
 ## The codec
 

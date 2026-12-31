@@ -26,7 +26,7 @@ pub use kernel::Kernel;
 pub use remote::RemoteChains;
 pub use replicated::ChainSet;
 pub use schedule::{Plan, Ran, Schedule, Scheduled};
-pub use store::{EcStore, Sealed, Value};
+pub use store::{EcStore, Prepared, Sealed, Value};
 pub use stripe::{Descriptor, Layout, Nonce, Placed, StripeName};
 pub use worker::{Config, EcWorker, Group, Report};
 

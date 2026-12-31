@@ -24,6 +24,9 @@ metadata service.
   reply does not repeat its effect.
 - Chunks that erasure coding moved into stripes read normally, also with
   fragments missing. A partial write first turns the chunk back into replicas.
+- In a cluster with an erasure coding mapping, full chunks from 64 MiB on in a file
+  are written as stripes at once. That halves traffic and space, and makes reads
+  slower. [Measurements and conditions](ERASURE_CODING.md#large-files-of-the-file-client).
 - An expired write session is opened again. If another client cut the file
   meanwhile, the length comes from storage.
 - A file dropped without a close is settled at the next lease renewal, at most

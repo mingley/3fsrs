@@ -20,6 +20,7 @@ mod placement;
 mod replicated;
 mod stamp;
 mod store;
+mod stripes;
 
 pub use blobkv::{BlobKvClient, BlobKvConfig};
 pub use cluster::{Cluster, ClusterConfig};
@@ -31,6 +32,7 @@ pub use placement::{MAX_WIDTH, Placement, Spread};
 pub use replicated::{ChainStore, Coordinators, Failed, InProcess, Replicas, ReplicatedStore};
 pub use stamp::{Stamp, WallClock, system_clock};
 pub use store::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Versioned};
+pub use stripes::StripeLayouts;
 
 use threefs_core::{ImplementationState, SubsystemInfo};
 

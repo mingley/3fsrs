@@ -63,10 +63,53 @@ impl<F: Future> Future for Join<F> {
     }
 }
 
+/// Results of the first `count` futures that succeed, or of all that do if
+/// they are fewer. The others are dropped.
+pub async fn first<T, E>(
+    count: usize,
+    futures: impl IntoIterator<Item = impl Future<Output = Result<T, E>>>,
+) -> Vec<T> {
+    let mut running: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut done = Vec::with_capacity(count);
+    std::future::poll_fn(|cx| {
+        running.retain_mut(|future| {
+            if done.len() >= count {
+                return true;
+            }
+            match future.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    done.extend(result.ok());
+                    false
+                }
+                Poll::Pending => true,
+            }
+        });
+        if done.len() >= count || running.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn the_first_successes_are_enough() {
+        let work = |i: usize| async move {
+            if i == 0 {
+                std::future::pending::<()>().await;
+            }
+            if i % 2 == 1 { Err(i) } else { Ok(i) }
+        };
+        assert_eq!(first(2, (0..6).map(work)).await, [2, 4]);
+        assert_eq!(first(3, (1..6).map(work)).await, [2, 4]);
+    }
 
     #[tokio::test]
     async fn outputs_keep_input_order_and_the_limit_holds() {

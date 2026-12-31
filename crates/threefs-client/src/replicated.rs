@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -11,15 +11,17 @@ use threefs_core::{
     ChainId, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags, NodeId, Result,
     StatusCode, ThreeFsError,
 };
-use threefs_ec::{Chains, Change, Descriptor, EcStore, Row, RowState, State};
+use threefs_ec::{Chains, Change, Descriptor, EcStore, Row, RowState, Sealed, State};
 use threefs_net::{TcpMesh, Transport};
 use threefs_proto::services::{ChainSpace, FilesystemStats};
 use threefs_storage::{
     Chain, Content, EntryState, Guard, ListPage, ListQuery, LocalChain, MAX_LIST_ROWS, MAX_VALUE,
     Mutation, ReadRange, RequestId, Versioned as Stored,
 };
+use tokio::time::Instant;
 
 use crate::store::{ChunkStore, Decision, Expect, FileStore, Task, Versioned, join_all};
+use crate::stripes::StripeLayouts;
 
 /// Why an update has no result.
 #[derive(Debug)]
@@ -205,7 +207,10 @@ impl<C: Replicas> Coordinators for InProcess<C> {
 /// Values that erasure coding moved into stripes read like any other, also
 /// with fragments missing. A partial write brings the value back first. The
 /// chains of the fragments must be here as well.
-pub struct ChainStore<B>(EcStore<Group<B>>);
+pub struct ChainStore<B> {
+    values: EcStore<Group<B>>,
+    stripes: StripeLayouts,
+}
 
 /// A [`ChainStore`] over coordinators in this process.
 pub type ReplicatedStore<C> = ChainStore<InProcess<C>>;
@@ -223,6 +228,11 @@ const VERSIONS: usize = 1 << 16;
 const RESTORES: usize = 8;
 /// Stripes of one batch that are read at the same time.
 const STRIPES: usize = 16;
+/// How long to wait for one fragment of a stripe before the others replace it.
+const FRAGMENT: Duration = Duration::from_millis(500);
+/// How long the fragments of a new stripe may take before the value is
+/// replicated instead.
+const PREPARE: Duration = Duration::from_secs(3);
 /// Chains that are asked for their free space at the same time.
 const SPACES: usize = 32;
 
@@ -280,12 +290,24 @@ impl<C: Replicas> ChainStore<InProcess<C>> {
 
 impl<B: Coordinators> ChainStore<B> {
     pub fn over(backend: B, retry_for: Duration) -> Self {
-        Self(EcStore::new(Group {
-            backend,
-            retry_for,
-            turn: AtomicUsize::new(0),
-            versions: Mutex::default(),
-        }))
+        Self {
+            values: EcStore::new(Group {
+                backend,
+                retry_for,
+                turn: AtomicUsize::new(0),
+                versions: Mutex::default(),
+            })
+            .hedged(FRAGMENT),
+            stripes: StripeLayouts::default(),
+        }
+    }
+
+    /// Store full chunks of large files as stripes where `layouts` has a
+    /// place for them. The chains of the fragments must be here as well.
+    #[must_use]
+    pub fn with_stripes(mut self, layouts: StripeLayouts) -> Self {
+        self.stripes = layouts;
+        self
     }
 
     pub fn backend(&self) -> &B {
@@ -293,7 +315,7 @@ impl<B: Coordinators> ChainStore<B> {
     }
 
     fn group(&self) -> &Group<B> {
-        self.0.chains()
+        self.values.chains()
     }
 
     /// An update of whatever is there. Removing nothing fails with `NotFound`.
@@ -314,7 +336,7 @@ impl<B: Coordinators> ChainStore<B> {
             if !matches!(found.content, Content::Sealed(_)) && restores == 0 {
                 return Err(error);
             }
-            self.0.replicate(chain, id).await?;
+            self.values.replicate(chain, id).await?;
             restores += 1;
         }
     }
@@ -343,7 +365,7 @@ impl<B: Coordinators> ChainStore<B> {
                             return Err(ThreeFsError::new(StatusCode::NotFound, "chunk not found"));
                         }
                         (Content::Sealed(_), Mutation::Write { .. } | Mutation::Resize(_)) => {
-                            self.0.replicate(chain, id).await?
+                            self.values.replicate(chain, id).await?
                         }
                         _ => found.version,
                     }
@@ -368,6 +390,33 @@ impl<B: Coordinators> ChainStore<B> {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Try to store a whole value as a stripe. False means that it is not
+    /// there and needs a normal write.
+    async fn stripe(&self, chain: ChainId, id: &ChunkId, data: &Bytes) -> Result<bool> {
+        let Some(layout) = self.stripes.get(chain) else {
+            return Ok(false);
+        };
+        let group = self.group();
+        let found = group.versioned(chain, id, 0, 1).await?;
+        // Someone changes this chunk in place, and may do so again.
+        if matches!(found.content, Content::Data(_)) || data.is_empty() {
+            return Ok(false);
+        }
+        let unique = self.stripes.unique();
+        let prepare = (self.values).prepare(chain, id, found.version, data, &layout, unique);
+        // A chain of fragments has a single replica. Others do not wait for
+        // its return.
+        let Ok(Ok(stripe)) = tokio::time::timeout(PREPARE, prepare).await else {
+            self.stripes.pause(chain);
+            return Ok(false);
+        };
+        // Like any update, the seal applies only to the version it names. If
+        // its outcome stays unknown, this looks whether the key names the
+        // stripe. If not, a normal write settles the matter.
+        let sealed = self.values.seal(chain, id, &stripe).await;
+        Ok(matches!(sealed, Ok(Sealed::Yes)))
     }
 
     /// Decide a guarded update.
@@ -476,7 +525,12 @@ impl<B: Coordinators> Group<B> {
         loop {
             let failed = match self.backend.update(chain, id, guard, op.clone()).await {
                 Ok(version) => {
-                    self.learn(chain, id, version);
+                    // A partial write has to see first that this is a stripe.
+                    if matches!(op, Mutation::Seal(_)) {
+                        self.forget(chain, id);
+                    } else {
+                        self.learn(chain, id, version);
+                    }
                     let result = Ok(version);
                     return Settled { result, doubt };
                 }
@@ -652,7 +706,7 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
                     let range = &ranges[index];
                     striped.push(Box::pin(async move {
                         let ReadRange { id, offset, len } = range;
-                        let value = self.0.read_range(chain, id, *offset, *len).await;
+                        let value = self.values.read_range(chain, id, *offset, *len).await;
                         (index, value)
                     }));
                     None
@@ -715,6 +769,13 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
     async fn write(&self, chain: ChainId, id: ChunkId, offset: u32, data: Bytes) -> Result<()> {
         self.edit(chain, &id, Mutation::Write { offset, data })
             .await
+    }
+
+    async fn write_full(&self, chain: ChainId, id: ChunkId, data: Bytes) -> Result<()> {
+        if self.stripe(chain, &id, &data).await? {
+            return Ok(());
+        }
+        self.write(chain, id, 0, data).await
     }
 
     async fn resize(&self, chain: ChainId, id: ChunkId, len: u32) -> Result<()> {

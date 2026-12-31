@@ -325,20 +325,32 @@ impl FileData {
     }
 
     /// Like [`Self::write`], but shares updates with other writes that go
-    /// through the same `combiner`.
+    /// through the same `combiner`. Full chunks from `stripe_from` on may
+    /// become stripes.
     pub(super) async fn write_combined<S: FileStore + 'static>(
         &self,
         store: &Arc<S>,
         combiner: &Combiner,
         concurrency: usize,
+        stripe_from: Option<u64>,
         offset: u64,
         data: Bytes,
     ) -> Result<()> {
         let send = |chunk, offset, data| -> Task<'_, _> {
             let (chain, id) = (self.chain(chunk), self.id(chunk));
             let store = Arc::clone(store);
+            let size = self.layout.chunk_size;
+            let start = u64::from(chunk) * u64::from(size);
+            let large = stripe_from.is_some_and(|from| start >= from);
             Box::pin(combiner.write(chunk, offset, data, move |offset, data| {
-                Box::pin(async move { store.write(chain, id, offset, data).await })
+                let full = offset == 0 && data.len() == size as usize;
+                Box::pin(async move {
+                    if large && full {
+                        store.write_full(chain, id, data).await
+                    } else {
+                        store.write(chain, id, offset, data).await
+                    }
+                })
             }))
         };
         self.write_with(concurrency, offset, data, send).await

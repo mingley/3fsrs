@@ -12,6 +12,7 @@ use threefs_storage::{ClientConfig, ManagedMembership, StorageClient};
 
 use crate::fs::{ChainTables, RemoteMeta};
 use crate::networked::NetworkStore;
+use crate::stripes::StripeLayouts;
 
 /// How often to look for new chain tables. A file that needs a newer one
 /// asks at once.
@@ -60,7 +61,12 @@ fn install(tables: &ChainTables, routing: &RoutingInfo) {
 }
 
 /// Keep the tables current until the last user is gone.
-async fn follow(managers: Weak<ManagerClient>, tables: ChainTables, mut known: RoutingInfoVersion) {
+async fn follow(
+    managers: Weak<ManagerClient>,
+    tables: ChainTables,
+    stripes: StripeLayouts,
+    mut known: RoutingInfoVersion,
+) {
     let wanted = tables.follower();
     let tables = tables.downgrade();
     loop {
@@ -74,6 +80,7 @@ async fn follow(managers: Weak<ManagerClient>, tables: ChainTables, mut known: R
         // An error only delays news. Whoever waits for it asks again.
         if let Ok(Some(routing)) = managers.routing(known, REFRESH).await {
             install(&tables, &routing);
+            stripes.follow(&routing);
             known = routing.version;
         }
     }
@@ -91,12 +98,19 @@ impl Cluster {
     /// `managers` has to use the certificate in `config` by itself.
     pub async fn with(managers: Arc<ManagerClient>, config: ClusterConfig) -> Result<Self> {
         let tables = ChainTables::default();
+        let stripes = StripeLayouts::default();
         let mut version = RoutingInfoVersion(0);
         if let Some(routing) = managers.routing(version, config.retry_for).await? {
             install(&tables, &routing);
+            stripes.follow(&routing);
             version = routing.version;
         }
-        tokio::spawn(follow(Arc::downgrade(&managers), tables.clone(), version));
+        tokio::spawn(follow(
+            Arc::downgrade(&managers),
+            tables.clone(),
+            stripes.clone(),
+            version,
+        ));
         let routes = Arc::new(ManagedMembership::new(Arc::clone(&managers)));
         let security = config.storage.security.clone();
         let client = Arc::new(StorageClient::new(Arc::clone(&routes), config.storage)?);
@@ -110,7 +124,7 @@ impl Cluster {
             security,
             routes,
             retry_for: config.retry_for,
-            store: Arc::new(store),
+            store: Arc::new(store.with_stripes(stripes)),
             tables,
         })
     }
