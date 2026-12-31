@@ -218,6 +218,11 @@ pub fn run<S: Store>(engine: &str, store: &S, args: &Args) -> Result<(), Error> 
         (Phase::StageCommit, "stage_commit"),
         (Phase::Read, reads),
     ] {
+        if phase == Phase::Read {
+            // Direct writes leave the page cache cold and buffered ones leave
+            // it warm. Read every key once so that both engines start equal.
+            run_phase(store, args, &mut versions, Phase::Check)?;
+        }
         let (samples, seconds) = run_phase(store, args, &mut versions, phase)?;
         report(engine, name, args, samples, seconds);
     }

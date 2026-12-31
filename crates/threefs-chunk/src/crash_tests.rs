@@ -273,3 +273,39 @@ fn live_extents_preclude_partial_wal_header_repair() {
         assert_eq!(fs::read(&wal).unwrap(), header[..n]);
     }
 }
+
+#[test]
+fn a_failed_batch_keeps_its_slots_from_concurrent_writers() {
+    const WRITERS: u8 = 8;
+    let scratch = Scratch::new("batch");
+    let db = open(&scratch.0);
+    db.writer.lock().unwrap().fail_next_sync();
+    let start = std::sync::Barrier::new(usize::from(WRITERS));
+    // Later rounds would reuse any slot that the failed batch released.
+    std::thread::scope(|scope| {
+        for n in 0..WRITERS {
+            let (db, start) = (&db, &start);
+            scope.spawn(move || {
+                start.wait();
+                for version in 1..=20 {
+                    let result = db.put(ChunkId::new([n]), ChunkVer(version), &[n; 64]);
+                    assert!(result.is_err(), "no log write can succeed");
+                }
+            });
+        }
+    });
+    let held = db.used_slots();
+    assert!((1..=usize::from(WRITERS)).contains(&held));
+    drop(db);
+    // Replay finds the complete, unacknowledged batch with intact data.
+    let db = open(&scratch.0);
+    assert_eq!(db.used_slots(), held);
+    let mut found = 0;
+    for n in 0..WRITERS {
+        if let Ok(chunk) = db.get(&ChunkId::new([n])) {
+            assert_eq!(chunk.read().unwrap(), [n; 64]);
+            found += 1;
+        }
+    }
+    assert_eq!(found, held);
+}

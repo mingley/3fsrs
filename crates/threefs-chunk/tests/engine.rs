@@ -366,3 +366,60 @@ fn competing_writers_cannot_both_publish_the_same_version() {
     let engine = dir.open(1);
     assert_eq!(engine.get(&id(1)).unwrap().read().unwrap(), winner);
 }
+
+#[test]
+fn parallel_writers_share_syncs_and_every_acknowledged_write_survives_reopen() {
+    const THREADS: usize = 12;
+    const ROUNDS: u32 = 24;
+    let dir = Store::new();
+    let engine = dir.open(4);
+    // Fill the first group so that writers start above it. Opening holes in
+    // it lets compaction move their chunks down while they keep writing.
+    let filler = |n: usize| id(1000 + n);
+    for n in 0..CHUNKS_PER_GROUP {
+        engine.put(filler(n), ChunkVer(1), &[7]).unwrap();
+    }
+    let start = Barrier::new(THREADS);
+    thread::scope(|scope| {
+        for t in 0..THREADS {
+            let (engine, start) = (&engine, &start);
+            scope.spawn(move || {
+                start.wait();
+                for version in 1..=ROUNDS {
+                    let data = pattern(t, version);
+                    if version % 3 == 0 {
+                        engine.stage(id(t), ChunkVer(version), &data).unwrap();
+                        // Pending data must stay invisible to ordinary reads.
+                        let old = engine.get(&id(t)).unwrap();
+                        assert_eq!(old.meta().version, ChunkVer(version - 1));
+                        engine.commit(&id(t), ChunkVer(version)).unwrap();
+                    } else {
+                        engine.put(id(t), ChunkVer(version), &data).unwrap();
+                    }
+                    // A returned write is immediately visible to its caller.
+                    let chunk = engine.get(&id(t)).unwrap();
+                    assert_eq!(chunk.meta().version, ChunkVer(version));
+                    assert_eq!(chunk.read().unwrap(), data);
+                }
+            });
+        }
+        // Relocation and truncation must respect in-flight allocations.
+        scope.spawn(|| {
+            for n in 0..CHUNKS_PER_GROUP {
+                engine.remove(&filler(n)).unwrap();
+                if n % 8 == 0 {
+                    engine.compact_once().unwrap();
+                }
+            }
+        });
+    });
+    assert_eq!(engine.used_slots(), THREADS);
+    drop(engine);
+    let engine = dir.open(4);
+    assert_eq!(engine.used_slots(), THREADS);
+    for t in 0..THREADS {
+        let chunk = engine.get(&id(t)).unwrap();
+        assert_eq!(chunk.meta().version, ChunkVer(ROUNDS));
+        assert_eq!(chunk.read().unwrap(), pattern(t, ROUNDS));
+    }
+}

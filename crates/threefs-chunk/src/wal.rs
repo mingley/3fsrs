@@ -1,4 +1,7 @@
-//! One durable record per metadata transaction, replayed under the engine lock.
+//! One record per metadata transaction. Concurrent transactions share a write
+//! and a sync. A torn batch recovers as a prefix of its records, none of which
+//! were acknowledged. The file is never extended ahead of its records, so the
+//! filesystem's ordering of data before a new length keeps lost suffixes short.
 //! All integers are little endian. The file header binds the slot geometry.
 //! Each record carries its own byte offset and two CRC32Cs. The fixed header's
 //! CRC protects the key length, operation and body CRC, so a damaged length
@@ -73,12 +76,12 @@ impl Record {
             ));
         }
 
-        out.clear();
+        let start = out.len();
         out.reserve(RECORD_HEADER + id.len() + META_LEN);
         out.extend_from_slice(&offset.to_le_bytes());
         out.push(op);
         out.extend_from_slice(&(id.len() as u16).to_le_bytes());
-        out.resize(RECORD_HEADER, 0);
+        out.resize(start + RECORD_HEADER, 0);
         out.extend_from_slice(id);
         if let Some(meta) = meta {
             out.extend_from_slice(&meta.version.get().to_le_bytes());
@@ -87,6 +90,7 @@ impl Record {
             out.extend_from_slice(&meta.len.to_le_bytes());
             out.extend_from_slice(&meta.checksum.to_le_bytes());
         }
+        let out = &mut out[start..];
         let body_crc = crc32c(&out[RECORD_HEADER..]);
         out[11..15].copy_from_slice(&body_crc.to_le_bytes());
         let header_crc = crc32c(&out[..15]);
@@ -249,9 +253,17 @@ impl Wal {
         Ok(())
     }
 
-    pub(crate) fn append(&mut self, record: &Record) -> Result<()> {
+    /// Append every record in order, then sync once. An error leaves the
+    /// outcome of the entire batch unknown until the log is replayed.
+    pub(crate) fn append<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<()> {
         self.ensure_healthy()?;
-        record.encode(self.offset, &mut self.frame)?;
+        self.frame.clear();
+        for record in records {
+            record.encode(self.offset + self.frame.len() as u64, &mut self.frame)?;
+        }
         self.poisoned = true;
         #[cfg(not(test))]
         self.file.write_all(&self.frame)?;
@@ -269,7 +281,7 @@ impl Wal {
                 "injected metadata sync failure",
             ));
         }
-        self.file.sync_all()?;
+        self.file.sync_data()?;
         self.offset += self.frame.len() as u64;
         self.poisoned = false;
         Ok(())
@@ -350,7 +362,7 @@ mod tests {
         let (mut wal, _) = dir.open().unwrap();
         let mut boundaries = vec![FILE_HEADER];
         for record in &records {
-            wal.append(record).unwrap();
+            wal.append([record]).unwrap();
             boundaries.push(wal.offset as usize);
         }
         drop(wal);
@@ -367,7 +379,7 @@ mod tests {
                 &complete[..boundaries[committed]],
                 "cut={cut}"
             );
-            wal.append(&sentinel).unwrap();
+            wal.append([&sentinel]).unwrap();
             drop(wal);
             seen.push(sentinel.clone());
             assert_eq!(dir.open().unwrap().1, seen, "cut={cut}");
@@ -375,11 +387,45 @@ mod tests {
     }
 
     #[test]
+    fn a_torn_batch_recovers_its_longest_complete_prefix() {
+        let log = LogDir::new();
+        let batch = [
+            Record::Stage(sample()),
+            Record::Commit(sample().id),
+            Record::Remove(sample().id),
+        ];
+        let (mut wal, _) = log.open().unwrap();
+        let mut ends = vec![FILE_HEADER];
+        for n in 1..=batch.len() {
+            // Find each record boundary from a separate log.
+            let probe = LogDir::new();
+            let (mut wal, _) = probe.open().unwrap();
+            wal.append(&batch[..n]).unwrap();
+            ends.push(fs::metadata(probe.path()).unwrap().len() as usize);
+        }
+        wal.append(&batch).unwrap();
+        drop(wal);
+        let bytes = fs::read(log.path()).unwrap();
+        assert_eq!(bytes.len(), ends[batch.len()]);
+        for cut in FILE_HEADER..=bytes.len() {
+            fs::write(log.path(), &bytes[..cut]).unwrap();
+            let (mut wal, replayed) = log.open().unwrap();
+            let complete = ends.iter().filter(|&&end| end <= cut).count() - 1;
+            assert_eq!(replayed, batch[..complete], "cut at {cut}");
+            if complete < batch.len() {
+                wal.append(&batch[complete..]).unwrap();
+            }
+            drop(wal);
+            assert_eq!(fs::read(log.path()).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn corrupted_headers_lengths_and_bodies_are_never_trimmed() {
         let dir = LogDir::new();
         let (mut wal, _) = dir.open().unwrap();
-        wal.append(&Record::Put(sample())).unwrap();
-        wal.append(&Record::Remove(sample().id)).unwrap();
+        wal.append([&Record::Put(sample())]).unwrap();
+        wal.append([&Record::Remove(sample().id)]).unwrap();
         drop(wal);
         let path = dir.path();
         let original = fs::read(&path).unwrap();
@@ -411,7 +457,7 @@ mod tests {
         dir.open()
             .unwrap()
             .0
-            .append(&Record::Put(sample()))
+            .append([&Record::Put(sample())])
             .unwrap();
         let bytes = fs::read(dir.path()).unwrap();
         for (slot_size, groups) in [(8192, 4), (4096, 2)] {
@@ -438,13 +484,13 @@ mod tests {
             } else {
                 wal.fail_next_sync();
             }
-            assert!(wal.append(&record).is_err());
+            assert!(wal.append([&record]).is_err());
             assert_eq!(
                 wal.ensure_healthy().unwrap_err().code(),
                 StatusCode::Unavailable
             );
             assert_eq!(
-                wal.append(&record).unwrap_err().code(),
+                wal.append([&record]).unwrap_err().code(),
                 StatusCode::Unavailable
             );
             drop(wal);
@@ -464,13 +510,13 @@ mod tests {
         let (mut wal, _) = dir.open().unwrap();
         for len in [0, u16::MAX as usize + 1] {
             let err = wal
-                .append(&Record::Commit(ChunkId::new(vec![0; len])))
+                .append([&Record::Commit(ChunkId::new(vec![0; len]))])
                 .unwrap_err();
             assert_eq!(err.code(), StatusCode::InvalidArgument);
             wal.ensure_healthy().unwrap();
         }
         let largest = Record::Remove(ChunkId::new(vec![0x42; u16::MAX as usize]));
-        wal.append(&largest).unwrap();
+        wal.append([&largest]).unwrap();
         drop(wal);
         assert_eq!(dir.open().unwrap().1, [largest]);
     }

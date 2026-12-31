@@ -2,8 +2,11 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use rustix::buffer::spare_capacity;
 use rustix::io::Errno;
@@ -12,22 +15,56 @@ use threefs_core::{Result, ThreeFsError, crc32c};
 use crate::allocator::Lease;
 use crate::{ChunkMeta, corrupt, invalid};
 
-// An overlapping fork/exec may temporarily inherit a duplicate descriptor.
-// Release the advisory lock at the last local pin instead of waiting for
-// another process to close its inherited descriptor at exec.
+// Every positioned read pins its open file description by updating a shared
+// reference count in the kernel. Threads reading through one descriptor
+// contend for that cache line, so spread them over independent descriptions.
 #[derive(Debug)]
-pub(crate) struct ExtentFile(pub(crate) File);
+pub(crate) struct ExtentFile {
+    // Holds the advisory lock and performs all writes.
+    writer: File,
+    readers: Box<[File]>,
+}
+
+impl ExtentFile {
+    /// Take ownership of the locked `writer`, opened from `path`.
+    pub(crate) fn new(writer: File, path: &Path) -> io::Result<Self> {
+        let count = thread::available_parallelism().map_or(1, usize::from) * 2;
+        let expected = writer.metadata()?;
+        let readers = (0..count.clamp(2, 64))
+            .map(|_| {
+                let file = File::open(path)?;
+                let actual = file.metadata()?;
+                if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+                    return Err(io::Error::other("extent file replaced while opening"));
+                }
+                Ok(file)
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { writer, readers })
+    }
+
+    fn reader(&self) -> &File {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static THREAD: usize = NEXT.fetch_add(1, Ordering::Relaxed));
+        // Destructors of other thread-locals may still read during exit.
+        let thread = THREAD.try_with(|&n| n).unwrap_or(0);
+        &self.readers[thread % self.readers.len()]
+    }
+}
 
 impl std::ops::Deref for ExtentFile {
     type Target = File;
     fn deref(&self) -> &File {
-        &self.0
+        &self.writer
     }
 }
 
 impl Drop for ExtentFile {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        // An overlapping fork/exec may temporarily inherit a duplicate
+        // descriptor. Release the advisory lock at the last local pin instead
+        // of waiting for another process to close it at exec.
+        let _ = self.writer.unlock();
     }
 }
 
@@ -35,6 +72,8 @@ impl Drop for ExtentFile {
 /// if a reader keeps this handle after the chunk is replaced.
 #[derive(Debug)]
 pub struct Chunk {
+    /// Written by this engine rather than recovered from the log.
+    pub(crate) written: bool,
     pub(crate) meta: ChunkMeta,
     pub(crate) offset: u64,
     pub(crate) _lease: Lease,
@@ -64,6 +103,7 @@ impl Chunk {
         }
         let result = self
             .file
+            .reader()
             .read_exact_at(out, self.offset)
             .map_err(read_error)
             .and_then(|()| self.verify(out));
@@ -81,7 +121,7 @@ impl Chunk {
         // capacity avoids writing zeros over the same memory first.
         while data.len() < len {
             let offset = self.offset + data.len() as u64;
-            match rustix::io::pread(&self.file.0, spare_capacity(&mut data), offset) {
+            match rustix::io::pread(self.file.reader(), spare_capacity(&mut data), offset) {
                 Ok(0) => return Err(read_error(ErrorKind::UnexpectedEof.into())),
                 Ok(_) | Err(Errno::INTR) => {}
                 Err(error) => return Err(read_error(error.into())),
