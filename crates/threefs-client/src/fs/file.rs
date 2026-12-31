@@ -14,6 +14,7 @@ use threefs_proto::services::{
 };
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
+use super::combine::Combiner;
 use super::{FileData, FsClient, call};
 use crate::codec::invalid;
 use crate::store::FileStore;
@@ -94,6 +95,7 @@ pub struct File<M: MetaService + Send, S: FileStore> {
     access: Access,
     session: Option<u128>,
     data: FileData,
+    combiner: Combiner,
     state: Mutex<State>,
     /// Writes share it. Whatever depends on the end of the file excludes them.
     writes: RwLock<()>,
@@ -127,7 +129,7 @@ fn now() -> i64 {
     elapsed.map_or(0, |elapsed| elapsed.as_micros() as i64)
 }
 
-impl<M: MetaService + Send, S: FileStore> File<M, S> {
+impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
     pub(super) fn new(
         fs: FsClient<M, S>,
         user: UserInfo,
@@ -148,6 +150,7 @@ impl<M: MetaService + Send, S: FileStore> File<M, S> {
             access,
             session,
             data,
+            combiner: Combiner::default(),
             state: Mutex::new(State {
                 inode,
                 pending: Pending::default(),
@@ -239,7 +242,8 @@ impl<M: MetaService + Send, S: FileStore> File<M, S> {
     }
 
     /// Write all bytes. They are durable when this returns. The length is
-    /// published by the next sync or close.
+    /// published by the next sync or close. Writes that wait for the same
+    /// chunk go out as one update where their ranges touch.
     pub async fn write_at(&self, offset: u64, data: Bytes) -> Result<()> {
         let _shared = self.writes.read().await;
         self.check(Access::Write)?;
@@ -268,7 +272,13 @@ impl<M: MetaService + Send, S: FileStore> File<M, S> {
         };
         let shared = &self.fs.0;
         self.data
-            .write(&shared.store, shared.config.concurrency, offset, data)
+            .write_combined(
+                &shared.store,
+                &self.combiner,
+                shared.config.concurrency,
+                offset,
+                data,
+            )
             .await?;
         attempt.done = true;
         self.state().pending.merge(Pending {

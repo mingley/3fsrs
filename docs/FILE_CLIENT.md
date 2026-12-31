@@ -86,3 +86,23 @@ Not implemented: mounting without root, extended attributes, `fallocate`,
 reference, and USRBIO. Locks work within one mount. `df` fails on replicated
 chains, because they do not report free space. A file that is open for reading
 only loses its data five minutes after its last name is gone.
+
+## Speed
+
+`cargo run --release -p threefs-client --example client_load -- DIR` measures
+the clients on four durable chains of three replicas, all on one machine and in
+one process. It shows what the client itself costs and where changes help. It is
+not a comparison with DeepSeek's client, and says nothing about a real network.
+
+Storage replaces a whole chunk (512 KiB by default) for every update, so 64
+writers of neighbouring 4 KiB blocks used to wait for one another. Waiting
+writes of one open file now go out as one update where their ranges touch. A
+write that finds no other in progress is sent at once. On a 4 vCPU cloud
+machine, one run of 2 seconds each:
+
+| 64 tasks, consecutive 4 KiB overwrites | Writes/s | p50 | p99 |
+| --- | ---: | ---: | ---: |
+| One update per write | 332 | 179 ms | 345 ms |
+| Combined | 8,091 | 8 ms | 14 ms |
+
+Scattered small overwrites gain nothing from this: each still rewrites its chunk.

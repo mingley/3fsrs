@@ -5,6 +5,7 @@
 //! Another client therefore sees all data once the writer has synced or
 //! closed the file. It may see it earlier.
 
+mod combine;
 mod data;
 mod file;
 mod remote;
@@ -153,7 +154,7 @@ impl OpenOptions {
 
 struct Shared<M, S> {
     meta: M,
-    store: S,
+    store: Arc<S>,
     tables: ChainTables,
     config: FsConfig,
     client: ClientId,
@@ -189,7 +190,7 @@ where
 async fn maintain<M, S>(shared: Weak<Shared<M, S>>, mut pause: Duration)
 where
     M: MetaService + Send,
-    S: FileStore,
+    S: FileStore + 'static,
 {
     loop {
         tokio::time::sleep(pause).await;
@@ -204,13 +205,13 @@ where
     }
 }
 
-impl<M: MetaService + Send, S: FileStore> FsClient<M, S> {
+impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
     /// A client without background work. The caller has to run
     /// [`Self::maintain`] while files are open for writing.
     pub fn new(meta: M, store: S, tables: ChainTables, config: FsConfig) -> Self {
         Self(Arc::new(Shared {
             meta,
-            store,
+            store: Arc::new(store),
             tables,
             config,
             client: ClientId(random()),

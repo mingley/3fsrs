@@ -509,6 +509,125 @@ fn concurrent_writes_and_syncs_lose_nothing() {
     }
 }
 
+/// Let the next file update apply, but keep its reply until notified.
+fn hold(store: &Flaky) -> Arc<Notify> {
+    let reply = Arc::new(Notify::new());
+    *store.0.hold.lock().unwrap() = Some(reply.clone());
+    reply
+}
+
+async fn held(store: &Flaky) {
+    while store.0.hold.lock().unwrap().is_some() {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn settle() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[test]
+fn waiting_writes_of_a_chunk_go_out_together() {
+    run(async {
+        let cluster = Cluster::new(1).await;
+        let store = &cluster.data;
+        let fs = cluster.client();
+        let file = fs.open(&root(), at("f"), RW.create(0o600)).await;
+        let file = Arc::new(file.unwrap());
+        let write = |offset: u64, data: Bytes| {
+            let file = file.clone();
+            tokio::spawn(async move { file.write_at(offset, data).await })
+        };
+        let data = pattern(900, 1);
+        let before = store.0.updates.load(Ordering::Relaxed);
+        let first = hold(store);
+        let mut writes = vec![write(0, data.slice(..100))];
+        held(store).await;
+        for part in 1..9 {
+            writes.push(write(
+                part * 100,
+                data.slice(part as usize * 100..).slice(..100),
+            ));
+        }
+        settle().await;
+        // One leaves the line, and nothing of it may be written.
+        writes.remove(5).abort();
+        settle().await;
+        let second = hold(store);
+        first.notify_one();
+        held(store).await;
+        // The one that started the shared update leaves while it runs.
+        writes.remove(1).abort();
+        settle().await;
+        second.notify_one();
+        for write in writes {
+            write.await.unwrap().unwrap();
+        }
+        assert_eq!(store.0.updates.load(Ordering::Relaxed) - before, 3);
+        let mut expected = data.to_vec();
+        expected[500..600].fill(0);
+        file.sync().await.unwrap();
+        assert_eq!(contents(&fs, "f").await, expected);
+        file.truncate(0).await.unwrap();
+        file.close().await.unwrap();
+        assert_eq!(contents(&fs, "f").await, Bytes::new());
+    });
+}
+
+/// Every task owns some bytes of each chunk. It rewrites them, gives up at
+/// random, and repeats what failed. No write of its neighbours may bring back
+/// older bytes.
+#[test]
+fn combined_writes_never_bring_back_old_bytes() {
+    const TASKS: u64 = 12;
+    const PART: u64 = 50;
+    for seed in 0..40 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let fs = cluster.client();
+            let file = fs.open(&root(), at("f"), RW.create(0o600)).await;
+            let file = Arc::new(file.unwrap());
+            cluster.data.0.fail.store(100, Ordering::Relaxed);
+            let mut tasks = Vec::new();
+            for task in 0..TASKS {
+                let file = file.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut rng = Rng(seed * 100 + task);
+                    let mut last = Bytes::new();
+                    for round in 0..15 {
+                        last = pattern(PART as usize, task * 100 + round);
+                        loop {
+                            let patience = rng.below(60);
+                            let give_up = async {
+                                for _ in 0..patience {
+                                    tokio::task::yield_now().await;
+                                }
+                            };
+                            tokio::select! {
+                                biased;
+                                Ok(()) = file.write_at(task * PART, last.clone()) => break,
+                                () = give_up => {}
+                            }
+                        }
+                        let now = file.read_at(task * PART, PART as usize).await.unwrap();
+                        assert_eq!(now, last, "seed {seed} task {task} round {round}");
+                    }
+                    last
+                }));
+            }
+            let mut expected = Vec::new();
+            for task in tasks {
+                expected.extend_from_slice(&task.await.unwrap());
+            }
+            cluster.data.heal();
+            file.close().await.unwrap();
+            assert_eq!(contents(&fs, "f").await, expected, "seed {seed}");
+        });
+    }
+}
+
 /// The service must not take the end of a write for current if another client
 /// cut the file in the meantime.
 #[test]

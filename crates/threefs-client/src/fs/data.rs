@@ -18,6 +18,7 @@ use threefs_proto::services::{
 };
 use threefs_storage::{MAX_VALUE, ReadRange};
 
+use super::combine::Combiner;
 use crate::codec::{corrupt, invalid};
 use crate::store::{Fetch, FileStore, Task, fetch, join_all};
 
@@ -221,16 +222,47 @@ impl FileData {
         offset: u64,
         data: Bytes,
     ) -> Result<()> {
-        let pieces = self.split(offset, data.len())?;
-        let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            tasks.push(Box::pin(store.write(
-                self.chain(piece.chunk),
-                self.id(piece.chunk),
-                piece.offset,
-                data.slice(piece.start..piece.start + piece.len),
-            )));
-        }
+        let send = |chunk, offset, data| -> Task<'_, _> {
+            Box::pin(store.write(self.chain(chunk), self.id(chunk), offset, data))
+        };
+        self.write_with(concurrency, offset, data, send).await
+    }
+
+    /// Like [`Self::write`], but shares updates with other writes that go
+    /// through the same `combiner`.
+    pub(super) async fn write_combined<S: FileStore + 'static>(
+        &self,
+        store: &Arc<S>,
+        combiner: &Combiner,
+        concurrency: usize,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<()> {
+        let send = |chunk, offset, data| -> Task<'_, _> {
+            let (chain, id) = (self.chain(chunk), self.id(chunk));
+            let store = Arc::clone(store);
+            Box::pin(combiner.write(chunk, offset, data, move |offset, data| {
+                Box::pin(async move { store.write(chain, id, offset, data).await })
+            }))
+        };
+        self.write_with(concurrency, offset, data, send).await
+    }
+
+    async fn write_with<'a>(
+        &self,
+        concurrency: usize,
+        offset: u64,
+        data: Bytes,
+        send: impl Fn(u32, u32, Bytes) -> Task<'a, Result<()>>,
+    ) -> Result<()> {
+        let tasks = self
+            .split(offset, data.len())?
+            .into_iter()
+            .map(|piece| {
+                let part = data.slice(piece.start..piece.start + piece.len);
+                send(piece.chunk, piece.offset, part)
+            })
+            .collect();
         join_all(concurrency, tasks).await.into_iter().collect()
     }
 
