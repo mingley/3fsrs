@@ -851,7 +851,16 @@ impl Replica {
 
     fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
         value::check(&image)?;
-        if let Some(staged) = self.engine.pending(id) {
+        let staged = self.engine.pending(id);
+        if let Some(staged) = &staged
+            && !install
+            && staged.meta().version.get().checked_add(1) == Some(image.version.get())
+        {
+            // The head writes the next version only once this one is decided.
+            // It got our commit, but a crash here undid it after we compared
+            // with the head and before the answer arrived there.
+            self.commit(id, staged.meta().version)?;
+        } else if let Some(staged) = staged {
             // A late forward can arrive after resync's clean preflight.
             // Even a byte-identical install must not bypass reverse commit
             // order and leave a dirty middle without a head intent.
@@ -1293,6 +1302,30 @@ mod tests {
         run(&r, Request::Install(image(5, b"five")))?;
         assert!(run(&r, Request::Install(image(4, b"four"))).is_err());
         assert_eq!(r.engine.used_slots(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_next_version_proves_that_a_staged_one_was_decided() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(false);
+        run(&r, Request::Stage(image(1, b"one")))?;
+        let refused = [
+            Request::Stage(image(3, b"three")),
+            Request::Install(image(2, b"two")),
+        ];
+        for op in refused {
+            let error = run(&r, op).unwrap_err();
+            assert_eq!(error.code(), StatusCode::TransactionConflict);
+        }
+        run(&r, Request::Stage(image(2, b"two")))?;
+        assert_eq!(
+            run(&r, Request::Inspect)?,
+            Reply::View(View {
+                committed: Some(image(1, b"one")),
+                pending: Some(image(2, b"two")),
+            })
+        );
         Ok(())
     }
 

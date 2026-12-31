@@ -325,9 +325,11 @@ private RPCs assume trusted peers. Between networked servers, only a
 A crash can thus leave an acknowledged write pending at the head or the middle
 while others hold it as committed. Nothing is lost, since every replica still
 has the image. A returning server compares its pending writes with the head, and
-the head finishes its own. `LocalChain` commits what the tail has published
-before it checks the remaining intents. Three commits stay durable at once or
-are written before anyone relies on them:
+the head finishes its own. If the middle still holds one when the next version
+of the key arrives, it commits that first, because the head writes a version
+only after it has committed the one before. `LocalChain` commits what the tail
+has published before it checks the remaining intents. Three commits stay
+durable at once or are written before anyone relies on them:
 
 - The last serving replica stages too while a returning one catches up behind
   it. Its commit makes the write visible, so it is not deferred once that
