@@ -18,6 +18,10 @@ pub struct RoutingInfo {
     pub chains: BTreeMap<ChainId, Chain>,
     pub tables: BTreeMap<ChainTableId, ChainTable>,
     pub mappings: BTreeMap<CrEcMappingId, CrEcMappingInfo>,
+    /// Last versions of deleted chains. A new chain with the same ID goes on
+    /// from there, because disks and clients may still know the old one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: BTreeMap<ChainId, ChainVersion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +254,8 @@ pub enum Command {
     EnableTarget(TargetId),
     /// Forget a target that belongs to no chain.
     RemoveTarget(TargetId),
-    /// Delete a chain that no version of any table uses, and release its targets.
+    /// Delete a chain that no version of any table uses. All of its targets
+    /// must be offline.
     RemoveChain(ChainId),
     /// Give up on the last serving replica of a lost chain and restore
     /// service from another, or from a rolled back disk. Writes that only the
@@ -685,14 +690,14 @@ impl RoutingInfo {
                 let chain = self.chains.remove(&id).ok_or_else(missing)?;
                 for target in chain.targets {
                     let target = self.targets.get_mut(&target).ok_or_else(missing)?;
-                    target.chain = None;
-                    if target.local == Local::Offline {
-                        target.public = Public::Offline;
-                    } else {
-                        target.local = Local::Online;
-                        target.public = Public::Waiting;
+                    // As in `set_chain`, it may still serve otherwise.
+                    if target.local != Local::Offline {
+                        return Err(invalid("every target of the chain must be offline"));
                     }
+                    target.chain = None;
+                    target.public = Public::Offline;
                 }
+                self.retired.insert(id, chain.version);
             }
             Command::AdoptStale { chain, target } => {
                 let members = &self.chains.get(&chain).ok_or_else(missing)?.targets;
@@ -777,6 +782,10 @@ impl RoutingInfo {
         if targets.is_empty() || members.len() != targets.len() {
             return Err(invalid("empty chain or duplicate targets"));
         }
+        let first = match self.retired.remove(&id) {
+            Some(last) => last.0.checked_add(1).ok_or_else(exhausted)?,
+            None => 1,
+        };
         let old = self.chains.get(&id);
         if let Some(chain) = old {
             for target in chain.targets.iter().filter(|t| !members.contains(t)) {
@@ -806,7 +815,7 @@ impl RoutingInfo {
         self.chains.insert(
             id,
             Chain {
-                version: old.map_or(ChainVersion(1), |chain| chain.version),
+                version: old.map_or(ChainVersion(first), |chain| chain.version),
                 preferred: targets.clone(),
                 targets,
             },
@@ -864,7 +873,8 @@ impl RoutingInfo {
         }
         let mut assigned = BTreeSet::new();
         for (id, chain) in &self.chains {
-            if chain.version.0 == 0
+            if self.retired.contains_key(id)
+                || chain.version.0 == 0
                 || u64::from(chain.version.0) > self.version.0
                 || !permutation(&chain.targets, &chain.preferred)
             {
@@ -1360,9 +1370,16 @@ mod tests {
             targets: vec![C],
         };
         r.apply(other.clone())?;
+        // It might still serve under the lease of its node.
+        assert!(r.apply(RemoveChain(ChainId(2))).is_err());
+        r.apply(Timeout(NodeId(3)))?;
+        let last = r.chains[&ChainId(2)].version;
         r.apply(RemoveChain(ChainId(2)))?;
         assert_eq!(r.targets[&C].chain, None);
+        r.apply(Register(NodeId(3)))?;
         r.apply(other)?;
+        assert!(r.chains[&ChainId(2)].version > last);
+        assert!(r.retired.is_empty());
         for chain in [CHAIN, ChainId(2)] {
             r.apply(SetTable {
                 id: ChainTableId(1),

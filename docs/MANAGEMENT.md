@@ -50,7 +50,8 @@ snapshots. The cost is that we have to test it as hard as its users would.
   could otherwise answer reads from the old epoch.
 - **Chain tables.** Files record the table version that placed them, so the
   routing table keeps every version, and a table cannot be deleted. A chain can
-  be deleted only if no version of any table names it.
+  be deleted only if no version of any table names it and all its targets are
+  offline. A later chain with its ID continues its version numbers.
 - **Commands.** The client attaches the routing version it expects, so a retry
   cannot apply a command twice. After an unknown outcome it reports
   `TimedOut` instead of guessing.
