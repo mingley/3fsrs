@@ -2,7 +2,8 @@
 """Interrupt only this test's local threefs processes and verify restart.
 
 Run after cargo build --locked --release -p threefs-cli. Requires a Unix host.
-The observed WAL growth is a trigger, not an exact durability boundary.
+The observed WAL record is a trigger, not an exact durability boundary. Records
+overwrite zeros reserved earlier, so the file size does not show them.
 """
 
 from __future__ import annotations
@@ -34,7 +35,13 @@ def check(store: pathlib.Path) -> None:
 
     def interrupt(node: int, seq: int, data: bytes) -> bool:
         wal = store / str(node) / "metadata.wal"
-        previous = wal.stat().st_size
+        end = len(wal.read_bytes().rstrip(b"\0"))
+
+        def appended() -> bool:
+            with wal.open("rb") as log:
+                log.seek(end)
+                return any(log.read(4096))
+
         # Supply a regular file so the parent can watch the log immediately.
         with tempfile.TemporaryFile() as source:
             source.write(data)
@@ -44,11 +51,11 @@ def check(store: pathlib.Path) -> None:
             ) as child:
                 try:
                     deadline = time.monotonic() + 15
-                    while wal.stat().st_size == previous and child.poll() is None:
+                    while not appended() and child.poll() is None:
                         if time.monotonic() >= deadline:
-                            raise TimeoutError(f"no log growth on node {node}")
+                            raise TimeoutError(f"no log record on node {node}")
                         time.sleep(0.00005)
-                    if wal.stat().st_size <= previous:
+                    if not appended():
                         raise RuntimeError(f"writer stopped before node {node} appended")
                 finally:
                     if child.poll() is None:
