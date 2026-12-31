@@ -616,6 +616,45 @@ message! {
     PruneSessions { client: ClientId, sessions: Vec<SessionRef> }
 }
 message! { SessionRef { inode: InodeId, session: u128 } }
+message! {
+    /// Begin to copy a file into `layout`, which can be a template. Ends any
+    /// earlier attempt. Fails with `LockHeld` while someone has the file
+    /// open for writing.
+    StartMigration { caller: Caller, inode: InodeId, layout: Layout }
+}
+message! {
+    /// The client copies the contents of `inode` to the same offsets of a file
+    /// with the layout `target`, and then commits.
+    Migration { inode: Inode, target: Layout }
+}
+tags! {
+    /// `Check` fails once the migration is over. Data written more than the
+    /// removal delay after the end could stay behind, so a client has to check
+    /// more often than that. `Commit` puts the copy into effect.
+    MigrationStep { Check = 0, Commit = 1, Cancel = 2 }
+}
+message! {
+    /// `version` is that of the target layout. Any new write session ends the
+    /// migration, and later steps then fail with `VersionMismatch`.
+    StepMigration { caller: Caller, inode: InodeId, version: u16, step: MigrationStep }
+}
+message! {
+    /// Stored with every file that was ever moved. `version` is the highest
+    /// that any layout of the file had, so that none comes twice. `target` is
+    /// where a copy is being made.
+    MoveState { version: u16, target: Option<Layout> }
+}
+
+impl MoveState {
+    pub fn encode(&self) -> Result<Bytes> {
+        wire::encode(SCHEMA, self)
+    }
+
+    pub fn decode(bytes: &Bytes) -> Result<Self> {
+        wire::decode(SCHEMA, bytes)
+    }
+}
+
 message! { StatFilesystem { caller: Caller } }
 message! { FilesystemStats { capacity_bytes: u64, free_bytes: u64 } }
 message! { MetaDone {} }
@@ -640,6 +679,8 @@ service!(MetaService, Meta {
     keep_alive = 17: KeepAlive -> Lease,
     prune_sessions = 18: PruneSessions -> MetaDone,
     stat_filesystem = 19: StatFilesystem -> FilesystemStats,
+    start_migration = 20: StartMigration -> Migration,
+    step_migration = 21: StepMigration -> Inode,
 });
 
 #[cfg(test)]

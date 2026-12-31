@@ -56,7 +56,9 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
             | LockDirectory::METHOD_ID
             | KeepAlive::METHOD_ID
             | PruneSessions::METHOD_ID
-            | StatFilesystem::METHOD_ID => USERS,
+            | StatFilesystem::METHOD_ID
+            | StartMigration::METHOD_ID
+            | StepMigration::METHOD_ID => USERS,
             ShipLog::METHOD_ID
             | RenewLease::METHOD_ID
             | InstallSnapshot::METHOD_ID
@@ -146,7 +148,7 @@ mod tests {
             }
             methods
         };
-        let files: Vec<u16> = (1..=19).collect();
+        let files: Vec<u16> = (1..=21).collect();
         let chunks = vec![12, 20, 21, 22, 23, 24, 25, 26, 27, 29];
         let mut chunks_and_times = [&chunks[..], &[28]].concat();
         chunks_and_times.sort_unstable();

@@ -3,8 +3,9 @@
 use threefs_proto::services::{
     AbsolutePath, CloseFile, CreateFile, DirectoryPage, FilesystemStats, InodeBatch, KeepAlive,
     Lease, ListDirectory, LockDirectory, MAX_PAGE, MakeDirectory, MakeLink, MakeSpecial,
-    MakeSymlink, MetaDone, MetaService, OpenFile, OpenedFile, PruneSessions, RealPath, RemoveEntry,
-    RenameEntry, SetAttributes, StatFilesystem, StatInodes, StatPath, SyncFile,
+    MakeSymlink, MetaDone, MetaService, Migration, OpenFile, OpenedFile, PruneSessions, RealPath,
+    RemoveEntry, RenameEntry, SetAttributes, StartMigration, StatFilesystem, StatInodes, StatPath,
+    StepMigration, SyncFile,
 };
 
 use super::resolve::find;
@@ -110,6 +111,16 @@ impl<K: TransactionalKv, S: FileStorage> MetaService for MetaStore<K, S> {
 
     async fn prune_sessions(&self, request: PruneSessions) -> Result<MetaDone> {
         transact!(self, write, |txn| self.prune_in(&mut txn, &request)).map(|()| MetaDone {})
+    }
+
+    async fn start_migration(&self, request: StartMigration) -> Result<Migration> {
+        transact!(self, write, |txn| self
+            .start_migration_in(&mut txn, &request))
+    }
+
+    async fn step_migration(&self, request: StepMigration) -> Result<Inode> {
+        transact!(self, write, |txn| self
+            .step_migration_in(&mut txn, &request))
     }
 
     async fn stat_filesystem(&self, _request: StatFilesystem) -> Result<FilesystemStats> {

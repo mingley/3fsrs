@@ -17,6 +17,7 @@ use threefs_proto::services::{
 };
 
 use super::file::{Session, has_writer};
+use super::migrate::copy_of;
 use super::namespace::{detach, drop_directory};
 use super::*;
 
@@ -137,15 +138,20 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         loop {
             let page = self.page(&begin, &end).await?;
             let mut removals = JoinSet::new();
-            for (key, _) in &page {
+            for (key, retired) in &page {
                 let id = keys::parse_garbage(key)?;
                 if removals.len() == REMOVALS {
                     done.add(finished(removals.join_next().await));
                 }
-                let (store, key) = (self.clone(), key.clone());
+                let (store, key, retired) = (self.clone(), key.clone(), retired.clone());
                 removals.spawn(async move {
                     let mut done = Collected::default();
-                    if let Err(error) = store.remove_inode(id, &key, &mut done).await {
+                    let removed = if retired.is_empty() {
+                        store.remove_inode(id, &key, &mut done).await
+                    } else {
+                        store.remove_retired(&retired, &key).await
+                    };
+                    if let Err(error) = removed {
                         done.fail(error);
                     }
                     done
@@ -164,10 +170,21 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         }
     }
 
+    /// Even while the file is open. A reader that finds nothing in the old place
+    /// looks for the new one.
+    async fn remove_retired(&self, inode: &Bytes, key: &Bytes) -> Result<()> {
+        self.0.storage.remove(&Inode::decode(inode)?).await?;
+        transact!(self, write, |txn| async { txn.clear(key) })
+    }
+
     async fn remove_inode(&self, id: InodeId, key: &Bytes, done: &mut Collected) -> Result<()> {
-        let (inode, in_use) = transact!(self, read, |txn| async {
+        let (inode, copy, in_use) = transact!(self, read, |txn| async {
             let inode = load(&mut txn, id).await?;
-            Ok((inode, has_writer(&mut txn, id, None).await?))
+            let copy = match &inode {
+                Some(inode) if inode.kind() == EntryKind::File => copy_of(&mut txn, inode).await?,
+                _ => None,
+            };
+            Ok((inode, copy, has_writer(&mut txn, id, None).await?))
         })?;
         match inode {
             Some(inode) if inode.kind() == EntryKind::Directory => {
@@ -182,10 +199,14 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
                         return Ok(());
                     }
                     self.0.storage.remove(&inode).await?;
+                    if let Some(copy) = copy {
+                        self.0.storage.remove(&copy).await?;
+                    }
                 }
                 // Nothing can open or link an inode without links any more.
                 transact!(self, write, |txn| async {
                     txn.clear(&keys::inode(id))?;
+                    txn.clear(&keys::migration(id))?;
                     txn.clear(key)
                 })?;
                 done.inodes += 1;

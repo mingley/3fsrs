@@ -829,6 +829,67 @@ async fn removed_files_live_while_a_reader_reports_them() {
 }
 
 #[tokio::test]
+async fn a_migration_ends_once_and_never_reuses_a_version() {
+    let f = fixture().await;
+    let file = f.touch("/f").await.id;
+    let start = async |user: Caller| {
+        let layout = Layout::template(TABLE, 4096, 2);
+        let request = StartMigration {
+            caller: user,
+            inode: file,
+            layout,
+        };
+        let started = f.store.start_migration(request).await;
+        started.map(|started| started.target.version)
+    };
+    let step = async |version, step| {
+        let request = StepMigration {
+            caller: root(),
+            inode: file,
+            version,
+            step,
+        };
+        let inode = f.store.step_migration(request).await?;
+        Ok(inode.file().unwrap().layout.version)
+    };
+    let stranger = Caller {
+        uid: Uid(77),
+        ..root()
+    };
+    fails(start(stranger).await, StatusCode::PermissionDenied);
+    assert_eq!(start(root()).await.unwrap(), 1);
+    assert_eq!(step(1, MigrationStep::Check).await.unwrap(), 0);
+    // A second client takes over from the first.
+    assert_eq!(start(root()).await.unwrap(), 2);
+    for late in [MigrationStep::Check, MigrationStep::Commit] {
+        fails(step(1, late).await, StatusCode::VersionMismatch);
+    }
+    assert_eq!(step(1, MigrationStep::Cancel).await.unwrap(), 0);
+    for _ in 0..2 {
+        assert_eq!(step(2, MigrationStep::Commit).await.unwrap(), 2);
+    }
+    let late = step(2, MigrationStep::Cancel).await;
+    fails(late, StatusCode::VersionMismatch);
+
+    // A new session ends the next one, and is in the way of another.
+    assert_eq!(start(root()).await.unwrap(), 3);
+    let open = opening(&root(), "/f", Some(1));
+    f.store.open_file(open).await.unwrap();
+    let late = step(3, MigrationStep::Commit).await;
+    fails(late, StatusCode::VersionMismatch);
+    fails(start(root()).await, StatusCode::LockHeld);
+    f.store.close_file(closing(file, 1, None)).await.unwrap();
+    assert_eq!(start(root()).await.unwrap(), 4);
+
+    f.remove("/f", RemoveKind::File).await.unwrap();
+    let late = step(4, MigrationStep::Commit).await;
+    fails(late, StatusCode::NotFound);
+    f.clock.sleep(400);
+    f.collect().await;
+    assert_eq!(f.keys().await, 0);
+}
+
+#[tokio::test]
 async fn recursive_removal_leaves_nothing_behind() {
     let f = fixture().await;
     f.mkdir("/keep").await;

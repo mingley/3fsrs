@@ -17,6 +17,7 @@ const LEASE: u8 = b'C';
 const ENTRY: u8 = b'D';
 const GARBAGE: u8 = b'G';
 const INODE: u8 = b'I';
+const MIGRATION: u8 = b'M';
 const REQUEST: u8 = b'Q';
 const SESSION: u8 = b'S';
 const TIMES: u8 = b'T';
@@ -35,6 +36,10 @@ fn with_id(tag: u8, id: InodeId, more: &[u8]) -> Vec<u8> {
 
 pub(super) fn inode(id: InodeId) -> Vec<u8> {
     with_id(INODE, id, &[])
+}
+
+pub(super) fn migration(file: InodeId) -> Vec<u8> {
+    with_id(MIGRATION, file, &[])
 }
 
 /// Time of the latest change to a directory's entries.
@@ -103,6 +108,14 @@ pub(super) fn garbage(id: InodeId, due: i64) -> Vec<u8> {
     key
 }
 
+/// Contents that a file left behind when it moved. The value is the inode as it
+/// was. A version makes these keys longer than those of `garbage`.
+pub(super) fn retired(id: InodeId, due: i64, version: u16) -> Vec<u8> {
+    let mut key = garbage(id, due);
+    key.extend_from_slice(&version.to_be_bytes());
+    key
+}
+
 /// The end of the range of garbage due before this time.
 pub(super) fn garbage_until(slot: u8, due: i64) -> Vec<u8> {
     let mut key = all_garbage(slot);
@@ -115,7 +128,7 @@ pub(super) fn all_garbage(slot: u8) -> Vec<u8> {
 }
 
 pub(super) fn parse_garbage(key: &[u8]) -> Result<InodeId> {
-    let id = key.get(10..).and_then(|id| id.try_into().ok());
+    let id = key.get(10..18).and_then(|id| id.try_into().ok());
     id.map(|id| InodeId(u64::from_be_bytes(id)))
         .ok_or_else(|| error(StatusCode::Internal, "malformed key"))
 }

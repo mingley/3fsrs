@@ -56,6 +56,28 @@ primary for a whole delay loses this protection, and so does everyone with
 DeepSeek's service keeps these reports in a separate one, the meta cache
 directory. Here the server that needs them has them.
 
+## Moving a file to another layout
+
+`threefs fs migrate` and `FsClient::migrate` copy a file to another chain table,
+chunk size or stripe. The file stays readable. Chunk keys contain a layout
+version, so the copy and the original never meet, and the commit exchanges the
+two in one transaction. Holes stay holes.
+
+- A file that is open for writing is refused. Whoever opens it for writing later
+  goes first: the open drops the copy, and the migration fails. DeepSeek's
+  service refuses such an open instead, so a crashed migration there blocks
+  writers until someone repairs it.
+- What is left over, copy or original, is removed after the removal delay. A
+  client that still reads from the old place then looks up the new one. Until
+  then it can miss what others write to the file after the move, unless it opens
+  the file again.
+- A copy whose client crashed takes up space until the file is next opened for
+  writing, moved or deleted.
+- A client whose write session expired, and whose file moved before it wrote
+  again, gets an error from the next sync or close.
+
+One client copies one file. There is no service that moves many files.
+
 ## Replication
 
 One replica is the primary. It runs every transaction, and sends its log to the
@@ -289,5 +311,4 @@ real network changes the numbers.
   `threefs meta serve` has no storage, so the data stays there, and lengths that
   must come from storage fail with `Unavailable`.
 - The server trusts the identity in each request.
-- Blob directories, layout migration and the meta cache directory are not
-  implemented.
+- Blob directories and the meta cache directory are not implemented.

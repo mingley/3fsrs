@@ -307,6 +307,11 @@ fn outlive_a_storage_server(certified: bool) {
         run(&["fs", "read", "g"], b""),
         [&data[..], b"tail"].concat()
     );
+    run(&["fs", "migrate", "g", "1", "5000", "1"], b"");
+    assert_eq!(
+        run(&["fs", "read", "g"], b""),
+        [&data[..], b"tail"].concat()
+    );
     run(&["fs", "truncate", "g", "40000"], b"");
     assert_eq!(run(&["fs", "read", "g"], b""), data[..40_000]);
     assert_eq!(run(&["kvcache", "get", "t", "k"], b""), b"cached");

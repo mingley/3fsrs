@@ -176,6 +176,11 @@ impl FileData {
         })
     }
 
+    /// Differs once the file has moved to another layout.
+    pub(super) fn version(&self) -> u16 {
+        self.layout.version
+    }
+
     fn chain(&self, chunk: u32) -> ChainId {
         self.chains[self.layout.slot(chunk) as usize]
     }

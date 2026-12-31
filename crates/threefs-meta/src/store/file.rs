@@ -146,7 +146,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         if request.directory {
             return Err(error(StatusCode::NotDirectory, "is not a directory"));
         }
-        self.open_existing(txn, &opening, &user, inode)
+        self.open_existing(txn, &opening, &user, inode).await
     }
 
     pub(super) async fn create_in(
@@ -184,11 +184,12 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             if retry {
                 // Created with all rights, whatever the mode says.
                 if let Some(session) = request.session {
+                    self.end_migration(txn, &inode).await?;
                     put_session(txn, inode.id, session, caller.client, self.now())?;
                 }
                 return Ok(opened(inode, true, false));
             }
-            return self.open_existing(txn, &opening, &user, inode);
+            return self.open_existing(txn, &opening, &user, inode).await;
         }
         if place.directory {
             return Err(error(
@@ -212,7 +213,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         Ok(opened(inode, true, false))
     }
 
-    fn open_existing(
+    async fn open_existing(
         &self,
         txn: &mut K::Transaction,
         opening: &Opening<'_>,
@@ -226,6 +227,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             if inode.acl.iflags & IMMUTABLE != 0 {
                 return Err(denied("the file is immutable"));
             }
+            self.end_migration(txn, &inode).await?;
             let now = self.now();
             put_session(txn, inode.id, session, opening.caller.client, now)?;
             // Writes bypass this service, so the open has to take away the

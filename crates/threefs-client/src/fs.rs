@@ -8,6 +8,7 @@
 mod combine;
 mod data;
 mod file;
+mod migrate;
 mod remote;
 mod storage;
 

@@ -4,9 +4,9 @@ use std::io::{Read, Write};
 
 use bytes::Bytes;
 use threefs_client::{FileStore, FsClient, FsConfig, OpenOptions};
-use threefs_core::{Gid, Result, Uid, UserInfo};
+use threefs_core::{ChainTableId, Gid, Result, Uid, UserInfo};
 use threefs_proto::services::{
-    Access, EntryKind, Inode, InodeData, MetaService, PathAt, RemoveKind, RenameKind,
+    Access, EntryKind, Inode, InodeData, Layout, MetaService, PathAt, RemoveKind, RenameKind,
 };
 
 use crate::local::{self, Place, invalid};
@@ -23,12 +23,14 @@ Usage: threefs fs ls DIR PATH
        threefs fs ln DIR TARGET PATH
        threefs fs rm DIR PATH
        threefs fs rmtree DIR PATH
+       threefs fs migrate DIR PATH TABLE CHUNK_SIZE STRIPE_SIZE
        threefs fs df DIR
        threefs fs gc DIR
 
 Work on files as root. Mkdir also creates missing parents. Write replaces the
 file. Ln makes a symbolic link. Rm removes a file or an empty directory, rmtree
-everything below a path. Gc frees the data of removed files, five minutes after
+everything below a path. Migrate copies a file to the chains of TABLE in chunks
+of CHUNK_SIZE bytes, while others can go on reading it. Gc frees the data of removed files, five minutes after
 their removal at the earliest. Only a local cluster needs it.";
 
 /// Bytes moved by one read or write call.
@@ -46,6 +48,7 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             _,
             _
         ] | ["truncate" | "mv" | "ln", _, _, _]
+            | ["migrate", _, _, _, _, _]
             | ["df" | "gc", _]
     );
     if !known {
@@ -139,6 +142,16 @@ where
         ["truncate", _, path, length] => {
             let length = length.parse().map_err(|_| invalid("invalid LENGTH"))?;
             fs.truncate(&user, at(path), length).await?;
+        }
+        ["migrate", _, path, table, chunk, stripe] => {
+            let number = |text: &str, name: &str| {
+                let bad = |_| invalid(format!("invalid {name}"));
+                text.parse::<u32>().map_err(bad)
+            };
+            let table = ChainTableId(number(table, "TABLE")?);
+            let (chunk, stripe) = (number(chunk, "CHUNK_SIZE")?, number(stripe, "STRIPE_SIZE")?);
+            let layout = Layout::template(table, chunk, stripe);
+            fs.migrate(&user, at(path), layout).await?;
         }
         ["mv", _, from, to] => {
             fs.rename(&user, at(from), at(to), RenameKind::Replace)

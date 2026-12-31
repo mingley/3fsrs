@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use threefs_core::{InodeId, Result, StatusCode, ThreeFsError, UserInfo};
@@ -96,7 +96,8 @@ pub struct File<M: MetaService + Send, S: FileStore> {
     user: UserInfo,
     access: Access,
     session: Option<u128>,
-    data: FileData,
+    /// Replaced only while reading, after the file moved to another layout.
+    data: Mutex<Arc<FileData>>,
     combiner: Combiner,
     state: Mutex<State>,
     /// Writes share it. Whatever depends on the end of the file excludes them.
@@ -152,7 +153,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             user,
             access,
             session,
-            data,
+            data: Mutex::new(Arc::new(data)),
             combiner: Combiner::default(),
             state: Mutex::new(State {
                 inode,
@@ -167,6 +168,22 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("file lock")
+    }
+
+    fn data(&self) -> Arc<FileData> {
+        Arc::clone(&self.data.lock().expect("data lock"))
+    }
+
+    /// Fails if writes of this session went to a place that the file has left.
+    /// That takes a session that expired before.
+    fn check_place(&self, inode: &Inode) -> Result<()> {
+        if inode.file()?.layout.version == self.data().version() {
+            return Ok(());
+        }
+        Err(ThreeFsError::new(
+            StatusCode::VersionMismatch,
+            "the file moved after its write session expired, and later writes are lost",
+        ))
     }
 
     fn check(&self, access: Access) -> Result<()> {
@@ -220,7 +237,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
 
     async fn stored_length(&self) -> Result<u64> {
         let shared = &self.fs.0;
-        self.data
+        self.data()
             .stored_length(&shared.store, shared.config.concurrency)
             .await
     }
@@ -230,18 +247,31 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
         self.check(Access::Read)?;
         let shared = &self.fs.0;
         let limit = shared.config.concurrency;
-        let known = self.state().known_length();
-        let read = |length| self.data.read(&shared.store, limit, offset, len, length);
-        let outcome = read(known).await?;
-        if !outcome.sparse {
-            return Ok(outcome.data);
+        loop {
+            let data = self.data();
+            let known = self.state().known_length();
+            let read = |length| data.read(&shared.store, limit, offset, len, length);
+            let outcome = read(known).await?;
+            if !outcome.sparse {
+                return Ok(outcome.data);
+            }
+            // A hole, the end of the file, or a place that the file has left.
+            // Only the current attributes tell.
+            let current = self.length().await?;
+            let inode = self.state().inode.clone();
+            if inode.file()?.layout.version != data.version() {
+                if self.session.is_some() {
+                    self.check_place(&inode)?;
+                }
+                let moved = FileData::resolve(&inode, &shared.tables).await?;
+                *self.data.lock().expect("data lock") = Arc::new(moved);
+                continue;
+            }
+            if current == known {
+                return Ok(outcome.data);
+            }
+            return Ok(read(current).await?.data);
         }
-        // Either a hole or the end of the file. Only the current length tells.
-        let current = self.length().await?;
-        if current == known {
-            return Ok(outcome.data);
-        }
-        Ok(read(current).await?.data)
     }
 
     /// Write all bytes. They are durable when this returns. The length is
@@ -274,7 +304,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             done: false,
         };
         let shared = &self.fs.0;
-        self.data
+        self.data()
             .write_combined(
                 &shared.store,
                 &self.combiner,
@@ -306,7 +336,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             done: false,
         };
         let shared = &self.fs.0;
-        self.data
+        self.data()
             .truncate(&shared.store, shared.config.concurrency, length)
             .await?;
         let truncated = VersionedLength {
@@ -394,13 +424,15 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             modified: Some(modified),
             lazy,
         };
-        match call!(self.fs, sync_file, request.clone()) {
+        let inode = match call!(self.fs, sync_file, request.clone()) {
             Err(error) if error.code() == StatusCode::NotFound => {
                 self.renew().await?;
-                call!(self.fs, sync_file, request)
+                call!(self.fs, sync_file, request)?
             }
-            result => result,
-        }
+            result => result?,
+        };
+        self.check_place(&inode)?;
+        Ok(inode)
     }
 
     /// Open an expired session again. Fails if the file is gone.
@@ -413,7 +445,8 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             directory: false,
             session: self.session,
         };
-        call!(self.fs, open_file, request).map(|_| ())
+        let opened = call!(self.fs, open_file, request)?;
+        self.check_place(&opened.inode)
     }
 
     /// Publish everything and end the session. After an error, this can be
@@ -444,6 +477,9 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
                 }
                 result => result?,
             };
+            if modified.is_some() {
+                self.check_place(&inode)?;
+            }
             self.confirm(inode)?;
         }
         self.state().closed = true;

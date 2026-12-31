@@ -190,4 +190,6 @@ forward! {
     keep_alive: KeepAlive -> Lease,
     prune_sessions: PruneSessions -> MetaDone,
     stat_filesystem: StatFilesystem -> FilesystemStats,
+    start_migration: StartMigration -> Migration,
+    step_migration: StepMigration -> Inode,
 }

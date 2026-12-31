@@ -30,6 +30,7 @@ mod attributes;
 mod collect;
 mod file;
 mod keys;
+mod migrate;
 mod namespace;
 mod rename;
 mod resolve;

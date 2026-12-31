@@ -11,7 +11,8 @@ use support::{Flaky, Rng, chains, pattern, run};
 use threefs_client::fs::{ChainTables, RemoteMeta, StoredFiles};
 use threefs_client::{File, FsClient, FsConfig, OpenOptions};
 use threefs_core::{
-    ChainTableId, ChainTableVersion, Gid, NodeId, Result, StatusCode, ThreeFsError, Uid, UserInfo,
+    ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, Result, StatusCode, ThreeFsError, Uid,
+    UserInfo,
 };
 use threefs_meta::{
     FixedChains, MetaServer, MetaStore, PartitionedKv, StoreOptions, SystemClock, WallClock,
@@ -102,6 +103,8 @@ forward! {
     keep_alive: KeepAlive -> Lease,
     prune_sessions: PruneSessions -> MetaDone,
     stat_filesystem: StatFilesystem -> FilesystemStats,
+    start_migration: StartMigration -> Migration,
+    step_migration: StepMigration -> Inode,
 }
 
 type Fs = FsClient<Meta, Flaky>;
@@ -422,6 +425,88 @@ fn an_open_file_outlives_its_name() {
         drop(second);
         fs.maintain().await.unwrap();
         cluster.later(HOUR);
+        cluster.meta.store.collect().await.unwrap();
+        assert_eq!(cluster.data.live(), 0);
+    });
+}
+
+#[test]
+fn a_file_moves_to_another_layout_while_it_is_read() {
+    run(async {
+        let cluster = Cluster::new(3).await;
+        let (fs, other) = (cluster.client(), cluster.client());
+        let file = fs.open(&root(), at("f"), RW.create(0o600)).await.unwrap();
+        // A hole in the middle, and an odd end.
+        file.write_at(0, pattern(3500, 1)).await.unwrap();
+        file.write_at(20_000, pattern(777, 2)).await.unwrap();
+        file.truncate(30_001).await.unwrap();
+        file.close().await.unwrap();
+        drop(file);
+        let whole = contents(&fs, "f").await;
+        let old_chunks = cluster.data.live();
+        let read = OpenOptions::new(Access::Read);
+        let reader = other.open(&root(), at("f"), read).await.unwrap();
+
+        for (chunk, stripe) in [(700, 5), (4096, 1), (CHUNK, 2)] {
+            let layout = Layout::template(ChainTableId(1), chunk, stripe);
+            let moved = fs.migrate(&root(), at("f"), layout).await.unwrap();
+            let file = moved.file().unwrap();
+            assert_eq!((file.layout.chunk_size, file.length), (chunk, 30_001));
+            assert!(cluster.data.live() > old_chunks, "nothing goes at once");
+            assert_eq!(contents(&fs, "f").await, whole);
+            cluster.later(HOUR);
+            cluster.meta.store.collect().await.unwrap();
+            // Opened before the first move, and only its present chunks exist.
+            assert_eq!(reader.read_at(0, 40_000).await.unwrap(), whole);
+        }
+        assert!(cluster.data.live() <= old_chunks, "holes stay holes");
+
+        // A writer goes first. The copy in its way disappears.
+        let start = StartMigration {
+            caller: Caller {
+                uid: Uid(0),
+                gid: Gid(0),
+                groups: vec![],
+                client: ClientId(5),
+                request: 1,
+            },
+            inode: reader.inode().id,
+            layout: Layout::template(ChainTableId(1), 512, 1),
+        };
+        let started = cluster.meta.store.start_migration(start).await.unwrap();
+        let mut copy = started.inode.clone();
+        copy.file_mut().unwrap().layout = started.target;
+        let before = cluster.data.live();
+        threefs_client::fs::FileData::new(&copy, &cluster.tables)
+            .unwrap()
+            .write(&cluster.data, 4, 0, pattern(2000, 9))
+            .await
+            .unwrap();
+        assert_eq!(cluster.data.live(), before + 4);
+        let writer = fs.open(&root(), at("f"), RW).await.unwrap();
+        let layout = Layout::template(ChainTableId(1), 512, 1);
+        let refused = other.migrate(&root(), at("f"), layout.clone()).await;
+        assert_eq!(code(refused), StatusCode::LockHeld);
+        cluster.later(600_000_000);
+        cluster.meta.store.collect().await.unwrap();
+        assert_eq!(cluster.data.live(), before);
+
+        // This writer falls silent, and the file moves without its last write.
+        writer.write_at(0, pattern(10, 3)).await.unwrap();
+        writer.sync().await.unwrap();
+        cluster.later(HOUR);
+        cluster.meta.store.collect().await.unwrap();
+        other.migrate(&root(), at("f"), layout).await.unwrap();
+        assert_eq!(contents(&fs, "f").await[..10], pattern(10, 3));
+        writer.write_at(0, pattern(10, 4)).await.unwrap();
+        assert_eq!(code(writer.close().await), StatusCode::VersionMismatch);
+        assert_eq!(contents(&fs, "f").await[..10], pattern(10, 3));
+        drop(writer);
+        fs.maintain().await.unwrap();
+
+        fs.remove(&root(), at("f"), RemoveKind::File).await.unwrap();
+        cluster.later(HOUR);
+        cluster.meta.store.collect().await.unwrap();
         cluster.meta.store.collect().await.unwrap();
         assert_eq!(cluster.data.live(), 0);
     });
