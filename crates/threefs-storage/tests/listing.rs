@@ -14,7 +14,7 @@ use cluster::*;
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, TargetId};
 use threefs_proto::services::{
     ChainEpoch, ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkRow, ChunkSummary,
-    ChunkVersion, ChunksListed, ListChunks, QueryChunk, ReadVersions,
+    ChunkVersion, ChunksListed, ListChunks, QueryChunk, ReadVersions, WriteChunk,
 };
 use threefs_storage::{MAX_LIST_ROWS, format_target};
 
@@ -317,9 +317,11 @@ async fn listings_during_a_catch_up_miss_no_acknowledged_write() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let during = Arc::new(AtomicUsize::new(0));
     let finished = Arc::new(AtomicUsize::new(0));
+    let pool = Arc::new(Pool::default());
     let mut tasks = tokio::task::JoinSet::new();
     for lane in 0..3 {
         let (manager, stop) = (Arc::clone(&c.manager), Arc::clone(&stop));
+        let pool = Arc::clone(&pool);
         let acknowledged = Arc::clone(&acknowledged);
         tasks.spawn(async move {
             let mut key = lane;
@@ -335,8 +337,16 @@ async fn listings_during_a_catch_up_miss_no_acknowledged_write() -> Result<()> {
                         version: route.version,
                     };
                     let head = route.serving().next().unwrap().client;
-                    match write(head, at, &name, next.into(), "b").await {
-                        Ok(version) => break assert_eq!(version, next),
+                    let request = WriteChunk {
+                        at,
+                        chunk: ChunkId::new(name.as_str()),
+                        tag: tag(1, next.into()),
+                        flags: 0,
+                        offset: 0,
+                        data: "b".into(),
+                    };
+                    match pool.call(head, &request).await {
+                        Ok(reply) => break assert_eq!(reply.version.get(), next),
                         Err(_) => tokio::task::yield_now().await,
                     }
                 }
@@ -346,6 +356,7 @@ async fn listings_during_a_catch_up_miss_no_acknowledged_write() -> Result<()> {
     }
     for lane in 0..4_usize {
         let (manager, stop) = (Arc::clone(&c.manager), Arc::clone(&stop));
+        let pool = Arc::clone(&pool);
         let acknowledged = Arc::clone(&acknowledged);
         let (during, finished) = (Arc::clone(&during), Arc::clone(&finished));
         tasks.spawn(async move {
@@ -366,7 +377,7 @@ async fn listings_during_a_catch_up_miss_no_acknowledged_write() -> Result<()> {
                     };
                     let members: Vec<_> = route.serving().collect();
                     let member = members[(lane / 2 + seen.len()) % members.len()];
-                    let page = match call(member.client, &request).await {
+                    let page = match pool.call(member.client, &request).await {
                         Ok(page) => page,
                         Err(error) => {
                             let known = [StatusCode::Unavailable, StatusCode::VersionMismatch];

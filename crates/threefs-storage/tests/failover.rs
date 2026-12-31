@@ -18,7 +18,7 @@ use bytes::Bytes;
 use cluster::*;
 use threefs_core::{ChunkId, Result, StatusCode, TargetId};
 use threefs_mgmtd::Command;
-use threefs_proto::services::{ChainEpoch, WriteChunk};
+use threefs_proto::services::{ChainEpoch, ChunkRange, ReadChunks, WriteChunk};
 use threefs_storage::{ChainRoute, StorageServer};
 
 const KEYS: usize = 3;
@@ -106,6 +106,7 @@ fn the_checker_rejects_stale_reads_lost_writes_and_duplicates() {
 type Read = (usize, usize, Option<String>);
 
 struct Shared {
+    pool: Pool,
     manager: Arc<Manager>,
     tick: AtomicUsize,
     stop: AtomicBool,
@@ -172,7 +173,7 @@ async fn writer(shared: Arc<Shared>, client: u128, mut rng: Rng) {
                 data: Bytes::from(value.clone()),
             };
             if let Some(head) = head {
-                match call(head, &request).await {
+                match shared.pool.call(head, &request).await {
                     Ok(reply) => break reply.version.get() as usize,
                     Err(error) => assert!(expected(error.code()), "write failed: {error}"),
                 }
@@ -196,9 +197,18 @@ async fn reader(shared: Arc<Shared>, mut rng: Rng) {
         let route = shared.route(&mut rng);
         let member = &route.members[rng.below(route.members.len())];
         let start = shared.tick();
-        let name = String::from_utf8(vec![key as u8]).unwrap();
-        match read(member.client, at(&route), &name).await {
-            Ok(value) => {
+        let request = ReadChunks {
+            at: at(&route),
+            ranges: vec![ChunkRange {
+                chunk: ChunkId::new([key as u8]),
+                offset: 0,
+                len: 2048,
+            }],
+        };
+        match shared.pool.call(member.client, &request).await {
+            Ok(mut reply) => {
+                let value = reply.values.pop().expect("one value");
+                let value = value.map(|data| String::from_utf8(data.to_vec()).unwrap());
                 let end = shared.tick();
                 shared.reads.lock().unwrap()[key].push((start, end, value));
             }
@@ -214,6 +224,7 @@ async fn run(seed: u64) -> Result<()> {
     let mut c = Cluster::new(&format!("random{seed}"), 3).await?;
     let mut rng = Rng(seed);
     let shared = Arc::new(Shared {
+        pool: Pool::default(),
         manager: Arc::clone(&c.manager),
         tick: AtomicUsize::new(0),
         stop: AtomicBool::new(false),

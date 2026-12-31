@@ -423,6 +423,34 @@ pub async fn call<R: RpcRequest>(address: SocketAddr, request: &R) -> Result<R::
     R::decode_response(5, &reply)
 }
 
+/// Connections for clients in a loop. Each new one leaves a local port behind
+/// for a while, and some systems have only a few thousand.
+#[allow(dead_code)] // not used by every test file
+#[derive(Default)]
+pub struct Pool(Mutex<BTreeMap<SocketAddr, TcpTransport>>);
+
+#[allow(dead_code)]
+impl Pool {
+    pub async fn call<R: RpcRequest>(
+        &self,
+        address: SocketAddr,
+        request: &R,
+    ) -> Result<R::Response> {
+        let server = NodeId(0);
+        let known = self.0.lock().unwrap().get(&address).cloned();
+        let transport = match known.filter(TcpTransport::is_connected) {
+            Some(transport) => transport,
+            None => {
+                let new = TcpTransport::connect(NodeId(99), server, address).await?;
+                self.0.lock().unwrap().insert(address, new.clone());
+                new
+            }
+        };
+        let reply = transport.call(server, request.encode_request(5)?).await?;
+        R::decode_response(5, &reply)
+    }
+}
+
 pub fn tag(client: u128, sequence: u64) -> UpdateTag {
     UpdateTag {
         client: ClientId(client),
