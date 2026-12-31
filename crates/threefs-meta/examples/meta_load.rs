@@ -1,19 +1,25 @@
 //! Metadata operations per second and latency, for several partition counts.
 //!
-//! `meta_load memory|DIR PARTITIONS[,..] CLIENTS[,..] MILLIS ROUNDS`
+//! `meta_load memory|DIR PARTITIONS[,..] CLIENTS[,..] MILLIS ROUNDS [COPIES]`
 //!
 //! Every client is a task that waits for each reply. The calls go straight to
 //! the store, without a network. With DIR every change is durable before its
-//! reply. Rounds alternate between the partition counts, in fresh stores.
+//! reply. Rounds alternate between the partition counts, in fresh stores. With
+//! COPIES, that many replicas on this host confirm every change over loopback
+//! TCP. They share its disk and processors.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use threefs_core::{ChainTableId, ChainTableVersion, ClientId, Gid, Result, Uid};
+use threefs_core::{ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, Result, Uid};
 use threefs_meta::{
-    FixedChains, LogOptions, MetaStore, NoStorage, PartitionedKv, StoreOptions, SystemClock,
+    Arbiter, FixedChains, LocalArbiter, LogOptions, MetaStore, NoStorage, PartitionedKv, Replica,
+    ReplicaOptions, StoreOptions, SystemClock, TcpPeers,
 };
+use threefs_net::TcpServer;
 use threefs_proto::services::{
     Access, Caller, CreateFile, Layout, ListDirectory, MakeDirectory, MetaService, PathAt,
     RenameEntry, RenameKind, StatPath,
@@ -185,6 +191,45 @@ async fn run(
     Ok((all, elapsed))
 }
 
+type Member = (Arc<Replica<LocalArbiter, TcpPeers>>, TcpServer);
+
+/// Start replicas and wait until all of them have to confirm commits.
+async fn replicate(
+    root: &Path,
+    copies: u32,
+    partitions: usize,
+) -> Result<(Vec<Member>, PartitionedKv)> {
+    let nodes: Vec<NodeId> = (1..=copies).map(NodeId).collect();
+    let mut held = Vec::new();
+    for _ in &nodes {
+        held.push(std::net::TcpListener::bind("127.0.0.1:0")?);
+    }
+    let mut addresses = HashMap::new();
+    for (node, listener) in nodes.iter().zip(&held) {
+        addresses.insert(*node, listener.local_addr()?);
+    }
+    drop(held);
+    let arbiter = LocalArbiter::new(nodes[0]);
+    let mut group = Vec::new();
+    for &node in &nodes {
+        let mut options = ReplicaOptions::new(node, nodes.clone(), 1);
+        options.partitions = partitions;
+        let peers = TcpPeers::new(node, addresses.clone());
+        let path = root.join(node.get().to_string());
+        let replica = Arc::new(Replica::start(&path, arbiter.clone(), peers, options).await?);
+        let server = {
+            let replica = Arc::clone(&replica);
+            TcpServer::bind(addresses[&node], move |packet| replica.handle(packet)).await?
+        };
+        group.push((replica, server));
+    }
+    while arbiter.view().await?.members.len() < nodes.len() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kv = group[0].0.leading().borrow().clone().expect("primary");
+    Ok((group, kv))
+}
+
 fn numbers(list: &str) -> Vec<usize> {
     list.split(',')
         .map(|n| n.parse().expect("a number"))
@@ -194,10 +239,13 @@ fn numbers(list: &str) -> Vec<usize> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [place, partitions, clients, millis, rounds] = &args[..] else {
-        eprintln!("usage: meta_load memory|DIR PARTITIONS[,..] CLIENTS[,..] MILLIS ROUNDS");
+    let [place, partitions, clients, millis, rounds, copies @ ..] = &args[..] else {
+        eprintln!(
+            "usage: meta_load memory|DIR PARTITIONS[,..] CLIENTS[,..] MILLIS ROUNDS [COPIES]"
+        );
         std::process::exit(2);
     };
+    let copies: Option<u32> = copies.first().map(|copies| copies.parse().expect("COPIES"));
     let time = Duration::from_millis(millis.parse().expect("MILLIS"));
     println!("round,partitions,clients,operation,ops_s,p50_us,p99_us,conflicts");
     for round in 0..rounds.parse().expect("ROUNDS") {
@@ -208,7 +256,12 @@ async fn main() -> Result<()> {
             }
             for partitions in order {
                 let root = Path::new(place).join(format!("meta-load-{}", std::process::id()));
-                let kv = if place == "memory" {
+                let mut group = Vec::new();
+                let kv = if let Some(copies) = copies {
+                    let kv;
+                    (group, kv) = replicate(&root, copies, partitions).await?;
+                    kv
+                } else if place == "memory" {
                     PartitionedKv::in_memory(partitions)?
                 } else {
                     PartitionedKv::open(&root, partitions, LogOptions::default())?
@@ -236,6 +289,7 @@ async fn main() -> Result<()> {
                     );
                 }
                 drop(store);
+                drop(group);
                 if place != "memory" {
                     std::fs::remove_dir_all(&root)?;
                 }

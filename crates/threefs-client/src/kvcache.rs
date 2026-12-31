@@ -107,12 +107,23 @@ pub struct Listed {
     pub key: BlobKey,
     pub meta: BlobMeta,
     pub chain: ChainId,
+    chunk: ChunkId,
     version: ChunkVer,
+}
+
+impl Listed {
+    /// The chunk that every read of this blob reads first.
+    #[must_use]
+    pub fn head(&self) -> &ChunkId {
+        &self.chunk
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<T> {
     pub items: Vec<T>,
+    /// Chunks that are damaged. They are missing from `items`.
+    pub failures: Vec<(ChunkId, ThreeFsError)>,
     /// Pass back to continue. `None` once the chain is exhausted.
     pub next: Option<ChunkId>,
 }
@@ -121,6 +132,8 @@ pub struct Page<T> {
 pub struct Collected {
     pub scanned: usize,
     pub removed: usize,
+    /// Parts that could not be examined or removed. They stay in place.
+    pub failures: Vec<(ChunkId, ThreeFsError)>,
     pub next: Option<ChunkId>,
 }
 
@@ -141,6 +154,14 @@ pub struct KvCacheClient<S> {
     table: Table,
     config: KvCacheConfig,
     stamps: Stamper,
+}
+
+/// Whether an error concerns one chunk and not the chain as a whole.
+fn is_local(error: &ThreeFsError) -> bool {
+    !matches!(
+        error.code(),
+        StatusCode::Unavailable | StatusCode::TimedOut | StatusCode::VersionMismatch
+    )
 }
 
 fn contended() -> ThreeFsError {
@@ -554,7 +575,8 @@ impl<S: ChunkStore> KvCacheClient<S> {
     }
 
     /// Blobs of this table whose head lives on `chain`, in key order. A page
-    /// may be empty while `next` is set. Not a snapshot across calls.
+    /// may be empty while `next` is set. Not a snapshot across calls. Damaged
+    /// chunks are reported and do not end the listing.
     pub async fn list(
         &self,
         chain: ChainId,
@@ -576,27 +598,47 @@ impl<S: ChunkStore> KvCacheClient<S> {
             })
             .collect();
         let mut items = Vec::with_capacity(ids.len());
+        let mut failures = Vec::new();
         let answers = fetch(&self.store, self.config.concurrency, &reads).await;
-        for (id, answer) in ids.iter().zip(answers) {
-            let Some(head) = Self::parse(answer?)? else {
-                continue;
-            };
-            let head = head.map_err(|()| corrupt("truncated KVCache head"))?;
-            items.push(Listed {
-                key: BlobKey {
-                    key: self.table.parse_head(id)?,
-                    root: head.meta.root.clone(),
-                    depth: head.meta.depth,
-                },
-                meta: head.meta,
-                chain,
-                version: head.version,
-            });
+        for ((id, read), mut answer) in ids.iter().zip(reads).zip(answers) {
+            // One damaged chunk fails every read that shared its call.
+            if answer.as_ref().is_err_and(is_local) {
+                answer = fetch(&self.store, 1, &[read]).await.remove(0);
+            }
+            match answer.and_then(|answer| self.listed(chain, id, answer)) {
+                Ok(blob) => items.extend(blob),
+                Err(error) if is_local(&error) => failures.push((id.clone(), error)),
+                Err(error) => return Err(error),
+            }
         }
         Ok(Page {
             items,
+            failures,
             next: next_cursor(ids, limit),
         })
+    }
+
+    fn listed(
+        &self,
+        chain: ChainId,
+        id: &ChunkId,
+        answer: Option<Versioned>,
+    ) -> Result<Option<Listed>> {
+        let Some(head) = Self::parse(answer)? else {
+            return Ok(None);
+        };
+        let head = head.map_err(|()| corrupt("truncated KVCache head"))?;
+        Ok(Some(Listed {
+            key: BlobKey {
+                key: self.table.parse_head(id)?,
+                root: head.meta.root.clone(),
+                depth: head.meta.depth,
+            },
+            meta: head.meta,
+            chain,
+            chunk: id.clone(),
+            version: head.version,
+        }))
     }
 
     async fn page(
@@ -626,49 +668,66 @@ impl<S: ChunkStore> KvCacheClient<S> {
         // Fix the age limit before looking at any head.
         let grace = self.config.orphan_grace.as_micros() as u64;
         let oldest = self.stamps.now().saturating_sub(grace);
+        let mut failures = Vec::new();
         let mut owners: HashMap<(Bytes, ChainId), Vec<(ChunkId, Stamp)>> = HashMap::new();
         for id in &ids {
-            let (key, stamp, head) = self.table.parse_part(id)?;
-            if stamp.micros() < oldest {
-                owners
+            match self.table.parse_part(id) {
+                Ok((key, stamp, head)) if stamp.micros() < oldest => owners
                     .entry((key, head))
                     .or_default()
-                    .push((id.clone(), stamp));
+                    .push((id.clone(), stamp)),
+                Ok(_) => {}
+                Err(error) => failures.push((id.clone(), error)),
             }
         }
         let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(owners.len());
         for ((key, at), parts) in owners {
             tasks.push(Box::pin(async move {
-                let live = self.head(at, &key, HEAD_BYTES).await?.map(|h| h.meta.stamp);
-                let mut removed = 0;
+                // An unreadable head may still name its parts.
+                let live = self.head(at, &key, HEAD_BYTES).await;
+                let live = live.map(|head| head.map(|head| head.meta.stamp));
+                let mut outcomes = Vec::with_capacity(parts.len());
                 for (id, stamp) in parts {
-                    if live == Some(stamp) {
-                        continue;
-                    }
-                    let range = ReadRange {
-                        id: id.clone(),
-                        offset: 0,
-                        len: 1,
+                    let removed = match &live {
+                        Ok(live) if *live == Some(stamp) => Ok(false),
+                        Ok(_) => self.remove_part(chain, &id).await,
+                        Err(error) => Err(error.clone()),
                     };
-                    let read = [Fetch { chain, range }];
-                    if let Some(part) = fetch(&self.store, 1, &read).await.remove(0)?
-                        && self.store.remove(chain, id, part.version).await? != Decision::Conflict
-                    {
-                        removed += 1;
-                    }
+                    outcomes.push((id, removed));
                 }
-                Ok::<usize, ThreeFsError>(removed)
+                outcomes
             }));
         }
         let mut removed = 0;
-        for count in join_all(self.config.concurrency, tasks).await {
-            removed += count?;
+        let outcomes = join_all(self.config.concurrency, tasks).await;
+        for (id, outcome) in outcomes.into_iter().flatten() {
+            match outcome {
+                Ok(gone) => removed += usize::from(gone),
+                Err(error) if is_local(&error) => failures.push((id, error)),
+                Err(error) => return Err(error),
+            }
         }
+        failures.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(Collected {
             scanned: ids.len(),
             removed,
+            failures,
             next: next_cursor(ids, limit),
         })
+    }
+
+    async fn remove_part(&self, chain: ChainId, id: &ChunkId) -> Result<bool> {
+        let range = ReadRange {
+            id: id.clone(),
+            offset: 0,
+            len: 1,
+        };
+        let read = [Fetch { chain, range }];
+        let Some(part) = fetch(&self.store, 1, &read).await.remove(0)? else {
+            return Ok(false);
+        };
+        let decision = self.store.remove(chain, id.clone(), part.version).await?;
+        Ok(decision != Decision::Conflict)
     }
 }
 

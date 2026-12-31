@@ -7,11 +7,13 @@ partitions.
 
 ## Decision
 
-Do we need a separate database for metadata? Not for speed, and not for correct
-transactions on one node. We do still need replication: the store below is one
-process, so its node is a single point of failure. Every operation goes through
-the `TransactionalKv` trait, so a replicated store or a FoundationDB adapter can
-replace it without a change to the POSIX code.
+Do we need a separate database for metadata? No. One process with partitions
+gives correct transactions at a high rate, and it can replicate its log itself.
+What it needs from outside is a small register that says who is primary. The
+price is that all metadata has to fit in the memory of one server, where
+FoundationDB spreads it over many. Every operation goes through the
+`TransactionalKv` trait, so another store can replace this one without a change
+to the POSIX code.
 
 ## Design
 
@@ -40,6 +42,36 @@ A batch in the log carries its own offset, the store's identity and a CRC. A
 torn last batch is dropped at open. Damage before it is an error, never a
 silent loss.
 
+## Replication
+
+One replica is the primary. It runs every transaction, and sends its log to the
+backups while it writes it to its own disk. A commit counts once **every**
+member of the current view has it on disk. A view is a primary, its backups and
+an epoch. An `Arbiter` outside of the group stores it and only replaces it if
+the epoch is still the expected one.
+
+Two copies survive one failure this way. A majority protocol needs three for
+that. In exchange, a failed backup stops commits until the primary has replaced
+the view, which takes one lease.
+
+| Event | What happens |
+| --- | --- |
+| A backup fails | The primary moves to a view without it |
+| The primary fails | After a grace period, the backup with the longest log becomes primary of the next view. Any backup in the view has every confirmed commit |
+| A replica returns | It gets the missing log. It gets a snapshot instead if that log is gone, or if its own contains commits that never counted. It joins the view once it has caught up |
+| Fewer copies than `min_copies` are left | Reads go on. Commits wait for ten seconds and then fail with an unknown outcome |
+
+The primary answers reads alone, but only while it holds a lease from every
+backup. It counts the lease from before it asked, and the backup waits a third
+longer from its reply. The clocks may differ, but their rates must stay within a
+quarter of each other.
+
+The default lease is 1.5 s, so a failover takes about 2 to 3 s.
+
+`Arbiter` has only an in-process implementation so far. Until the cluster
+manager provides one, a real deployment cannot use replicas, and `threefs meta`
+runs a single copy.
+
 ## Tests
 
 `cargo test -p threefs-meta` runs all of these.
@@ -48,6 +80,9 @@ silent loss.
 | --- | --- |
 | Strict serializability with 1, 8 and 256 partitions | Concurrent list-append transactions. A checker rebuilds the dependency graph with real-time order and rejects any cycle |
 | The same across power loss | 12 seeds with 6 crashes each. A crash loses the sync, keeps random pages of the last batch, or keeps a prefix |
+| The same across failovers | Three replicas and six clients that also use replaced primaries. Random crashes, one-way partitions, lost and late messages, late or unanswered view changes, and torn log writes. At the end all copies must be equal. In 144 more fault schedules none of these checks failed |
+| An isolated primary stops in time | It fails reads before another replica serves |
+| A lost disk is noticed | A backup that returns empty never becomes primary |
 | Damage is detected | Corruption before the last batch must fail the open |
 | POSIX behaviour | Path and link resolution, permissions, sticky and set-ID bits, immutable files, rename rules, open-unlinked files, listings in pages |
 | Several servers on one store | Random directory moves never make a cycle or lose a directory. Exclusive creation has one winner |
@@ -55,7 +90,9 @@ silent loss.
 | Garbage collection | Repeated after storage errors, and leaves no key and no chunk |
 
 Removing the check of point reads, the check of range reads, or the wait for
-durability each made the serializability tests fail.
+durability each made the serializability tests fail. So did confirming commits
+before the backups have them. Ignoring the lease, or taking over without the
+grace period, failed the test of the isolated primary.
 
 ## Experiment: 256 partitions against 1
 
@@ -139,16 +176,51 @@ The result holds where it should:
 - One busy directory is still one partition, and gains nothing. It takes about
   100,000 durable creations per second.
 
+## Cost of replication
+
+The same program with 256 partitions and two or three copies, over loopback TCP.
+All copies share one disk and 4 vCPUs here, so they compete for both. Separate
+servers would not, but their network is slower than loopback. Medians of 3
+rounds, on the commit that added replication:
+
+| Operation | Clients | One copy | Two copies | Three copies |
+| --- | ---: | ---: | ---: | ---: |
+| `create` | 1 | 6.5 k, 561 µs | 3.2 k, 1145 µs | 3.2 k, 834 µs |
+| `create` | 16 | 68.6 k, 729 µs | 20.0 k, 2026 µs | 23.7 k, 1777 µs |
+| `create` | 64 | 164.9 k, 1250 µs | 48.4 k, 7019 µs | 56.9 k, 2887 µs |
+| `create_shared` | 1 | 6.0 k, 669 µs | 2.8 k, 1132 µs | 2.8 k, 1040 µs |
+| `create_shared` | 16 | 62.0 k, 870 µs | 19.5 k, 2164 µs | 22.6 k, 1774 µs |
+| `create_shared` | 64 | 85.5 k, 2045 µs | 43.8 k, 3588 µs | 48.4 k, 4333 µs |
+| `stat` | 1 | 506.7 k, 4 µs | 515.7 k, 4 µs | 502.6 k, 4 µs |
+| `stat` | 16 | 909.6 k, 9 µs | 817.1 k, 10 µs | 812.6 k, 13 µs |
+| `stat` | 64 | 838.5 k, 11 µs | 800.1 k, 11 µs | 835.3 k, 11 µs |
+| `readdir_100` | 1 | 13.9 k, 121 µs | 12.8 k, 178 µs | 14.1 k, 110 µs |
+| `readdir_100` | 16 | 39.5 k, 244 µs | 42.3 k, 222 µs | 38.8 k, 185 µs |
+| `readdir_100` | 64 | 37.8 k, 220 µs | 45.3 k, 177 µs | 42.6 k, 202 µs |
+| `rename` | 1 | 5.7 k, 643 µs | 2.4 k, 1059 µs | 3.1 k, 861 µs |
+| `rename` | 16 | 61.7 k, 878 µs | 20.5 k, 2664 µs | 17.4 k, 7265 µs |
+| `rename` | 64 | 101.1 k, 1570 µs | 37.2 k, 4478 µs | 39.3 k, 7933 µs |
+
+With 64 clients, two copies create about 48,000 files per second, 3.4 times less
+than one. The third copy costs nothing measurable, since the backups work at the
+same time. Reads cost the same with any number of copies.
+
 This is not a comparison with FoundationDB or with DeepSeek's service, which
 were not run. `nobarrier` and a virtual disk also make a sync cheaper than on
 many real drives. A slower sync favours neither variant at low concurrency.
 
 ## Limits
 
-- One process owns the store. It is not replicated, and there is no failover.
+- Replicas need an `Arbiter`, and only one for tests exists. The command runs one
+  copy, without failover.
+- One primary serves all metadata. More servers add safety, not speed.
 - All metadata has to fit in memory. A file with a short name takes
   about 550 bytes, so 64 GiB hold roughly 120 million files.
-- `threefs meta serve` has no storage client yet. Removed files keep their data,
+- `threefs meta run` places new files by the cluster's current chain table and
+  keeps the last known one while no manager answers. The managers remember only
+  the newest version of a table. Until they keep all of them, changing a table
+  makes the chunks of older files unreachable for clients that start later.
+- The commands have no storage client yet. Removed files keep their data,
   and lengths that must come from storage fail with `Unavailable`. The library
   takes any `FileStorage`.
 - The server trusts the identity in each request.

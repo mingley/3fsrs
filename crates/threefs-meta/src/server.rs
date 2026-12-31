@@ -2,20 +2,41 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use threefs_core::Result;
+use threefs_core::{Result, StatusCode, ThreeFsError};
 use threefs_net::TcpServer;
 use threefs_proto::services::MetaService;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::{Collected, FileStorage, MetaStore, TransactionalKv};
+use crate::{
+    Arbiter, Collected, FileStorage, MetaStore, PartitionedKv, Replica, ReplicaNetwork,
+    TransactionalKv,
+};
 
 /// A metadata daemon. Dropping it closes its connections and stops its
 /// background work. Either can only interrupt a transaction as a whole.
 pub struct MetaServer {
     server: TcpServer,
     maintenance: JoinHandle<()>,
-    last: Arc<Mutex<Option<Result<Collected>>>>,
+    last: Report,
+}
+
+type Report = Arc<Mutex<Option<Result<Collected>>>>;
+
+/// Never returns.
+async fn maintain<K: TransactionalKv, S: FileStorage>(
+    store: &MetaStore<K, S>,
+    interval: Duration,
+    report: &Report,
+) {
+    let mut ticks = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let done = store.collect().await;
+        *report.lock().expect("report lock") = Some(done);
+    }
 }
 
 impl MetaServer {
@@ -32,15 +53,81 @@ impl MetaServer {
             async move { service.dispatch(&packet).await }
         })
         .await?;
-        let last = Arc::new(Mutex::new(None));
+        let last = Report::default();
+        let report = Arc::clone(&last);
+        let maintenance = tokio::spawn(async move { maintain(&store, interval, &report).await });
+        Ok(Self {
+            server,
+            maintenance,
+            last,
+        })
+    }
+
+    /// Serve one replica of a store. It answers the other replicas on the same
+    /// address. Requests for metadata fail with `Unavailable` unless it is the
+    /// primary, and clients then have to try the other servers. `open` attaches
+    /// to the store each time that this replica becomes primary.
+    pub async fn start_replica<A, N, S, F, Fut>(
+        addr: SocketAddr,
+        replica: Replica<A, N>,
+        open: F,
+        interval: Duration,
+    ) -> Result<Self>
+    where
+        A: Arbiter,
+        N: ReplicaNetwork,
+        S: FileStorage,
+        F: Fn(PartitionedKv) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<MetaStore<PartitionedKv, S>>> + Send + 'static,
+    {
+        let mut leading = replica.leading();
+        let (current, serving) = watch::channel(None::<MetaStore<PartitionedKv, S>>);
+        let server = TcpServer::bind(addr, move |packet| {
+            let internal = <Replica<A, N>>::METHODS.contains(&packet.header.method_id);
+            let answer = internal.then(|| replica.handle(packet.clone()));
+            let store = serving.borrow().clone();
+            async move {
+                match (answer, store) {
+                    (Some(answer), _) => answer.await,
+                    (None, Some(store)) => store.dispatch(&packet).await,
+                    (None, None) => Err(ThreeFsError::new(
+                        StatusCode::Unavailable,
+                        "this server is not the metadata primary",
+                    )),
+                }
+            }
+        })
+        .await?;
+        let last = Report::default();
         let report = Arc::clone(&last);
         let maintenance = tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(interval.max(Duration::from_millis(1)));
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
-                ticks.tick().await;
-                let done = store.collect().await;
-                *report.lock().expect("report lock") = Some(done);
+                let kv = leading.borrow_and_update().clone();
+                let work = async {
+                    let Some(kv) = kv else {
+                        return std::future::pending().await;
+                    };
+                    // Fails without enough copies, or if it was replaced.
+                    let store = loop {
+                        match open(kv.clone()).await {
+                            Ok(store) => break store,
+                            Err(error) => {
+                                *report.lock().expect("report lock") = Some(Err(error));
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
+                    };
+                    current.send_replace(Some(store.clone()));
+                    maintain(&store, interval, &report).await;
+                };
+                let changed = tokio::select! {
+                    () = work => Ok(()),
+                    changed = leading.changed() => changed,
+                };
+                current.send_replace(None);
+                if changed.is_err() {
+                    return;
+                }
             }
         });
         Ok(Self {
@@ -70,6 +157,8 @@ impl Drop for MetaServer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use bytes::Bytes;
     use threefs_core::{
         ChainTableId, ChainTableVersion, ClientId, Gid, NodeId, StatusCode, ThreeFsError, Uid,
@@ -81,7 +170,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::{FixedChains, LogOptions, NoStorage, PartitionedKv, StoreOptions, SystemClock};
+    use crate::{
+        FixedChains, LocalArbiter, LogOptions, NoStorage, ReplicaOptions, StoreOptions,
+        SystemClock, TcpPeers,
+    };
 
     const SERVER: NodeId = NodeId(1);
 
@@ -171,5 +263,107 @@ mod tests {
         assert_eq!(call(&client, list).await.unwrap().entries.len(), 1);
         drop((server, client));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Three servers on loopback. The one that serves stops, and the files stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn another_server_takes_over() {
+        const NODES: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
+        let base = std::env::temp_dir().join(format!("3fsrs-meta-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Hold all ports at once, so that they differ.
+        let held: Vec<_> = NODES
+            .iter()
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addresses: HashMap<NodeId, SocketAddr> = NODES
+            .into_iter()
+            .zip(held.iter().map(|listener| listener.local_addr().unwrap()))
+            .collect();
+        drop(held);
+        let arbiter = LocalArbiter::new(NODES[0]);
+        let mut servers = HashMap::new();
+        for node in NODES {
+            let mut options = ReplicaOptions::new(node, NODES.to_vec(), 5);
+            options.heartbeat = Duration::from_millis(20);
+            options.lease = Duration::from_millis(150);
+            let peers = TcpPeers::new(node, addresses.clone());
+            let root = base.join(node.get().to_string());
+            let replica = Replica::start(&root, arbiter.clone(), peers, options)
+                .await
+                .unwrap();
+            let open = |kv| {
+                let chains = FixedChains {
+                    table: ChainTableId(1),
+                    version: ChainTableVersion(1),
+                    chains: 3,
+                };
+                let layout = Layout::template(chains.table, 4096, 1);
+                MetaStore::open(
+                    kv,
+                    NoStorage,
+                    chains,
+                    SystemClock,
+                    layout,
+                    StoreOptions::default(),
+                )
+            };
+            let interval = Duration::from_millis(20);
+            let server = MetaServer::start_replica(addresses[&node], replica, open, interval);
+            servers.insert(node, server.await.unwrap());
+        }
+        let caller = |request| Caller {
+            uid: Uid(0),
+            gid: Gid(0),
+            groups: vec![],
+            client: ClientId(1),
+            request,
+        };
+        // Like a client that knows all servers: repeat until one confirms.
+        let peers = TcpPeers::new(NodeId(9), addresses);
+        let mkdir = async |number: u32| {
+            for _ in 0..500 {
+                for node in NODES {
+                    let request = MakeDirectory {
+                        caller: caller(u128::from(number) + 1),
+                        path: PathAt::root(format!("/{number}")),
+                        mode: 0o755,
+                        recursive: false,
+                        layout: None,
+                    };
+                    let packet = request.encode_request(1).unwrap();
+                    if let Ok(reply) = peers.call(node, packet).await
+                        && MakeDirectory::decode_response(1, &reply).is_ok()
+                    {
+                        return node;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("no server made directory {number}");
+        };
+        let first = mkdir(0).await;
+        while arbiter.view().await.unwrap().members.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for number in 1..20 {
+            mkdir(number).await;
+        }
+        drop(servers.remove(&first));
+        let second = mkdir(20).await;
+        assert_ne!(first, second);
+        let list = ListDirectory {
+            caller: caller(0),
+            path: PathAt::root(""),
+            after: Bytes::new(),
+            limit: 0,
+            attributes: false,
+        };
+        let reply = peers.call(second, list.encode_request(1).unwrap()).await;
+        let page = ListDirectory::decode_response(1, &reply.unwrap()).unwrap();
+        assert_eq!(page.entries.len(), 21);
+        drop(servers);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

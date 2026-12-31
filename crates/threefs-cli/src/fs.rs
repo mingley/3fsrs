@@ -1,15 +1,182 @@
-//! Native filesystem client command.
+//! File commands on a local cluster.
 
-use std::io::Write;
+use std::io::{Read, Write};
 
-use threefs_core::{Result, ThreeFsError};
+use bytes::Bytes;
+use threefs_client::{FsClient, FsConfig, OpenOptions};
+use threefs_core::{Gid, Result, Uid, UserInfo};
+use threefs_proto::services::{
+    Access, EntryKind, Inode, InodeData, PathAt, RemoveKind, RenameKind,
+};
 
-/// The client itself works on any [`threefs_client::FileStore`]. A command
-/// has nothing to connect to until storage serves one over the network.
-pub fn run(_args: &[String], _out: &mut impl Write) -> Result<()> {
-    Err(ThreeFsError::unimplemented(
-        "fs: storage chains are not reachable from a separate process yet",
-    ))
+use crate::local::{self, Chains, Meta, invalid};
+
+const USAGE: &str = "\
+Usage: threefs fs ls DIR PATH
+       threefs fs stat DIR PATH
+       threefs fs mkdir DIR PATH
+       threefs fs read DIR PATH > file
+       threefs fs write DIR PATH < file
+       threefs fs append DIR PATH < file
+       threefs fs truncate DIR PATH LENGTH
+       threefs fs mv DIR FROM TO
+       threefs fs ln DIR TARGET PATH
+       threefs fs rm DIR PATH
+       threefs fs rmtree DIR PATH
+       threefs fs gc DIR
+
+Work on files as root. Mkdir also creates missing parents. Write replaces the
+file. Ln makes a symbolic link. Rm removes a file or an empty directory, rmtree
+everything below a path. Gc frees the data of removed files, five minutes after
+their removal at the earliest.";
+
+/// Bytes moved by one read or write call.
+const STEP: usize = 4 << 20;
+
+type Fs = FsClient<Meta, Chains>;
+
+pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
+    if local::asks_for_help(args) {
+        return local::help(out, USAGE);
+    }
+    let args = local::strings(args);
+    let known = matches!(
+        args[..],
+        [
+            "ls" | "stat" | "mkdir" | "read" | "write" | "append" | "rm" | "rmtree",
+            _,
+            _
+        ] | ["truncate" | "mv" | "ln", _, _, _]
+            | ["gc", _]
+    );
+    if !known {
+        return Err(invalid(USAGE));
+    }
+    local::run(async {
+        let (meta, store, tables) = local::files(args[1]).await?;
+        let fs = FsClient::start(meta.clone(), store, tables, FsConfig::default()).await?;
+        let user = UserInfo {
+            uid: Uid(0),
+            gid: Gid(0),
+            groups: Vec::new(),
+        };
+        let at = |path: &str| PathAt::root(path.to_owned());
+        match args[..] {
+            ["ls", _, path] => list(&fs, &user, path, out).await?,
+            ["stat", _, path] => {
+                let inode = fs.stat(&user, at(path), false).await?;
+                describe(out, &inode, path.as_bytes())?;
+            }
+            ["mkdir", _, path] => {
+                fs.make_directory(&user, at(path), 0o755, true, None)
+                    .await?;
+            }
+            ["read", _, path] => {
+                let options = OpenOptions::new(Access::Read);
+                let file = fs.open(&user, at(path), options).await?;
+                let mut offset = 0;
+                loop {
+                    let data = file.read_at(offset, STEP).await?;
+                    out.write_all(&data)?;
+                    offset += data.len() as u64;
+                    if data.len() < STEP {
+                        break;
+                    }
+                }
+            }
+            [op @ ("write" | "append"), _, path] => {
+                let mut options = OpenOptions::new(Access::Write).create(0o644);
+                if op == "write" {
+                    options = options.truncate();
+                }
+                let file = fs.open(&user, at(path), options).await?;
+                let mut offset = file.length().await?;
+                loop {
+                    let mut data = Vec::with_capacity(STEP);
+                    let step = STEP as u64;
+                    std::io::stdin().lock().take(step).read_to_end(&mut data)?;
+                    let len = data.len();
+                    file.write_at(offset, Bytes::from(data)).await?;
+                    offset += len as u64;
+                    if len < STEP {
+                        break;
+                    }
+                }
+                file.close().await?;
+            }
+            ["truncate", _, path, length] => {
+                let length = length.parse().map_err(|_| invalid("invalid LENGTH"))?;
+                fs.truncate(&user, at(path), length).await?;
+            }
+            ["mv", _, from, to] => {
+                fs.rename(&user, at(from), at(to), RenameKind::Replace)
+                    .await?;
+            }
+            ["ln", _, target, path] => {
+                fs.make_symlink(&user, at(path), target.to_owned()).await?;
+            }
+            [op, _, path] => {
+                let kind = if op == "rmtree" {
+                    RemoveKind::Recursive
+                } else {
+                    RemoveKind::Any
+                };
+                fs.remove(&user, at(path), kind).await?;
+            }
+            _ => {
+                let done = meta.collect().await?;
+                writeln!(out, "{done:?}")?;
+            }
+        }
+        out.flush()?;
+        Ok(())
+    })
+}
+
+async fn list(fs: &Fs, user: &UserInfo, path: &str, out: &mut impl Write) -> Result<()> {
+    let mut after = Bytes::new();
+    loop {
+        let at = PathAt::root(path.to_owned());
+        let page = fs.list(user, at, after, 0, true).await?;
+        for entry in &page.entries {
+            if let Some(inode) = &entry.attributes {
+                describe(out, inode, &entry.name)?;
+            }
+        }
+        match page.entries.last() {
+            Some(last) if page.more => after = last.name.clone(),
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn describe(out: &mut impl Write, inode: &Inode, name: &[u8]) -> Result<()> {
+    let kind = match inode.kind() {
+        EntryKind::File => '-',
+        EntryKind::Directory => 'd',
+        EntryKind::Symlink => 'l',
+        EntryKind::Fifo => 'p',
+        EntryKind::Socket => 's',
+    };
+    let length = match &inode.data {
+        InodeData::File(file) => file.length,
+        _ => 0,
+    };
+    write!(
+        out,
+        "{kind}{:04o} {:>5} {:>5} {length:>12} {:>16} ",
+        inode.acl.mode,
+        inode.acl.uid.get(),
+        inode.acl.gid.get(),
+        inode.modified,
+    )?;
+    out.write_all(name)?;
+    if let InodeData::Symlink(target) = &inode.data {
+        out.write_all(b" -> ")?;
+        out.write_all(target)?;
+    }
+    writeln!(out)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -18,10 +185,34 @@ mod tests {
     use threefs_core::StatusCode;
 
     #[test]
-    fn unimplemented_command_fails_explicitly() {
+    fn a_tree_lasts_across_commands() {
+        let dir = std::env::temp_dir().join(format!("3fsrs-cli-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let call = |args: &[&str]| {
+            let mut args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            args.insert(1, dir.to_str().unwrap().to_owned());
+            let mut out = Vec::new();
+            run(&args, &mut out).map(|()| String::from_utf8(out).unwrap())
+        };
+        call(&["mkdir", "a/b"]).unwrap();
+        call(&["ln", "a/b", "s"]).unwrap();
+        call(&["mv", "a/b", "a/c"]).unwrap();
+        assert!(call(&["ls", "a"]).unwrap().trim_end().ends_with(" c"));
+        assert!(call(&["stat", "s"]).unwrap().contains("s -> a/b"));
+        let failed = call(&["rm", "a"]).unwrap_err();
+        assert_eq!(failed.code(), StatusCode::NotEmpty);
+        call(&["rmtree", "a"]).unwrap();
+        assert_eq!(call(&["ls", "/"]).unwrap().lines().count(), 1);
+        assert!(call(&["gc"]).unwrap().contains("Collected"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_call_explains_itself() {
         let mut out = Vec::new();
-        let err = run(&[], &mut out).unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
+        let error = run(&["ls".to_owned()], &mut out).unwrap_err();
+        assert_eq!(error.code(), StatusCode::InvalidArgument);
+        assert!(error.to_string().contains("Usage"));
         assert!(out.is_empty());
     }
 }

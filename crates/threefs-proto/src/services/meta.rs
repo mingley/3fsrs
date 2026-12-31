@@ -17,6 +17,8 @@ mod layout;
 pub use layout::{
     ChainRef, ChainSelection, DEFAULT_CHUNK, Layout, MAX_CHUNK, MAX_STRIPE, StripeMap,
 };
+mod replica;
+pub use replica::*;
 
 /// Version byte of a stored inode or directory entry.
 pub const SCHEMA: u8 = 1;
@@ -337,8 +339,8 @@ pub fn parse_file_chunk_id(key: &ChunkId) -> Option<(InodeId, u16, u32)> {
 }
 
 message! {
-    /// `request` identifies the mutation that made this entry, to recognize
-    /// its retry.
+    /// `request` identifies the client and mutation that made this entry, to
+    /// recognize its retry. Zero if that is not possible.
     DirectoryEntry { inode: InodeId, kind: EntryKind, request: u128 }
 }
 

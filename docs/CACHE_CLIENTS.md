@@ -50,7 +50,7 @@ until `purge_tombstones` is called with a retention period.
 - Access timestamps, erasure-coded placement, and migration between layouts
 - A named table catalog, table statistics, and dropping a table
 - Streaming reads and writes of a single BlobKV value
-- Command-line access. `threefs kvcache` and `threefs blobkv` fail explicitly
+- Command-line access to anything but a local cluster in one directory
 
 Storage currently keeps a tombstone for every removed chunk forever. Compaction
 names each chunk only once, so those tombstones accumulate until storage can

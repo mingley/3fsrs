@@ -38,6 +38,8 @@ pub struct Inner {
     /// Per mille of updates to fail, half of them after applying.
     pub fail: AtomicU64,
     pub rng: Mutex<Option<Rng>>,
+    /// A chunk whose bytes are damaged. Every read call that covers it fails.
+    pub damaged: Mutex<Option<ChunkId>>,
     hook: Mutex<Option<Hook>>,
     /// Delay the reply to the next file update until this is notified.
     pub hold: Mutex<Option<Arc<Notify>>>,
@@ -176,6 +178,13 @@ impl ChunkStore for Flaky {
         self.0.reads.fetch_add(1, Ordering::Relaxed);
         self.trigger(true);
         self.pause().await;
+        let damaged = self.0.damaged.lock().unwrap().clone();
+        if ranges
+            .iter()
+            .any(|range| Some(&range.id) == damaged.as_ref())
+        {
+            return Err(ThreeFsError::new(StatusCode::ChecksumMismatch, "damaged"));
+        }
         self.0.memory.read(chain, ranges).await
     }
 

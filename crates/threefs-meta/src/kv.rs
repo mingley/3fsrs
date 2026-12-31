@@ -16,7 +16,7 @@ pub const MAX_KEY: usize = 4096;
 /// Largest value, in bytes.
 pub const MAX_VALUE: usize = 1 << 20;
 /// Largest encoded write set of one transaction, in bytes.
-pub const MAX_TRANSACTION: usize = 8 << 20;
+pub const MAX_TRANSACTION: usize = 4 << 20;
 
 pub type KeyValue = (Bytes, Bytes);
 

@@ -37,7 +37,8 @@ durable update while the file grows within its last chunk.
 ## Limits
 
 - `ReplicatedStore` keeps data on three-way replicated chains, but only on
-  chains that run in the client's own process. No speed was measured.
+  chains that run in the client's own process. Apart from the readahead below,
+  no speed was measured.
 - An exact length costs a listing of all chunks of the file until storage can
   list backwards. Free space is not reported for replicated chains.
 - Access times are not updated by reads.
@@ -49,3 +50,37 @@ durable update while the file grows within its last chunk.
 - If a client cuts a file to a length that hides another client's writes, and
   those were never synced, the file can keep that length with zeros.
 - The metadata service trusts the user ID that the client sends.
+
+## FUSE
+
+`threefs_client::fuse::Mount`, behind the `fuse` feature, mounts a cluster on
+Linux. It speaks the kernel protocol directly, without libfuse and without
+unsafe code. Every request runs as its own task. Node numbers follow from inode
+IDs, so there is no table of known inodes to keep or to lose.
+
+```sh
+cargo build --release -p threefs-cli --features fuse
+sudo target/release/threefs fuse /var/lib/3fsrs /mnt/3fsrs
+```
+
+- A write is durable on all replicas when the system call returns. The page
+  cache only serves reads.
+- `close` and `fsync` publish the length and report errors. A process on another
+  mount that opens the file afterwards sees everything. A process on the same
+  mount sees it at once.
+- Attributes and names can be out of date by a second on other mounts. The
+  options of the mount change that.
+- The mount sets the kernel's readahead to 4 MiB. On a local cluster with a cold
+  page cache, `dd` then read 512 MiB at 1.1 to 1.3 GB/s in place of 0.22 to
+  0.25 GB/s with the kernel's 128 KiB. These are two runs each on a shared
+  4-vCPU machine, with the replicas' own caches warm.
+
+Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
+`cargo build` into the mount, shared `mmap` writes, and all of it again after
+`kill -9` of the process and a new mount.
+
+Not implemented: mounting without root, extended attributes, `fallocate`,
+`O_TMPFILE`, locks between mounts, the trash and ioctl interface of the
+reference, and USRBIO. Locks work within one mount. `df` fails on replicated
+chains, because they do not report free space. A file that is open for reading
+only loses its data five minutes after its last name is gone.

@@ -1,24 +1,152 @@
-//! KVCache client command.
+//! KVCache commands on a local cluster.
 
 use std::io::Write;
 
-use threefs_core::{Result, ThreeFsError};
+use threefs_client::kvcache::{BlobKey, BlobMeta, ReadBlob, WriteBlob, Written};
+use threefs_client::{KvCacheClient, KvCacheConfig, Placement, Spread};
+use threefs_core::{Result, StatusCode, ThreeFsError};
 
-pub fn run(_args: &[String], _out: &mut impl Write) -> Result<()> {
-    // The client library needs a chain backend before it can run here.
-    Err(ThreeFsError::unimplemented("threefs kvcache"))
+use crate::local::{self, Chains, invalid};
+
+const USAGE: &str = "\
+Usage: threefs kvcache put DIR TABLE KEY [ROOT DEPTH] < file
+       threefs kvcache get DIR TABLE KEY [ROOT DEPTH] > file
+       threefs kvcache stat DIR TABLE KEY [ROOT DEPTH]
+       threefs kvcache rm DIR TABLE KEY [ROOT DEPTH]
+       threefs kvcache ls DIR TABLE
+       threefs kvcache collect DIR TABLE
+
+Put keeps a blob that is already there. KEY is its own ROOT at DEPTH 0 unless
+given. Collect frees what interrupted writes left behind.";
+
+/// The largest blob that these commands accept.
+const MAX_INPUT: usize = 1 << 30;
+const PAGE: usize = 256;
+
+fn client(store: Chains, table: &str) -> Result<KvCacheClient<Chains>> {
+    let placement = Placement::new(local::chain_ids(), local::CHAINS as usize, Spread::Key)?;
+    let config = KvCacheConfig::new(table, placement);
+    KvCacheClient::new(store, local::client_id(), config)
+}
+
+fn describe(out: &mut impl Write, key: &BlobKey, meta: &BlobMeta) -> Result<()> {
+    writeln!(out, "{} {meta:?}", key.key.escape_ascii())?;
+    Ok(())
+}
+
+fn missing() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::NotFound, "no such blob")
+}
+
+pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
+    if local::asks_for_help(args) {
+        return local::help(out, USAGE);
+    }
+    let args = local::strings(args);
+    let (op, dir, table, key) = match args[..] {
+        [op @ ("ls" | "collect"), dir, table] => (op, dir, table, None),
+        [op @ ("put" | "get" | "stat" | "rm"), dir, table, key] => {
+            let key = BlobKey::root(key.as_bytes().to_vec());
+            (op, dir, table, Some(key))
+        }
+        [
+            op @ ("put" | "get" | "stat" | "rm"),
+            dir,
+            table,
+            key,
+            root,
+            depth,
+        ] => {
+            let depth = depth.parse().map_err(|_| invalid("invalid DEPTH"))?;
+            let key = BlobKey::new(key.as_bytes().to_vec(), root.as_bytes().to_vec(), depth);
+            (op, dir, table, Some(key))
+        }
+        _ => return Err(invalid(USAGE)),
+    };
+    local::run(async {
+        let cache = client(local::chains(dir).await?, table)?;
+        let Some(key) = key else {
+            for chain in local::chain_ids() {
+                let mut after = None;
+                loop {
+                    let next = if op == "ls" {
+                        let page = cache.list(chain, after, PAGE).await?;
+                        for blob in &page.items {
+                            describe(out, &blob.key, &blob.meta)?;
+                        }
+                        page.next
+                    } else {
+                        let page = cache.collect(chain, after, PAGE).await?;
+                        writeln!(out, "chain {}: {} removed", chain.get(), page.removed)?;
+                        page.next
+                    };
+                    if next.is_none() {
+                        break;
+                    }
+                    after = next;
+                }
+            }
+            return Ok(());
+        };
+        match op {
+            "put" => {
+                let write = WriteBlob::new(key, local::input(MAX_INPUT)?);
+                match cache.write(&[write]).await.remove(0)? {
+                    Written::Stored(_) => writeln!(out, "stored")?,
+                    Written::Present => writeln!(out, "already present")?,
+                }
+            }
+            "get" => {
+                let read = ReadBlob { key, len_hint: 0 };
+                let blob = cache.read(&[read]).await.remove(0)?.ok_or_else(missing)?;
+                out.write_all(&blob.data)?;
+                out.flush()?;
+            }
+            "stat" => {
+                let found = cache.stat(std::slice::from_ref(&key)).await.remove(0)?;
+                describe(out, &key, &found.ok_or_else(missing)?)?;
+            }
+            _ => {
+                cache
+                    .remove(std::slice::from_ref(&key))
+                    .await
+                    .remove(0)?
+                    .ok_or_else(missing)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use threefs_core::StatusCode;
 
     #[test]
-    fn unimplemented_command_fails_explicitly() {
-        let mut out = Vec::new();
-        let err = run(&[], &mut out).unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
-        assert!(out.is_empty());
+    fn blobs_last_across_commands() {
+        let dir = std::env::temp_dir().join(format!("3fsrs-cli-kvcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = dir.to_str().unwrap();
+        local::run(async {
+            let cache = client(local::chains(name).await?, "t")?;
+            let write = WriteBlob::new(BlobKey::root(&b"k"[..]), vec![7; 2_000_000]);
+            cache.write(&[write]).await.remove(0)
+        })
+        .unwrap();
+        let call = |op: &str, rest: &[&str]| {
+            let args: Vec<_> = [&[op, name, "t"], rest].concat();
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let mut out = Vec::new();
+            run(&args, &mut out).map(|()| out)
+        };
+        assert_eq!(call("get", &["k"]).unwrap(), vec![7; 2_000_000]);
+        assert!(call("ls", &[]).unwrap().starts_with(b"k "));
+        call("rm", &["k"]).unwrap();
+        let gone = call("get", &["k"]).unwrap_err();
+        assert_eq!(gone.code(), StatusCode::NotFound);
+        assert!(call("ls", &[]).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let wrong = run(&[], &mut Vec::new()).unwrap_err();
+        assert_eq!(wrong.code(), StatusCode::InvalidArgument);
     }
 }

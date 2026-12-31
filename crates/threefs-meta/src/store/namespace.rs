@@ -15,7 +15,17 @@ fn exists() -> ThreeFsError {
 
 /// Whether this entry is the work of an earlier attempt of the same request.
 pub(super) fn is_retry(entry: &DirectoryEntry, caller: &Caller) -> bool {
-    caller.request != 0 && entry.request == caller.request
+    caller.request != 0 && entry.request == mark(caller)
+}
+
+/// What an entry keeps of its request. Different clients can count their
+/// requests from the same number, so the client is mixed in.
+fn mark(caller: &Caller) -> u128 {
+    const ODD: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+    if caller.request == 0 {
+        return 0;
+    }
+    caller.client.get().wrapping_mul(ODD) ^ caller.request
 }
 
 /// The group and mode of a new inode. In a set-group-ID directory it gets the
@@ -380,7 +390,7 @@ pub(super) fn put_entry(
     let entry = DirectoryEntry {
         inode: inode.id,
         kind: inode.kind(),
-        request: caller.request,
+        request: mark(caller),
     };
     txn.set(&keys::entry(place.parent.id, &place.name), entry.encode()?)
 }
