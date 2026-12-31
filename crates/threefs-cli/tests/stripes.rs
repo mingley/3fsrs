@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use threefs_client::OpenOptions;
-use threefs_client::fs::File;
+use threefs_client::fs::{File, PutMode};
 use threefs_core::{ChainId, Result};
 use threefs_ec::{Chains, RemoteChains, RowState};
 use threefs_proto::services::{Access, PathAt, RemoveKind};
@@ -142,6 +142,24 @@ async fn stripes_survive_lost_servers_and_lost_writers() -> Result<()> {
     file.write_at(0, data.slice(..3 * CHUNK)).await?;
     file.close().await?;
     assert_eq!(count(&site).await?, [empty[0] + 3, 4, 24]);
+    // A blob in small pieces. Its head and its end are no full chunks.
+    let (user, path) = (root(), PathAt::root("blobs"));
+    files
+        .make_blob_directory(&user, path.clone(), 0o755, None)
+        .await?;
+    let blobs = files.blob_directory(&user, path).await?;
+    let blob = pattern(6 * CHUNK, 9);
+    for (mode, stripes) in [(PutMode::Create, 9), (PutMode::Replace, 9)] {
+        let mut writer = blobs.begin(b"x", mode).await?;
+        for piece in blob.chunks(9000) {
+            let piece = blob.slice_ref(piece);
+            writer.write_at(writer.length(), piece).await?;
+        }
+        writer.commit().await?;
+        let [copies, sealed, _] = count(&site).await?;
+        assert_eq!([copies, sealed], [empty[0] + 5, stripes]);
+        assert_eq!(blobs.open(b"x").await?.read_at(0, blob.len()).await?, blob);
+    }
 
     // Impatient, so that it gets in the way of the writers.
     let managers = site.managers.clone();
@@ -220,6 +238,7 @@ async fn stripes_survive_lost_servers_and_lost_writers() -> Result<()> {
         }
         let file = open(&files, "quiet").await?;
         assert_eq!(file.read_at(0, data.len()).await?, data);
+        assert_eq!(blobs.open(b"x").await?.read_at(0, blob.len()).await?, blob);
     }
     Ok(())
 }

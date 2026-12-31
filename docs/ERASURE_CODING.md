@@ -232,8 +232,10 @@ Limits:
   disk block, but a slot that held data before keeps its space. The replicated targets
   need as many slots as there are chunks, striped or not.
 * Fragments of deleted or replaced stripes go away when the worker runs, not before.
-* Writes through a mount are striped only if one system call covers a whole chunk,
-  because each call has to be durable when it returns.
+* Writes to an ordinary file through a mount are striped only if one system call
+  covers a whole chunk, because each call has to be durable when it returns. Files in
+  [directories of blobs](METADATA.md#directories-of-blobs) follow the same rules for
+  size and place, and small writes to them are collected into whole chunks first.
 
 [A test](../crates/threefs-cli/tests/stripes.rs) kills storage servers under four
 writers, drops other writers in the middle, and runs an impatient worker on the same

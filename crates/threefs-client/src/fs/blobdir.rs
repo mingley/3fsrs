@@ -966,9 +966,19 @@ impl<M: MetaService + Send, S: FileStore + 'static> BlobWriter<M, S> {
             *length = (*length).max(start + data.len() as u32);
         }
         let directory = &self.directory;
+        let (inline, chunk) = (self.inline(), directory.shared.chunk);
+        let stripe_from = directory.shared.fs.0.config.stripe_from;
         let tasks = data.into_iter().map(|(index, start, data)| {
             let (chain, id) = directory.part(self.stamp, index);
-            Box::pin(directory.store().write(chain, id, start, data)) as Task<'_, Result<()>>
+            let at = inline + u64::from(index) * u64::from(chunk);
+            let large = stripe_from.is_some_and(|from| at >= from);
+            Box::pin(async move {
+                if large && data.len() == chunk as usize {
+                    directory.store().write_full(chain, id, data).await
+                } else {
+                    directory.store().write(chain, id, start, data).await
+                }
+            }) as Task<'_, Result<()>>
         });
         let results = join_all(directory.limit(), tasks.collect()).await;
         let result = results.into_iter().collect();
