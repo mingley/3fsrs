@@ -9,8 +9,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use support::{Flaky, Rng, chains, manual_clock, pattern, run};
 use threefs_client::kvcache::{Blob, BlobKey, ReadBlob, WriteBlob, Written};
-use threefs_client::{Attrs, KvCacheClient, KvCacheConfig, Placement, Spread, WallClock};
-use threefs_core::{ClientId, StatusCode};
+use threefs_client::{
+    Attrs, ChunkStore, Expect, KvCacheClient, KvCacheConfig, Placement, Spread, WallClock,
+};
+use threefs_core::{ChainId, ChunkId, ChunkVer, ClientId, StatusCode};
 
 const MIB: usize = 1 << 20;
 
@@ -40,6 +42,7 @@ async fn collect_all(client: &KvCacheClient<Flaky>) -> usize {
         let mut after = None;
         loop {
             let page = client.collect(chain, after, 3).await.unwrap();
+            assert_eq!(page.failures, []);
             removed += page.removed;
             after = page.next;
             if after.is_none() {
@@ -193,6 +196,7 @@ fn listing_pages_through_heads_and_conditional_removal_detects_change() {
             let mut after = None;
             loop {
                 let page = client.list(chain, after, 3).await.unwrap();
+                assert_eq!(page.failures, []);
                 found.extend(page.items);
                 after = page.next;
                 if after.is_none() {
@@ -210,6 +214,56 @@ fn listing_pages_through_heads_and_conditional_removal_detects_change() {
         assert_eq!(client.remove_listed(&found[0]).await, Ok(false));
         assert_eq!(client.remove_listed(&found[1]).await, Ok(true));
         assert_eq!(client.match_prefix(&keys).await, 1);
+    });
+}
+
+#[test]
+fn a_damaged_chunk_is_reported_and_hides_nothing_else() {
+    run(async {
+        let store = Flaky::default();
+        let (time, clock) = manual_clock();
+        let placement = Placement::new(chains(1..=1), 1, Spread::Key).unwrap();
+        let config = KvCacheConfig {
+            clock,
+            orphan_grace: Duration::from_secs(60),
+            ..KvCacheConfig::new("t", placement)
+        };
+        let client = KvCacheClient::new(store.clone(), ClientId(1), config).unwrap();
+        let chain = ChainId(1);
+        for i in 0..5_u8 {
+            let write = WriteBlob::new(BlobKey::root(vec![i]), pattern(MIB, i.into()));
+            put(&client, write).await;
+        }
+        let page = client.list(chain, None, 3).await.unwrap();
+        let bad = page.items[1].head().clone();
+        *store.0.damaged.lock().unwrap() = Some(bad.clone());
+        let junk = ChunkId::new(b"\x11t:short");
+        let data = Bytes::from_static(b"?");
+        let memory = &store.0.memory;
+        memory
+            .put(chain, junk.clone(), data, Expect::Absent)
+            .await
+            .unwrap();
+        time.fetch_add(61_000_000, Ordering::Relaxed);
+
+        let page = client.list(chain, None, 3).await.unwrap();
+        let keys: Vec<_> = page.items.iter().map(|blob| blob.key.key[0]).collect();
+        assert_eq!(keys, [0, 2]);
+        assert_eq!(page.failures.len(), 1);
+        assert_eq!(page.failures[0].0, bad);
+        let rest = client.list(chain, page.next, 3).await.unwrap();
+        assert_eq!((rest.items.len(), rest.failures.len()), (2, 0));
+
+        // Lose another head, so that there is something to collect.
+        let gone = page.items[0].head().clone();
+        memory.remove(chain, gone, ChunkVer(1)).await.unwrap();
+        let live = store.live();
+        let found = client.collect(chain, None, 100).await.unwrap();
+        assert_eq!((found.scanned, found.removed), (6, 1));
+        assert_eq!(store.live(), live - 1);
+        let failed: Vec<_> = found.failures.iter().map(|(id, _)| id).collect();
+        assert_eq!(failed.len(), 2, "the damaged blob's part and the bad key");
+        assert!(failed.contains(&&junk));
     });
 }
 
