@@ -39,6 +39,11 @@ pub(crate) fn unavailable(reason: impl Into<String>) -> ThreeFsError {
     ThreeFsError::new(StatusCode::Unavailable, reason)
 }
 
+/// Only for refusals before a request can have had any effect.
+pub(crate) fn not_admitted(reason: impl Into<String>) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::NotAdmitted, reason)
+}
+
 fn unexpected() -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, "expected replica view")
 }
@@ -257,6 +262,23 @@ impl Epoch {
         }
     }
 
+    /// Whether this replica takes client writes. Check it before anything
+    /// else, so that a refusal means that the write had no effect.
+    pub fn admit_update(&self) -> Result<()> {
+        if !self.is_head() {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "not the head of this chain, refresh routing",
+            ));
+        }
+        if !self.leading() {
+            return Err(not_admitted("head is still recovering earlier writes"));
+        }
+        Ok(())
+    }
+
+    /// The caller has checked [`Self::admit_update`]. From here on an error
+    /// never claims that the write was not admitted.
     pub async fn update(
         &self,
         id: &ChunkId,
@@ -265,16 +287,7 @@ impl Epoch {
         op: Mutation,
         flags: FeatureFlags,
     ) -> Result<ChunkVer> {
-        if !self.is_head() {
-            return Err(ThreeFsError::new(
-                StatusCode::VersionMismatch,
-                "not the head of this chain, refresh routing",
-            ));
-        }
         self.check()?;
-        if !self.leading() {
-            return Err(unavailable("head is still recovering earlier writes"));
-        }
         let result = self
             .coordinator
             .update_if(id, request, guard, op, flags)
@@ -292,7 +305,10 @@ impl Epoch {
             StatusCode::VersionMismatch => {
                 ThreeFsError::new(StatusCode::InvalidArgument, error.message())
             }
-            StatusCode::TransactionConflict => unavailable(error.message()),
+            // A member refused its part, but others may have done theirs.
+            StatusCode::TransactionConflict | StatusCode::NotAdmitted => {
+                unavailable(error.message())
+            }
             _ => error,
         })?;
         self.check()?;

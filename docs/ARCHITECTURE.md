@@ -525,6 +525,10 @@ stops replicating for another reason, but renews its lease, blocks its chains.
 sends mutations to the head and spreads reads over the serving replicas. After
 a failure it gets new routing and repeats the request with the same tag, until
 the caller's time is over. A mutation that ends in `TimedOut` may still take
-effect. Repeating it with the same tag settles that. Each chunk keeps one
+effect. Repeating it with the same tag settles that. `NotAdmitted` means that
+the server refused before it did anything, for lack of a lease, during recovery
+or while shutting down. The client then repeats even a mutation without a
+receipt. A refusal by another member never reaches the client under this code,
+because the head may have staged the write by then. Each chunk keeps one
 receipt for every client channel that ever changed it, at most 256, and
 refuses further channels. So use few client processes per chunk for now.

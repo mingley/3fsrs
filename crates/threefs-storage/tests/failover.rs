@@ -110,6 +110,7 @@ struct Shared {
     manager: Arc<Manager>,
     tick: AtomicUsize,
     stop: AtomicBool,
+    abandoned: AtomicUsize,
     /// Recent routes, including those replaced since.
     routes: Mutex<VecDeque<ChainRoute>>,
     /// Value to version, per key.
@@ -150,17 +151,21 @@ fn at(route: &ChainRoute) -> ChainEpoch {
 fn expected(code: StatusCode) -> bool {
     matches!(
         code,
-        StatusCode::Unavailable | StatusCode::VersionMismatch | StatusCode::TimedOut
+        StatusCode::Unavailable
+            | StatusCode::NotAdmitted
+            | StatusCode::VersionMismatch
+            | StatusCode::TimedOut
     )
 }
 
 async fn writer(shared: Arc<Shared>, client: u128, mut rng: Rng) {
     let mut sequences = [0; KEYS];
-    while !shared.stop.load(Ordering::SeqCst) {
+    'next: while !shared.stop.load(Ordering::SeqCst) {
         let key = rng.below(KEYS);
         sequences[key] += 1;
         let value = format!("{client:03}-{:06}", sequences[key]);
         let start = shared.tick();
+        let mut harmless = true;
         let version = loop {
             let route = shared.route(&mut rng);
             let head = route.serving().next().map(|m| m.client);
@@ -175,7 +180,19 @@ async fn writer(shared: Arc<Shared>, client: u128, mut rng: Rng) {
             if let Some(head) = head {
                 match shared.pool.call(head, &request).await {
                     Ok(reply) => break reply.version.get() as usize,
-                    Err(error) => assert!(expected(error.code()), "write failed: {error}"),
+                    Err(error) => {
+                        let code = error.code();
+                        assert!(expected(code), "write failed: {error}");
+                        let refused = code == StatusCode::NotAdmitted;
+                        harmless &= refused || code == StatusCode::VersionMismatch;
+                        if harmless && refused && rng.below(2) == 0 {
+                            // Give up. If it had any effect, a read of this
+                            // value or a gap in the versions reveals it.
+                            shared.abandoned.fetch_add(1, Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            continue 'next;
+                        }
+                    }
                 }
             }
             tokio::task::yield_now().await;
@@ -228,6 +245,7 @@ async fn run(seed: u64) -> Result<()> {
         manager: Arc::clone(&c.manager),
         tick: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
+        abandoned: AtomicUsize::new(0),
         routes: Mutex::default(),
         versions: Mutex::new(vec![BTreeMap::new(); KEYS]),
         writes: Mutex::new(vec![Vec::new(); KEYS]),
@@ -319,9 +337,10 @@ async fn run(seed: u64) -> Result<()> {
     let reads = std::mem::take(&mut *shared.reads.lock().unwrap());
     let known = std::mem::take(&mut *shared.versions.lock().unwrap());
     println!(
-        "seed {seed}: {} chain versions, {} writes, {} reads",
+        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads",
         versions.len(),
         writes.iter().map(Vec::len).sum::<usize>(),
+        shared.abandoned.load(Ordering::SeqCst),
         reads.iter().map(Vec::len).sum::<usize>()
     );
     for (key, ((mut ops, reads), known)) in writes.into_iter().zip(reads).zip(known).enumerate() {

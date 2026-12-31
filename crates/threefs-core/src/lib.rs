@@ -272,6 +272,9 @@ pub enum StatusCode {
     /// The caller's condition on current state does not hold. The operation
     /// had no effect. Read the state again before deciding what to do.
     PreconditionFailed = 21,
+    /// The server refused the request before it could have any effect, and may
+    /// accept it later. [`Self::Unavailable`] leaves the outcome open.
+    NotAdmitted = 22,
 }
 
 impl From<StatusCode> for u16 {
@@ -306,6 +309,7 @@ impl TryFrom<u16> for StatusCode {
             19 => Ok(Self::FileTooLarge),
             20 => Ok(Self::NotFile),
             21 => Ok(Self::PreconditionFailed),
+            22 => Ok(Self::NotAdmitted),
             _ => Err(ThreeFsError::new(
                 Self::InvalidArgument,
                 format!("unknown error code {value}"),
@@ -338,6 +342,7 @@ impl fmt::Display for StatusCode {
             Self::FileTooLarge => "FILE_TOO_LARGE",
             Self::NotFile => "NOT_FILE",
             Self::PreconditionFailed => "PRECONDITION_FAILED",
+            Self::NotAdmitted => "NOT_ADMITTED",
         };
         f.write_str(label)
     }
@@ -514,11 +519,11 @@ mod tests {
 
     #[test]
     fn wire_errors_round_trip_and_reject_success_or_unknown_codes() {
-        for value in 1..=21 {
+        for value in 1..=22 {
             let code = StatusCode::try_from(value).unwrap();
             assert_eq!(u16::from(code), value);
         }
-        for invalid in [0, 22, u16::MAX] {
+        for invalid in [0, 23, u16::MAX] {
             assert_eq!(
                 StatusCode::try_from(invalid).unwrap_err().code(),
                 StatusCode::InvalidArgument

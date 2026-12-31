@@ -216,9 +216,29 @@ async fn mutations_without_a_receipt_stop_once_their_outcome_is_unknown() -> Res
         assert_eq!(setup.script.seen.lock().unwrap().len(), 1);
     }
     // A refused chain version certainly had no effect.
-    setup.fail([StatusCode::VersionMismatch]);
-    setup.client.call(write, BUDGET).await?;
+    use StatusCode::{NotAdmitted, Unavailable, VersionMismatch};
+    setup.fail([VersionMismatch, NotAdmitted, NotAdmitted]);
+    setup.client.call(write.clone(), BUDGET).await?;
+    assert_eq!(setup.script.seen.lock().unwrap().len(), 4);
+    setup.fail([NotAdmitted; 1000]);
+    let short = Duration::from_millis(100);
+    let refused = setup.client.call(write.clone(), short).await;
+    assert_eq!(code(refused), Some(Unavailable));
+    // A refusal says nothing about an earlier attempt.
+    setup.fail([NotAdmitted, Unavailable, NotAdmitted]);
+    let lost = setup.client.call(write, BUDGET).await;
+    assert_eq!(code(lost), Some(StatusCode::TimedOut));
     assert_eq!(setup.script.seen.lock().unwrap().len(), 2);
+    let with_receipt = setup.write(CHAIN)?;
+    setup.fail([Unavailable]);
+    setup
+        .script
+        .failures
+        .lock()
+        .unwrap()
+        .extend([NotAdmitted; 1000]);
+    let lost = setup.client.call(with_receipt, short).await;
+    assert_eq!(code(lost), Some(StatusCode::TimedOut));
     Ok(())
 }
 

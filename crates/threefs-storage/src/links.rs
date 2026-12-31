@@ -95,8 +95,12 @@ impl Links {
         packet.header.deadline_micros = transport.now_micros() + left.as_micros().max(1) as u64;
         let mut reply = transport.call(peer, packet).await.map_err(|error| {
             // This server admitted the request. If a peer is at another chain
-            // version, the caller's route may still be the right one.
-            if error.code() == StatusCode::VersionMismatch {
+            // version, the caller's route may still be the right one. If a
+            // peer refused its part, that says nothing about the whole.
+            if matches!(
+                error.code(),
+                StatusCode::VersionMismatch | StatusCode::NotAdmitted
+            ) {
                 ThreeFsError::new(StatusCode::Unavailable, format!("{peer}: {error}"))
             } else {
                 error

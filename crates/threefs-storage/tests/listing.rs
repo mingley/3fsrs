@@ -168,7 +168,7 @@ async fn guards_seals_and_versions_reach_clients_unchanged() -> Result<()> {
     c.manager.isolate(2, true);
     c.clock.pass(LEASE);
     let refused = c.list(2, &everything(c.at())).await;
-    assert_eq!(code(refused), StatusCode::Unavailable);
+    assert_eq!(code(refused), StatusCode::NotAdmitted);
     Ok(())
 }
 
@@ -231,7 +231,11 @@ async fn a_feeding_tail_lists_no_version_that_was_superseded() -> Result<()> {
                 Ok(page) => assert_eq!(page.rows, rows(2), "{asked} after {node}"),
                 Err(error) => {
                     refused += 1;
-                    let known = [StatusCode::Unavailable, StatusCode::VersionMismatch];
+                    let known = [
+                        StatusCode::NotAdmitted,
+                        StatusCode::Unavailable,
+                        StatusCode::VersionMismatch,
+                    ];
                     assert!(known.contains(&error.code()), "{asked}: {error}");
                 }
             }
@@ -380,7 +384,11 @@ async fn listings_during_a_catch_up_miss_no_acknowledged_write() -> Result<()> {
                     let page = match pool.call(member.client, &request).await {
                         Ok(page) => page,
                         Err(error) => {
-                            let known = [StatusCode::Unavailable, StatusCode::VersionMismatch];
+                            let known = [
+                                StatusCode::NotAdmitted,
+                                StatusCode::Unavailable,
+                                StatusCode::VersionMismatch,
+                            ];
                             assert!(known.contains(&error.code()), "{error}");
                             tokio::task::yield_now().await;
                             continue;

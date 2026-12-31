@@ -29,7 +29,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::epoch::{Epoch, unavailable};
+use crate::epoch::{Epoch, not_admitted, unavailable};
 use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
@@ -139,8 +139,10 @@ fn stale(reason: impl Into<String>) -> ThreeFsError {
     ThreeFsError::new(StatusCode::VersionMismatch, reason)
 }
 
+const STOPPING: &str = "storage server is shutting down";
+
 fn stopping() -> ThreeFsError {
-    unavailable("storage server is shutting down")
+    unavailable(STOPPING)
 }
 
 impl<M: Membership> Node<M> {
@@ -443,7 +445,7 @@ impl<M: Membership> Node<M> {
     /// The epoch a request is meant for. Nothing has happened on an error.
     fn epoch(&self, chain: ChainId, version: Option<ChainVersion>) -> Result<Arc<Epoch>> {
         if self.closing.load(Ordering::SeqCst) {
-            return Err(stopping());
+            return Err(not_admitted(STOPPING));
         }
         let Some(epoch) = self.active.read().unwrap().get(&chain).cloned() else {
             let routing = self.routing.lock().unwrap().clone();
@@ -459,7 +461,7 @@ impl<M: Membership> Node<M> {
             });
             return Err(if hosted {
                 self.wake.notify_one();
-                unavailable("target is not in service")
+                not_admitted("target is not in service")
             } else {
                 // The caller may know a chain that is new to this server.
                 let known = version.is_none() || version <= latest;
@@ -480,7 +482,9 @@ impl<M: Membership> Node<M> {
                 epoch.version()
             )));
         }
-        epoch.check()?;
+        epoch
+            .check()
+            .map_err(|error| not_admitted(error.message()))?;
         Ok(epoch)
     }
 
@@ -500,12 +504,13 @@ impl<M: Membership> Node<M> {
             channel: tag.channel,
             sequence: tag.sequence,
         };
+        epoch.admit_update()?;
         let (done, outcome) = oneshot::channel();
         {
             let mut updates = self.updates.lock().unwrap();
             while updates.try_join_next().is_some() {}
             if self.closing.load(Ordering::SeqCst) {
-                return Err(stopping());
+                return Err(not_admitted(STOPPING));
             }
             let node = Arc::clone(self);
             updates.spawn(async move {
@@ -542,7 +547,7 @@ impl<M: Membership> Node<M> {
         let epoch = self.epoch(chain, Some(version))?;
         let _relay = if Request::is_forward(&packet) {
             let relay = self.relays.try_acquire();
-            Some(relay.map_err(|_| unavailable("too many forwarded writes"))?)
+            Some(relay.map_err(|_| not_admitted("too many forwarded writes"))?)
         } else {
             None
         };

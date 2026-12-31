@@ -367,10 +367,11 @@ async fn an_isolated_server_stops_before_its_successors_start() -> Result<()> {
         c.clock.pass(1);
         for _ in 0..2 {
             let refused = read(address, before.clone(), "k").await;
-            assert_eq!(code(refused), StatusCode::Unavailable);
+            assert_eq!(code(refused), StatusCode::NotAdmitted);
             let refused = write(address, before.clone(), "k", 2, "bad").await;
-            assert_eq!(code(refused), StatusCode::Unavailable);
-            // An expired replica does not acknowledge replication either.
+            assert_eq!(code(refused), StatusCode::NotAdmitted);
+            // An expired replica does not acknowledge replication either. Its
+            // refusal is harmless, but the head has already staged the write.
             if lost != 1 {
                 let stuck = c.write(1, "stuck", 1, "new").await;
                 assert_eq!(code(stuck), StatusCode::Unavailable);
@@ -398,7 +399,7 @@ async fn an_isolated_server_stops_before_its_successors_start() -> Result<()> {
         // A new lease must not bring the old chain version back to life.
         old.heartbeat().await?;
         let refused = read(address, before.clone(), "k").await;
-        assert_eq!(code(refused), StatusCode::Unavailable);
+        assert_eq!(code(refused), StatusCode::NotAdmitted);
         c.settle().await;
         assert_eq!(c.serving().len(), 3);
         c.check("k", Some("new")).await;
@@ -740,7 +741,7 @@ async fn a_lost_disk_leaves_its_chain_while_the_node_keeps_its_lease() -> Result
         let status = c.servers[&lost].status().remove(0);
         assert!(!status.reads && !status.writes && status.epoch.is_none());
         let refused = c.read(lost, "k").await;
-        assert_eq!(code(refused), StatusCode::Unavailable);
+        assert_eq!(code(refused), StatusCode::NotAdmitted);
         // It keeps its lease but never offers the disk again.
         for _ in 0..5 {
             for (node, server) in &c.servers {

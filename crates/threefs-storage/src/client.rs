@@ -169,11 +169,22 @@ struct Progress {
     sent: bool,
 }
 
+/// Callers only need to know that nobody took the request in time.
+fn refused(error: ThreeFsError) -> ThreeFsError {
+    match error.code() {
+        StatusCode::NotAdmitted => unavailable(error.message()),
+        _ => error,
+    }
+}
+
 /// A failure that another server or a later attempt can avoid.
 fn transient(error: &ThreeFsError) -> bool {
     matches!(
         error.code(),
-        StatusCode::VersionMismatch | StatusCode::Unavailable | StatusCode::TimedOut
+        StatusCode::VersionMismatch
+            | StatusCode::NotAdmitted
+            | StatusCode::Unavailable
+            | StatusCode::TimedOut
     )
 }
 
@@ -228,7 +239,8 @@ impl<S: RouteSource> StorageClient<S> {
     /// error means that it had no effect, unless an earlier call timed out.
     ///
     /// A mutation that skips deduplication returns `TimedOut` as soon as its
-    /// outcome is unknown. Give it a guard on the version it replaces, and
+    /// outcome is unknown. A server that refuses it with `NotAdmitted` or
+    /// `VersionMismatch` did nothing, so those are still retried. Give it a guard on the version it replaces, and
     /// read the chunk to find out. A guard also stops a late duplicate.
     pub async fn call<R: Routed>(&self, mut request: R, budget: Duration) -> Result<R::Response> {
         let deadline = Instant::now() + budget;
@@ -268,7 +280,7 @@ impl<S: RouteSource> StorageClient<S> {
                         format!("the mutation may have taken effect: {error}"),
                     )
                 } else {
-                    error
+                    refused(error)
                 });
             }
             sleep(pause).await;
@@ -338,7 +350,7 @@ impl<S: RouteSource> StorageClient<S> {
             let pause = self.pause(turn, failures);
             failures += 1;
             if !transient(&error) || Instant::now() + pause >= deadline {
-                return Err(error);
+                return Err(refused(error));
             }
             sleep(pause).await;
         }
