@@ -4,9 +4,10 @@
 values, and a worker that turns cold replicated chunks into stripes and keeps the
 stripes healthy.
 
-`ChainSet` connects them to the replicated chains that one process coordinates.
-**Not a daemon yet:** `threefs ec-worker` still reports that it is unimplemented,
-because the storage service does not offer these operations to other processes.
+`ChainSet` connects them to the replicated chains that one process coordinates,
+and `RemoteChains` to networked storage servers. The latter follows routing. It
+repeats an update only if no server can have received or accepted it.
+**Not a daemon yet:** `threefs ec-worker` still reports that it is unimplemented.
 
 ## Stripes
 
@@ -78,6 +79,10 @@ fragments makes these tests fail.
 Ordinary writes are converted, replaced and removed. Then everything restarts with
 two fragment disks wiped, and again with every slot of a third one altered on disk.
 All values must read back exactly each time.
+
+`crates/threefs-ec/tests/remote.rs` runs the worker against six storage servers
+on loopback. It loses the head of the source chain and a fragment server, goes on
+with the survivors, and completes the work once both are back at new addresses.
 
 Limits: a chunk with damaged bytes stops the listing of its chain, so until storage
 can skip it, leftovers on that chain stay and each pass reports a failure. Values

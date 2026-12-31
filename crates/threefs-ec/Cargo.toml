@@ -14,6 +14,7 @@ bytes.workspace = true
 threefs-core.workspace = true
 threefs-mgmtd.workspace = true
 threefs-net.workspace = true
+threefs-proto.workspace = true
 threefs-storage.workspace = true
 
 [dev-dependencies]
