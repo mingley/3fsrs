@@ -11,7 +11,8 @@ use threefs_net::Transport;
 use tokio::sync::Notify;
 
 use crate::{
-    Chain, MAX_BATCH_READS, MAX_VALUE, Mutation, ReadRange, RequestId, UserQosFairQueue, batch,
+    Chain, Guard, ListPage, ListQuery, MAX_BATCH_READS, MAX_LIST_ROWS, MAX_VALUE, Mutation,
+    ReadRange, RequestId, UserQosFairQueue, Versioned, batch,
 };
 
 const MIN_CHARGE: u32 = 4096;
@@ -19,6 +20,7 @@ const MIN_CHARGE: u32 = 4096;
 // and MAX_BATCH_READS - 1 one-byte ranges. Each tiny range adds at most
 // MIN_CHARGE - 1 bytes. A batch of only tiny ranges fits in MAX_VALUE.
 const _: () = assert!(MAX_BATCH_READS * MIN_CHARGE as usize <= MAX_VALUE);
+const _: () = assert!(MAX_LIST_ROWS as u32 * MIN_CHARGE <= MAX_BATCH_CHARGE);
 const MAX_BATCH_CHARGE: u32 = MAX_VALUE as u32 + (MAX_BATCH_READS as u32 - 1) * (MIN_CHARGE - 1);
 
 fn batch_charge(ranges: &[ReadRange]) -> Result<u32> {
@@ -70,6 +72,18 @@ impl<'a, T: Transport> Dispatcher<'a, T> {
         self.chain.read(at, id).await
     }
 
+    /// See [`Self::read`] for the estimate.
+    pub async fn read_versioned(
+        &self,
+        user: Uid,
+        at: NodeId,
+        id: &ChunkId,
+        estimated_bytes: u32,
+    ) -> Result<Versioned> {
+        let _permit = self.window.acquire(user, estimated_bytes).await?;
+        self.chain.read_versioned(at, id).await
+    }
+
     /// A batch occupies one active slot. Charge each requested range before
     /// coalescing, including duplicates and overlaps. Even repeated one-byte
     /// reads therefore pay for each entry in the batch.
@@ -84,6 +98,28 @@ impl<'a, T: Transport> Dispatcher<'a, T> {
         self.chain.read_batch(at, ranges).await
     }
 
+    /// Charged like [`Self::read_batch`]. The minimum per range also pays for
+    /// a descriptor.
+    pub async fn read_batch_versioned(
+        &self,
+        user: Uid,
+        at: NodeId,
+        ranges: &[ReadRange],
+    ) -> Result<Vec<Versioned>> {
+        let charge = batch_charge(ranges)?;
+        let _permit = self.window.reserve(user, charge).await?;
+        self.chain.read_batch_versioned(at, ranges).await
+    }
+
+    /// Charge the minimum for each row requested. This does not account for
+    /// large images that a replica reads to find out what they hold.
+    pub async fn list(&self, user: Uid, at: NodeId, query: &ListQuery) -> Result<ListPage> {
+        query.validate()?;
+        let charge = u32::from(query.limit) * MIN_CHARGE;
+        let _permit = self.window.reserve(user, charge).await?;
+        self.chain.list(at, query).await
+    }
+
     /// Cancellation while queued removes the request before any RPC. After
     /// dispatch the outcome can be unknown. Retry with the same request ID
     /// and mutation when deduplication is enabled.
@@ -95,9 +131,23 @@ impl<'a, T: Transport> Dispatcher<'a, T> {
         op: Mutation,
         flags: FeatureFlags,
     ) -> Result<ChunkVer> {
+        self.update_if(user, id, request, Guard::Any, op, flags)
+            .await
+    }
+
+    /// See [`Chain::update_if`].
+    pub async fn update_if(
+        &self,
+        user: Uid,
+        id: &ChunkId,
+        request: RequestId,
+        guard: Guard,
+        op: Mutation,
+        flags: FeatureFlags,
+    ) -> Result<ChunkVer> {
         let charge = (op.checked_end()? as u32).max(MIN_CHARGE);
         let _permit = self.window.acquire(user, charge).await?;
-        self.chain.update(id, request, op, flags).await
+        self.chain.update_if(id, request, guard, op, flags).await
     }
 }
 

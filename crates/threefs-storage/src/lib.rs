@@ -8,6 +8,7 @@ mod chain;
 mod dispatch;
 mod forward;
 mod gates;
+mod list;
 mod local;
 mod qos;
 mod replica;
@@ -19,11 +20,14 @@ mod wire;
 pub use batch::{MAX_BATCH_READS, ReadRange, validate as validate_read_batch};
 pub use chain::Chain;
 pub use dispatch::Dispatcher;
+pub use list::{EntryState, ListEntry, ListPage, ListQuery, MAX_LIST_ROWS};
 pub use local::LocalChain;
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;
 pub use route::LocalRoute;
-pub use value::{MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId};
+pub use value::{
+    Content, Guard, MAX_DESCRIPTOR, MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId, Versioned,
+};
 pub use wire::MAX_KEY;
 
 use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};

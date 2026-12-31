@@ -10,11 +10,15 @@ use threefs_chunk::{Chunk, ChunkEngine, ChunkMeta, SyncPage};
 use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_proto::{MessagePacket, RawPayload};
 
-use crate::ReadRange;
 use crate::cache::{HotChunkCache, INLINE_BYTES};
+use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
+use crate::value;
 use crate::wire::{
     BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary,
     View,
+};
+use crate::{
+    Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
 };
 
 #[derive(Default)]
@@ -164,6 +168,7 @@ impl Replica {
                 })?;
                 return Ok(packet.response(body.expect("read from disk")));
             }
+            Request::List(query) => self.list(&query)?,
             Request::Inspect => self
                 .locks
                 .run(&id, true, || self.inspect(&id, false, None))?,
@@ -230,14 +235,18 @@ impl Replica {
                     .transpose();
             }
             Request::ReadBatch(ranges) => {
-                if ranges.iter().map(|r| r.len as usize).sum::<usize>() > INLINE_BYTES {
+                let requested = ranges.iter().map(|r| r.len as usize).sum::<usize>();
+                if requested > INLINE_BYTES {
                     return Ok(None);
                 }
+                // Descriptors do not count towards the requested lengths.
+                let sealed_fit = requested + ranges.len() * MAX_DESCRIPTOR <= INLINE_BYTES;
                 let body = self.read_batch(&ranges, |id| {
                     self.locks
                         .try_shared(id, || {
                             self.read_state(id, |chunk| {
-                                Ok(self.cache.hit(chunk).map(|hit| hit.image))
+                                let image = self.cache.hit(chunk).map(|hit| hit.image);
+                                Ok(image.filter(|i| sealed_fit || !value::is_sealed(i)))
                             })
                         })
                         .transpose()
@@ -318,7 +327,7 @@ impl Replica {
                 ));
             }
             let image = self.cache.verify(&chunk)?;
-            crate::value::read(&image)?;
+            value::check(&image)?;
             Ok(image.digest())
         })?;
         Ok(Summary {
@@ -381,18 +390,32 @@ impl Replica {
             let Some(state) = fetch(&ranges[group[0]].id)? else {
                 return Ok(None);
             };
-            let (version, value) = match &state {
+            let (version, content) = match &state {
                 ReadState::Visible(Some(image)) => {
-                    (Some(image.version), crate::value::read(image)?)
+                    let Versioned { version, content } = value::open(image)?;
+                    (Some(version), content)
                 }
-                _ => (None, None),
+                _ => (None, Content::Absent),
             };
             for &i in group {
                 let part = if let ReadState::Dirty(floor) = state {
                     ReadPart::Dirty(floor)
+                } else if let (Content::Sealed(descriptor), Some(version)) = (&content, version) {
+                    ReadPart::Sealed {
+                        version,
+                        descriptor: if deferred.is_some() {
+                            Bytes::copy_from_slice(descriptor)
+                        } else {
+                            descriptor.clone()
+                        },
+                    }
                 } else {
                     let range = &ranges[i];
-                    let data = value.as_ref().map(|bytes| {
+                    let value = match &content {
+                        Content::Data(bytes) => Some(bytes),
+                        _ => None,
+                    };
+                    let data = value.map(|bytes| {
                         let start = bytes.len().min(range.offset as usize);
                         let end = bytes.len().min(start + range.len as usize);
                         if deferred.is_some() {
@@ -418,6 +441,76 @@ impl Replica {
         encoder.finish().map(Some)
     }
 
+    // The engine index knows the size of an image but not what it holds, and
+    // can only return an extent whole. Without a cached header, read it all.
+    fn list(&self, query: &ListQuery) -> Result<Reply> {
+        let start = query.after.as_ref().map(list::successor);
+        let limit = usize::from(query.limit);
+        let scan = self.engine.sync_page(
+            &query.prefix,
+            start.as_ref(),
+            MAX_LIST_ROWS.into(),
+            LIST_BYTES,
+        )?;
+        if scan.entries.iter().take(limit).any(|entry| entry.pending) {
+            return self.unsettled(&scan, limit);
+        }
+        let mut page = ListPage::default();
+        let mut encoded = 0;
+        let mut loaded = 0;
+        for entry in &scan.entries {
+            let id = &entry.meta.id;
+            if page.entries.len() == limit || encoded >= LIST_BYTES || loaded >= LIST_LOAD_BYTES {
+                return Ok(Reply::Listing(page));
+            }
+            let state = self.locks.run(id, true, || {
+                self.read_state(id, |chunk| {
+                    let state = self.cache.peek(chunk).unwrap_or_else(|| {
+                        loaded += chunk.meta().len as usize;
+                        let image = Image {
+                            version: chunk.meta().version,
+                            bytes: chunk.read()?.into(),
+                        };
+                        value::describe(&image, true)
+                    })?;
+                    Ok(Some((chunk.meta().version, state)))
+                })
+            })?;
+            match state {
+                Some(ReadState::Visible(Some((version, state)))) => {
+                    if query.tombstones || state != EntryState::Removed {
+                        let row = ListEntry {
+                            id: id.clone(),
+                            version,
+                            state,
+                        };
+                        encoded += row.encoded_len();
+                        page.entries.push(row);
+                    }
+                }
+                Some(ReadState::Visible(None)) => {}
+                // Staged since the scan.
+                _ => return self.unsettled(&scan, limit),
+            }
+            page.next = Some(id.clone());
+        }
+        if scan.next.is_none() {
+            page.next = None;
+        }
+        Ok(Reply::Listing(page))
+    }
+
+    // Versions committed here never exceed the tail's, so they need no lock.
+    fn unsettled(&self, scan: &SyncPage, limit: usize) -> Result<Reply> {
+        let mut floors = Vec::new();
+        for entry in scan.entries.iter().take(limit) {
+            if let Some(chunk) = self.committed(&entry.meta.id)? {
+                floors.push((entry.meta.id.clone(), chunk.meta().version));
+            }
+        }
+        Ok(Reply::Unsettled(floors))
+    }
+
     fn inspect(&self, id: &ChunkId, verify: bool, coverage: Option<u32>) -> Result<Reply> {
         let current = self.committed(id)?;
         let pending = self.engine.pending(id);
@@ -439,7 +532,7 @@ impl Replica {
             })
             .transpose()?;
         if let (Some(len), Some(image)) = (coverage, &committed)
-            && let Some(prefix) = crate::value::covered_prefix(image, len)?
+            && let Some(prefix) = value::covered_prefix(image, len)?
         {
             return Ok(Reply::Covered(prefix));
         }
@@ -455,7 +548,7 @@ impl Replica {
     }
 
     fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
-        crate::value::read(&image)?;
+        value::check(&image)?;
         if let Some(staged) = self.engine.pending(id) {
             // A late forward can arrive after resync's clean preflight.
             // Even a byte-identical install must not bypass reverse commit
@@ -1105,6 +1198,193 @@ mod tests {
             assert!(r.handle_resident(&ask(request, 1)?).is_none());
         }
         assert!(r.locks.0.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sealed_key_never_yields_data_hot_or_cold() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(true);
+        let sealed = update(
+            Some(&image(1, b"longer than the descriptor")),
+            crate::Mutation::Seal(Bytes::from_static(b"stub")),
+        );
+        let id = ChunkId::new([1]);
+        r.engine
+            .put(id.clone(), ChunkVer(1), &image(1, b"longer").bytes)?;
+        run(&r, Request::Publish(sealed.clone()))?;
+        let part = ReadPart::Sealed {
+            version: ChunkVer(2),
+            descriptor: Bytes::from_static(b"stub"),
+        };
+        let view = Reply::View(View {
+            committed: Some(sealed.clone()),
+            pending: None,
+        });
+        let small = vec![range(1, 0, 2), range(1, 3, 1)];
+        // Interleaved ranges take the path that restores the caller's order.
+        let mixed = vec![range(1, 0, 2), range(0, 0, 1), range(1, 3, 1)];
+        let absent = ReadPart::Clean {
+            version: None,
+            data: None,
+        };
+        let cases = [
+            (Request::Read, Reply::Visible(Some(sealed)), true),
+            (Request::InspectWrite(4), view.clone(), true),
+            (
+                Request::InspectWrite(crate::MAX_VALUE as u32),
+                view.clone(),
+                true,
+            ),
+            (Request::Inspect, view, true),
+            (
+                Request::ReadBatch(small),
+                Reply::Batch(vec![part.clone(); 2]),
+                true,
+            ),
+            (
+                Request::ReadBatch(mixed),
+                Reply::Batch(vec![part.clone(), absent, part.clone()]),
+                true,
+            ),
+            // The descriptors might exceed what a worker may copy.
+            (
+                Request::ReadBatch(vec![range(1, 0, 1); 64]),
+                Reply::Batch(vec![part; 64]),
+                false,
+            ),
+        ];
+        for (request, expected, resident) in cases {
+            let packet = request.packet(CHAIN, EPOCH, &id, 9)?;
+            r.clear_cache();
+            assert_eq!(Reply::decode(&r.handle(packet.clone())?)?, expected);
+            run(&r, Request::Inspect)?;
+            run(&r, Request::Read)?;
+            assert_eq!(Reply::decode(&r.handle(packet.clone())?)?, expected);
+            let hot = r.handle_resident(&packet).transpose()?;
+            assert_eq!(hot.is_some(), resident, "{request:?}");
+            if let Some(hot) = hot {
+                assert_eq!(Reply::decode(&hot)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listings_describe_cached_and_uncached_keys_alike() -> Result<()> {
+        let disk = Disk::new();
+        let r = Replica::new(
+            Arc::new(ChunkEngine::open_with_config(
+                &disk.0,
+                threefs_chunk::EngineConfig {
+                    slot_size: 1 << 20,
+                    groups: 1,
+                },
+            )?),
+            CHAIN,
+            EPOCH,
+            false,
+        );
+        let query = |limit, tombstones| {
+            Request::List(ListQuery {
+                prefix: Bytes::new(),
+                after: None,
+                limit,
+                tombstones,
+            })
+        };
+        // The cache keeps only the header of a large written image.
+        let large = Bytes::from(vec![7; crate::MAX_VALUE]);
+        let first = image(1, b"one");
+        let mut expected = Vec::new();
+        for (key, op, state) in [
+            (
+                1,
+                crate::Mutation::Put(large),
+                EntryState::Live(crate::MAX_VALUE as u32),
+            ),
+            (2, crate::Mutation::Remove, EntryState::Removed),
+            (
+                3,
+                crate::Mutation::Seal("s".into()),
+                EntryState::Sealed("s".into()),
+            ),
+            (4, crate::Mutation::Put(Bytes::new()), EntryState::Live(0)),
+        ] {
+            let id = ChunkId::new([key]);
+            for image in [first.clone(), update(Some(&first), op)] {
+                for request in [
+                    Request::Stage(image.clone()),
+                    Request::Commit(image.version),
+                ] {
+                    r.handle(request.packet(CHAIN, EPOCH, &id, 1)?)?;
+                }
+            }
+            expected.push(ListEntry {
+                id,
+                version: ChunkVer(2),
+                state,
+            });
+        }
+        let hot = run(&r, query(9, true))?;
+        r.clear_cache();
+        assert_eq!(run(&r, query(9, true))?, hot);
+        let mut page = ListPage {
+            entries: expected,
+            next: None,
+        };
+        assert_eq!(hot, Reply::Listing(page.clone()));
+        page.entries.remove(1);
+        assert_eq!(run(&r, query(9, false))?, Reply::Listing(page.clone()));
+
+        // Rows beyond the page do not make it dirty. A skipped row counts as
+        // progress but not towards the limit.
+        let pending = Request::Stage(first).packet(CHAIN, EPOCH, &ChunkId::new([5]), 1)?;
+        r.handle(pending)?;
+        page.entries.truncate(2);
+        page.next = Some(ChunkId::new([3]));
+        assert_eq!(run(&r, query(2, false))?, Reply::Listing(page));
+        assert_eq!(
+            run(&r, query(5, false))?,
+            Reply::Unsettled((1..5).map(|k| (ChunkId::new([k]), ChunkVer(2))).collect())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_stops_after_its_share_of_disk_reads() -> Result<()> {
+        let disk = Disk::new();
+        let config = threefs_chunk::EngineConfig {
+            slot_size: 1 << 20,
+            groups: 1,
+        };
+        let engine = Arc::new(ChunkEngine::open_with_config(&disk.0, config)?);
+        let r = Replica::new(engine, CHAIN, EPOCH, true);
+        let op = crate::Mutation::Put(vec![1; crate::MAX_VALUE].into());
+        let large = update(None, op);
+        for key in 0..20 {
+            r.engine
+                .put(ChunkId::new([key]), large.version, &large.bytes)?;
+        }
+        let mut after = None;
+        let mut sizes = Vec::new();
+        loop {
+            let query = ListQuery {
+                prefix: Bytes::new(),
+                after,
+                limit: 256,
+                tombstones: false,
+            };
+            let Reply::Listing(page) = run(&r, Request::List(query))? else {
+                panic!("expected a page")
+            };
+            sizes.push(page.entries.len());
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(sizes, [9, 9, 2]);
         Ok(())
     }
 

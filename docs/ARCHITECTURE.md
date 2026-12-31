@@ -315,6 +315,32 @@ floor for each, including tombstones, before slicing replies in caller order.
 Any failed check fails the call. Each key has one visibility point. There
 is no snapshot across keys.
 
+### Guards, seals and listings
+
+`Chain::update_if` applies a mutation only if the key is absent, or is at a
+given version (zero for never written). The check follows the receipt lookup
+under the key's serialization, so retrying a write that took effect returns
+its original version. The receipt covers the guard. A failed guard returns
+`PreconditionFailed` and changes nothing. A version-guarded `Remove` writes a
+tombstone even if the key is absent, which fences any late commit that names
+the same version.
+
+`Put` replaces the whole value. `Seal` replaces it by an opaque descriptor of
+at most 4 KiB, marked by state 2 in the image header. Older images are
+unchanged. Older binaries reject a sealed image as corrupt, so do not
+downgrade once a key is sealed. Only `Put`, `Seal` and `Remove` apply to a
+sealed key. Plain reads of it fail. `read_versioned` and
+`read_batch_versioned` return the version with the data or descriptor.
+
+`Chain::list` pages through committed keys in order while writes continue.
+Pages are not snapshots. If the selected replica has a pending write for any
+key in the page, the tail answers for the whole page. A key whose first write
+has not committed there is left out. Tombstones are skipped unless requested.
+A page examines at most 256 keys and returns a cursor even if it skipped them
+all. It stops early after about 1 MiB of rows or 8 MiB of disk reads. The
+engine can only read whole extents, so describing a key whose header is not
+cached costs a full image read. One corrupt extent fails its page.
+
 ### Admission and timeouts
 
 Callers can share one [`Dispatcher`](../crates/threefs-storage/src/dispatch.rs)

@@ -3,9 +3,11 @@
 //! each client channel. Tail commit, recovery and resync therefore cannot
 //! publish a mutation without its retry decision.
 //!
-//! Version 1, network byte order. After the magic, a live bit, reserved zero,
-//! u16 receipt count and u32 logical length precede sorted fixed-width rows
-//! and the logical bytes. The outer chunk and RPC provide CRC32C protection.
+//! Version 1, network byte order. After the magic, a state byte (0 removed,
+//! 1 live data, 2 sealed descriptor), reserved zero, u16 receipt count and u32
+//! logical length precede sorted fixed-width rows and the logical bytes. The
+//! outer chunk and RPC provide CRC32C protection. Readers that predate state 2
+//! reject it as corrupt.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
@@ -13,15 +15,21 @@ use threefs_core::{
     ChannelId, ChannelSeqNum, ChunkVer, ClientId, FeatureFlags, Result, StatusCode, ThreeFsError,
 };
 
+use crate::list::EntryState;
 use crate::wire::{Image, MAX_IMAGE};
 
 /// Reserve enough metadata space even when a full-size value gains new writers.
 pub const MAX_VALUE: usize = MAX_IMAGE - 16 * 1024;
 /// Never evict a channel while an old request might still arrive.
 pub const MAX_RECEIPTS: usize = 256;
+/// The largest descriptor that [`Mutation::Seal`] accepts.
+pub const MAX_DESCRIPTOR: usize = 4096;
 
 const MAGIC: &[u8; 4] = b"3FV\x01";
 const HEADER_LEN: usize = 12;
+const REMOVED: u8 = 0;
+const LIVE: u8 = 1;
+const SEALED: u8 = 2;
 // Client, channel, sequence, resulting chunk version, SHA-256 of the mutation.
 const ROW_LEN: usize = 16 + 2 + 8 + 4 + 32;
 type Row = [u8; ROW_LEN];
@@ -51,15 +59,82 @@ pub enum Mutation {
     Truncate(u32),
     /// Increase to at least the given length, without shrinking.
     Extend(u32),
-    /// Retain the chunk version and receipts in a durable tombstone.
+    /// Retain the chunk version and receipts in a durable tombstone. Fails
+    /// with `NotFound` when there is nothing to remove, except under a
+    /// matching [`Guard::Version`]. That writes a tombstone at the next
+    /// version, so a late commit guarded by the same version cannot succeed.
     Remove,
+    /// Replace the entire value, even by a shorter one. Creates if absent.
+    Put(Bytes),
+    /// Replace the entire value by an opaque descriptor of at most
+    /// [`MAX_DESCRIPTOR`] bytes, which only versioned reads and listings
+    /// return. Creates if absent. A sealed key accepts only `Put`, `Seal`
+    /// and `Remove`. Other mutations and plain reads fail with
+    /// `InvalidArgument`.
+    Seal(Bytes),
+}
+
+/// A condition on the state that a mutation replaces. The coordinator checks
+/// it under the key's serialization, after looking for the request's receipt.
+/// An identical retry of a successful request therefore returns the original
+/// version even though its guard no longer holds. A failed guard returns
+/// `PreconditionFailed` and leaves no trace.
+///
+/// The guard is part of the request. Its receipt covers both, so reusing a
+/// sequence number with another guard is a conflict like any other reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Guard {
+    #[default]
+    Any,
+    /// Never written, or removed.
+    Absent,
+    /// The current version, including that of a tombstone. Zero means that
+    /// the key was never written.
+    Version(ChunkVer),
+}
+
+/// What a key holds at one version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Absent,
+    Data(Bytes),
+    Sealed(Bytes),
+}
+
+/// The committed state of one key. Version zero means never written. A
+/// tombstone is absent at a nonzero version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Versioned {
+    pub version: ChunkVer,
+    pub content: Content,
+}
+
+impl Versioned {
+    /// The answer for callers that expect plain data.
+    pub(crate) fn into_data(self) -> Result<Option<Bytes>> {
+        match self.content {
+            Content::Absent => Ok(None),
+            Content::Data(data) => Ok(Some(data)),
+            Content::Sealed(_) => Err(sealed()),
+        }
+    }
 }
 
 impl Mutation {
     // Tags and fixed-width arguments distinguish operations even when they
     // happen to produce identical bytes. Transport flags do not change intent.
-    fn digest(&self) -> [u8; 32] {
+    // An unguarded mutation hashes exactly as it did before guards existed.
+    // Guard tags are distinct from all operation tags, which come first there.
+    fn digest(&self, guard: Guard) -> [u8; 32] {
         let mut hash = Sha256::new();
+        match guard {
+            Guard::Any => {}
+            Guard::Absent => hash.update([7]),
+            Guard::Version(version) => {
+                hash.update([8]);
+                hash.update(version.get().to_be_bytes());
+            }
+        }
         match self {
             Self::Write { offset, data } => {
                 hash.update([1]);
@@ -75,6 +150,14 @@ impl Mutation {
                 hash.update(len.to_be_bytes());
             }
             Self::Remove => hash.update([4]),
+            Self::Put(data) => {
+                hash.update([5]);
+                hash.update(data);
+            }
+            Self::Seal(descriptor) => {
+                hash.update([6]);
+                hash.update(descriptor);
+            }
         }
         hash.finalize().into()
     }
@@ -84,10 +167,24 @@ impl Mutation {
             Self::Write { offset, data } => (*offset as usize).checked_add(data.len()),
             Self::Truncate(n) | Self::Extend(n) => Some(*n as usize),
             Self::Remove => Some(0),
+            Self::Put(data) => Some(data.len()),
+            Self::Seal(descriptor) => Some(descriptor.len()).filter(|&len| len <= MAX_DESCRIPTOR),
         };
         end.filter(|&n| n <= MAX_VALUE).ok_or_else(|| {
             ThreeFsError::new(StatusCode::InvalidArgument, "mutation exceeds chunk limit")
         })
+    }
+
+    /// The length up to which this mutation replaces a data value outright,
+    /// and so needs none of its bytes.
+    pub(crate) fn coverage(&self) -> Option<u32> {
+        match self {
+            Self::Write { offset: 0, data } if (1..=MAX_VALUE).contains(&data.len()) => {
+                Some(data.len() as u32)
+            }
+            Self::Put(_) | Self::Seal(_) => Some(MAX_VALUE as u32),
+            _ => None,
+        }
     }
 }
 
@@ -122,10 +219,19 @@ fn corrupt() -> ThreeFsError {
     )
 }
 
+fn sealed() -> ThreeFsError {
+    ThreeFsError::new(
+        StatusCode::InvalidArgument,
+        "key is sealed and holds a descriptor instead of data",
+    )
+}
+
 #[derive(Default)]
 struct Value<'a> {
     rows: &'a [Row],
+    /// The logical bytes unless removed. A descriptor if `sealed`.
     data: Option<&'a [u8]>,
+    sealed: bool,
 }
 
 impl<'a> Value<'a> {
@@ -133,27 +239,29 @@ impl<'a> Value<'a> {
         Self::decode(image, None)
     }
 
-    // Nonzero coverage is valid only for the metadata-only response to
-    // an offset-zero write. Ordinary data paths insist on a full image.
+    // Nonzero coverage is valid only for the metadata-only response to a
+    // covering mutation. Ordinary data paths insist on a full image. A
+    // descriptor never counts as covered, because a write must not replace it.
     fn decode(image: &'a Image, coverage: Option<usize>) -> Result<Self> {
         let mut input = image.bytes.as_ref();
         if input.len() < HEADER_LEN || !input.starts_with(MAGIC) || image.version.get() == 0 {
             return Err(corrupt());
         }
         input.advance(MAGIC.len());
-        let live = input.get_u8();
+        let state = input.get_u8();
         let reserved = input.get_u8();
         let count = usize::from(input.get_u16());
         let len = input.get_u32() as usize;
-        if live > 1
+        if state > SEALED
             || reserved != 0
-            || (live == 0 && len != 0)
+            || (state == REMOVED && len != 0)
+            || (state == SEALED && len > MAX_DESCRIPTOR)
             || count > MAX_RECEIPTS
             || count > image.version.get() as usize
             || len > MAX_VALUE
             || match coverage {
                 None => input.len() != count * ROW_LEN + len,
-                Some(n) => len == 0 || len > n || input.len() != count * ROW_LEN,
+                Some(n) => state != LIVE || len == 0 || len > n || input.len() != count * ROW_LEN,
             }
         {
             return Err(corrupt());
@@ -173,23 +281,59 @@ impl<'a> Value<'a> {
         }
         Ok(Self {
             rows,
-            data: (live == 1).then_some(data),
+            data: (state != REMOVED).then_some(data),
+            sealed: state == SEALED,
         })
     }
 }
 
-/// Share the immutable data slice without copying the table or logical value.
+/// Validate an image without regard to what it holds.
+pub(crate) fn check(image: &Image) -> Result<()> {
+    Value::parse(image).map(|_| ())
+}
+
+/// Share the immutable bytes without copying the table or logical value.
+pub(crate) fn open(image: &Image) -> Result<Versioned> {
+    let value = Value::parse(image)?;
+    let bytes = value.data.map(|data| image.bytes.slice_ref(data));
+    Ok(Versioned {
+        version: image.version,
+        content: match bytes {
+            None => Content::Absent,
+            Some(descriptor) if value.sealed => Content::Sealed(descriptor),
+            Some(data) => Content::Data(data),
+        },
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn read(image: &Image) -> Result<Option<Bytes>> {
-    Ok(Value::parse(image)?
-        .data
-        .map(|data| image.bytes.slice_ref(data)))
+    open(image)?.into_data()
+}
+
+/// Describe a full image, or one whose covered data was cut off, for a
+/// listing. A descriptor is copied so that it does not pin the image.
+pub(crate) fn describe(image: &Image, full: bool) -> Result<EntryState> {
+    let value = Value::decode(image, (!full).then_some(MAX_VALUE))?;
+    Ok(match value.data {
+        None => EntryState::Removed,
+        Some(descriptor) if value.sealed => EntryState::Sealed(Bytes::copy_from_slice(descriptor)),
+        // A prefix lacks the bytes. Its validated header has the length.
+        Some(_) => EntryState::Live((&image.bytes[8..HEADER_LEN]).get_u32()),
+    })
+}
+
+/// Reads only the state byte. The caller validates the image before use.
+pub(crate) fn is_sealed(image: &Image) -> bool {
+    image.bytes.get(MAGIC.len()) == Some(&SEALED)
 }
 
 /// Keep the original header and every retry receipt. The resulting prefix
 /// is intentionally invalid as an ordinary image because data is missing.
 pub(crate) fn covered_prefix(image: &Image, coverage: u32) -> Result<Option<Image>> {
-    let data = Value::parse(image)?.data.unwrap_or_default();
-    if data.is_empty() || data.len() > coverage as usize {
+    let value = Value::parse(image)?;
+    let data = value.data.unwrap_or_default();
+    if value.sealed || data.is_empty() || data.len() > coverage as usize {
         return Ok(None);
     }
     Ok(Some(Image {
@@ -207,35 +351,37 @@ pub(crate) fn draft_covered(
     old: &Image,
     prefix: BytesMut,
     request: RequestId,
+    guard: Guard,
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome<Draft>> {
-    let Mutation::Write { offset: 0, data } = op else {
-        return Err(corrupt());
-    };
-    // Since old.len() <= data.len(), applying to an empty live data slice
-    // produces exactly the same bytes and retry decision as a full read.
-    let previous = Value::decode(old, Some(data.len()))?;
-    apply_to(old.version.get(), previous, prefix, request, op, flags)
+    let coverage = op.coverage().ok_or_else(corrupt)?;
+    // The mutation replaces every old byte, so applying it to an empty live
+    // data slice produces exactly the same bytes and decision as a full read.
+    let previous = Value::decode(old, Some(coverage as usize))?;
+    let version = old.version.get();
+    apply_to(version, previous, prefix, request, guard, op, flags)
 }
 
 pub(crate) fn draft(
     previous: Option<&Image>,
     prefix: BytesMut,
     request: RequestId,
+    guard: Guard,
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome<Draft>> {
     let current = previous.map_or(0, |image| image.version.get());
     let value = previous.map(Value::parse).transpose()?.unwrap_or_default();
-    apply_to(current, value, prefix, request, op, flags)
+    apply_to(current, value, prefix, request, guard, op, flags)
 }
 
 fn apply_to(
     current: u32,
-    Value { rows, data }: Value<'_>,
+    Value { rows, data, sealed }: Value<'_>,
     prefix: BytesMut,
     request: RequestId,
+    guard: Guard,
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome<Draft>> {
@@ -249,7 +395,7 @@ fn apply_to(
             match rows.binary_search_by_key(&request.key(), |r| receipt(r).0.key()) {
                 Ok(index) => {
                     let (prior, version, expected) = receipt(&rows[index]);
-                    if request.sequence == prior.sequence && expected == op.digest() {
+                    if request.sequence == prior.sequence && expected == op.digest(guard) {
                         return Ok(Outcome::Duplicate(version));
                     }
                     if request.sequence <= prior.sequence {
@@ -266,7 +412,25 @@ fn apply_to(
         )
     };
 
-    if data.is_none() && !matches!(op, Mutation::Write { .. }) {
+    let holds = match guard {
+        Guard::Any => true,
+        Guard::Absent => data.is_none(),
+        Guard::Version(version) => version.get() == current,
+    };
+    if !holds {
+        return Err(ThreeFsError::new(
+            StatusCode::PreconditionFailed,
+            format!("guard {guard:?} does not hold at version {current}"),
+        ));
+    }
+    let allowed = match op {
+        Mutation::Put(_) | Mutation::Seal(_) => true,
+        Mutation::Remove => data.is_some() || matches!(guard, Guard::Version(_)),
+        _ if sealed => return Err(self::sealed()),
+        Mutation::Write { .. } => true,
+        Mutation::Truncate(_) | Mutation::Extend(_) => data.is_some(),
+    };
+    if !allowed {
         return Err(ThreeFsError::new(StatusCode::NotFound, "chunk not found"));
     }
     let count = rows.len() + usize::from(replacement.as_ref().is_some_and(|r| r.is_empty()));
@@ -279,7 +443,12 @@ fn apply_to(
     let old = data.unwrap_or_default();
     let len = match op {
         Mutation::Write { .. } | Mutation::Extend(_) => old.len().max(end),
-        Mutation::Truncate(_) | Mutation::Remove => end,
+        Mutation::Truncate(_) | Mutation::Remove | Mutation::Put(_) | Mutation::Seal(_) => end,
+    };
+    let state = match op {
+        Mutation::Remove => REMOVED,
+        Mutation::Seal(_) => SEALED,
+        _ => LIVE,
     };
     let version = ChunkVer(current.checked_add(1).ok_or_else(|| {
         ThreeFsError::new(StatusCode::VersionMismatch, "chunk version exhausted")
@@ -291,7 +460,7 @@ fn apply_to(
     out.put_u32(version.get());
     out.put_u32(size as u32);
     out.put_slice(MAGIC);
-    out.put_u8(u8::from(!matches!(op, Mutation::Remove)));
+    out.put_u8(state);
     out.put_u8(0);
     out.put_u16(count as u16);
     out.put_u32(len as u32);
@@ -301,22 +470,26 @@ fn apply_to(
         out.put_u16(request.channel.get());
         out.put_u64(request.sequence.get());
         out.put_u32(version.get());
-        out.put_slice(&op.digest());
+        out.put_slice(&op.digest(guard));
         out.put_slice(rows[range.end..].as_flattened());
     } else {
         out.put_slice(rows.as_flattened());
     }
 
     // Build the new value once. Avoid copying any overwritten bytes.
-    if let Mutation::Write { offset, data } = op {
-        let start = *offset as usize;
-        out.put_slice(&old[..start.min(old.len())]);
-        out.resize(total - len + start, 0);
-        out.put_slice(data);
-        out.put_slice(&old[end.min(old.len())..]);
-    } else {
-        out.put_slice(&old[..len.min(old.len())]);
-        out.resize(total, 0);
+    match op {
+        Mutation::Write { offset, data } => {
+            let start = *offset as usize;
+            out.put_slice(&old[..start.min(old.len())]);
+            out.resize(total - len + start, 0);
+            out.put_slice(data);
+            out.put_slice(&old[end.min(old.len())..]);
+        }
+        Mutation::Put(bytes) | Mutation::Seal(bytes) => out.put_slice(bytes),
+        _ => {
+            out.put_slice(&old[..len.min(old.len())]);
+            out.resize(total, 0);
+        }
     }
     debug_assert_eq!(out.len(), total);
     Ok(Outcome::Update(Draft {
@@ -346,7 +519,18 @@ pub(crate) fn apply(
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome> {
-    Ok(draft(previous, BytesMut::new(), request, op, flags)?.image())
+    apply_guarded(previous, request, Guard::Any, op, flags)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_guarded(
+    previous: Option<&Image>,
+    request: RequestId,
+    guard: Guard,
+    op: &Mutation,
+    flags: FeatureFlags,
+) -> Result<Outcome> {
+    Ok(draft(previous, BytesMut::new(), request, guard, op, flags)?.image())
 }
 
 #[cfg(test)]
@@ -356,7 +540,7 @@ pub(crate) fn apply_covered(
     op: &Mutation,
     flags: FeatureFlags,
 ) -> Result<Outcome> {
-    Ok(draft_covered(old, BytesMut::new(), request, op, flags)?.image())
+    Ok(draft_covered(old, BytesMut::new(), request, Guard::Any, op, flags)?.image())
 }
 
 #[cfg(test)]
@@ -651,5 +835,244 @@ mod tests {
         let second = HEADER_LEN + ROW_LEN;
         bytes.copy_within(HEADER_LEN..second, second);
         reject(bytes.into());
+    }
+    // Written by the version that knew neither guards nor sealed keys: a write
+    // of "abc" at offset two, then a truncate, an extend and a remove.
+    const OLD_IMAGES: [&str; 4] = [
+        "3346560101000001000000050000000000000000000000000000000100020000000000000003000000015e60ca67b5cf4a036a82d8d345a3bf8315be06d2a2df4a3ac751efea9989ead10000616263",
+        "3346560101000002000000040000000000000000000000000000000100020000000000000003000000015e60ca67b5cf4a036a82d8d345a3bf8315be06d2a2df4a3ac751efea9989ead1000000000000000000000000000000010004000000000000000100000002dc3098e400618330f38b19e9200adf7ffb96843fa83c491cf67f34a790bbcfe100006162",
+        "3346560101000002000000060000000000000000000000000000000100020000000000000003000000015e60ca67b5cf4a036a82d8d345a3bf8315be06d2a2df4a3ac751efea9989ead100000000000000000000000000000001000400000000000000020000000398a76d32dc75c1aa15c05110efdfe87181e13cb1650213061c43d84786d2498a000061620000",
+        "3346560100000002000000000000000000000000000000000000000100020000000000000003000000015e60ca67b5cf4a036a82d8d345a3bf8315be06d2a2df4a3ac751efea9989ead1000000000000000000000000000000010004000000000000000300000004e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+    ];
+
+    #[test]
+    fn images_from_before_guards_and_seals_read_retry_and_reproduce_exactly() -> Result<()> {
+        let steps = [
+            (id(1, 2, 3), write(2, "abc"), Some("\0\0abc")),
+            (id(1, 4, 1), Mutation::Truncate(4), Some("\0\0ab")),
+            (id(1, 4, 2), Mutation::Extend(6), Some("\0\0ab\0\0")),
+            (id(1, 4, 3), Mutation::Remove, None),
+        ];
+        let mut previous: Option<Image> = None;
+        for (n, (hex, (request, op, value))) in OLD_IMAGES.into_iter().zip(steps).enumerate() {
+            let bytes: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            let old = Image {
+                version: ChunkVer(n as u32 + 1),
+                bytes: bytes.into(),
+            };
+            assert_eq!(read(&old)?.as_deref(), value.map(str::as_bytes));
+            assert_eq!(update(previous.as_ref(), request, op.clone()), old);
+            assert_eq!(
+                apply(Some(&old), request, &op, FeatureFlags::DEFAULT)?,
+                Outcome::Duplicate(old.version)
+            );
+            previous = Some(old);
+        }
+        Ok(())
+    }
+
+    fn code(result: Result<Outcome>) -> StatusCode {
+        result.unwrap_err().code()
+    }
+
+    #[test]
+    fn guards_hold_only_for_the_state_they_name() -> Result<()> {
+        let live = update(None, id(1, 1, 1), write(0, "x"));
+        let gone = update(Some(&live), id(1, 1, 2), Mutation::Remove);
+        let stub = update(Some(&gone), id(1, 1, 3), Mutation::Seal("s".into()));
+        for (previous, version, absent) in [
+            (None, 0, true),
+            (Some(&live), 1, false),
+            (Some(&gone), 2, true),
+            (Some(&stub), 3, false),
+        ] {
+            for op in [Mutation::Put("y".into()), Mutation::Seal("y".into())] {
+                let run =
+                    |guard| apply_guarded(previous, id(1, 1, 9), guard, &op, FeatureFlags::DEFAULT);
+                assert!(run(Guard::Any).is_ok());
+                assert_eq!(run(Guard::Absent).is_ok(), absent);
+                for v in 0..5 {
+                    let result = run(Guard::Version(ChunkVer(v)));
+                    if v == version {
+                        assert!(matches!(result?, Outcome::Update(_)));
+                    } else {
+                        assert_eq!(code(result), StatusCode::PreconditionFailed);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_receipt_outlives_its_guard_and_covers_it() -> Result<()> {
+        let flags = FeatureFlags::DEFAULT;
+        let op = Mutation::Put("a".into());
+        let first = id(1, 1, 1);
+        let guard = Guard::Version(ChunkVer(0));
+        let Outcome::Update(image) = apply_guarded(None, first, guard, &op, flags)? else {
+            panic!("expected an update")
+        };
+        // Neither the first write nor one from another channel holds it now.
+        let later = update(Some(&image), id(2, 1, 1), write(0, "b"));
+        for current in [&image, &later] {
+            assert_eq!(
+                apply_guarded(Some(current), first, guard, &op, flags)?,
+                Outcome::Duplicate(ChunkVer(1))
+            );
+            for other in [Guard::Any, Guard::Absent, Guard::Version(ChunkVer(1))] {
+                assert_eq!(
+                    code(apply_guarded(Some(current), first, other, &op, flags)),
+                    StatusCode::VersionMismatch
+                );
+            }
+            assert_eq!(
+                code(apply_guarded(
+                    Some(current),
+                    first,
+                    guard,
+                    &op,
+                    FeatureFlags::SKIP_DEDUPLICATION
+                )),
+                StatusCode::PreconditionFailed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_guarded_remove_fences_even_an_absent_key() -> Result<()> {
+        let flags = FeatureFlags::DEFAULT;
+        let remove = |old: Option<&Image>, guard| {
+            apply_guarded(old, id(1, 1, 9), guard, &Mutation::Remove, flags)
+        };
+        let at = |v| Guard::Version(ChunkVer(v));
+        let live = update(None, id(1, 1, 1), write(0, "x"));
+        let gone = update(Some(&live), id(1, 1, 2), Mutation::Remove);
+        for (old, version) in [(None, 0), (Some(&gone), 2)] {
+            for guard in [Guard::Any, Guard::Absent] {
+                assert_eq!(code(remove(old, guard)), StatusCode::NotFound);
+            }
+            assert_eq!(code(remove(old, at(7))), StatusCode::PreconditionFailed);
+            let Outcome::Update(fence) = remove(old, at(version))? else {
+                panic!("expected a tombstone")
+            };
+            assert_eq!(fence.version, ChunkVer(version + 1));
+            assert_eq!(read(&fence)?, None);
+            let commit = Mutation::Seal("late".into());
+            assert_eq!(
+                code(apply_guarded(
+                    Some(&fence),
+                    id(5, 5, 5),
+                    at(version),
+                    &commit,
+                    flags
+                )),
+                StatusCode::PreconditionFailed
+            );
+        }
+        for op in [Mutation::Truncate(1), Mutation::Extend(1)] {
+            assert_eq!(
+                code(apply_guarded(None, id(1, 1, 1), at(0), &op, flags)),
+                StatusCode::NotFound
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sealed_key_accepts_only_whole_replacements_and_removal() -> Result<()> {
+        let flags = FeatureFlags::DEFAULT;
+        let next = id(1, 1, 9);
+        let live = update(None, id(1, 1, 1), write(0, "a longer value"));
+        for descriptor in [Bytes::new(), vec![3; MAX_DESCRIPTOR].into()] {
+            let image = update(Some(&live), id(1, 1, 2), Mutation::Seal(descriptor.clone()));
+            assert_eq!(image.bytes[4], SEALED);
+            assert_eq!(open(&image)?.content, Content::Sealed(descriptor.clone()));
+            assert_eq!(
+                read(&image).unwrap_err().code(),
+                StatusCode::InvalidArgument
+            );
+            check(&image)?;
+            assert!(covered_prefix(&image, u32::MAX)?.is_none());
+            // Even a header with the data cut off must not pass for covered.
+            let cut = Image {
+                version: image.version,
+                bytes: image.bytes.slice(..image.bytes.len() - descriptor.len()),
+            };
+            assert!(!is_covered(&cut, MAX_VALUE as u32));
+            for op in [
+                write(0, "a value that covers a small descriptor"),
+                write(0, ""),
+                write(3, "x"),
+                Mutation::Truncate(0),
+                Mutation::Extend(0),
+            ] {
+                assert_eq!(
+                    code(apply(Some(&image), next, &op, flags)),
+                    StatusCode::InvalidArgument
+                );
+            }
+            let put = update(Some(&image), next, Mutation::Put("ok".into()));
+            assert_eq!(read(&put)?.unwrap(), "ok");
+            let seal = update(Some(&image), next, Mutation::Seal("new".into()));
+            assert_eq!(open(&seal)?.content, Content::Sealed("new".into()));
+            assert_eq!(read(&update(Some(&image), next, Mutation::Remove))?, None);
+        }
+        for op in [
+            Mutation::Seal(vec![0; MAX_DESCRIPTOR + 1].into()),
+            Mutation::Put(vec![0; MAX_VALUE + 1].into()),
+        ] {
+            assert_eq!(
+                code(apply(None, next, &op, flags)),
+                StatusCode::InvalidArgument
+            );
+        }
+        // An image cannot claim a longer descriptor either.
+        let mut bytes = update(
+            None,
+            next,
+            Mutation::Put(vec![0; MAX_DESCRIPTOR + 1].into()),
+        )
+        .bytes
+        .to_vec();
+        bytes[4] = SEALED;
+        let bad = Image {
+            version: ChunkVer(1),
+            bytes: bytes.into(),
+        };
+        assert_eq!(
+            check(&bad).unwrap_err().code(),
+            StatusCode::ChecksumMismatch
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacements_agree_with_and_without_the_old_bytes() -> Result<()> {
+        let flags = FeatureFlags::DEFAULT;
+        let old = update(None, id(1, 1, 5), write(0, "a longer value"));
+        let prefix = covered_prefix(&old, MAX_VALUE as u32)?.unwrap();
+        for op in [Mutation::Put("new".into()), Mutation::Seal("new".into())] {
+            for request in [id(1, 1, 5), id(1, 1, 6), id(2, 1, 1)] {
+                for guard in [
+                    Guard::Any,
+                    Guard::Absent,
+                    Guard::Version(ChunkVer(0)),
+                    Guard::Version(ChunkVer(1)),
+                ] {
+                    let covered =
+                        draft_covered(&prefix, BytesMut::new(), request, guard, &op, flags);
+                    assert_eq!(
+                        covered.map(Outcome::image).map_err(|e| e.code()),
+                        apply_guarded(Some(&old), request, guard, &op, flags).map_err(|e| e.code())
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

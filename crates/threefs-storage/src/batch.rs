@@ -2,11 +2,10 @@
 //! scatter the response into the original order. The request budget applies
 //! before merging so duplicates cannot defeat admission accounting.
 
-use bytes::Bytes;
-use threefs_core::{ChunkId, Result, StatusCode, ThreeFsError};
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 
 use crate::wire::ReadPart;
-use crate::{MAX_KEY, MAX_VALUE};
+use crate::{Content, MAX_KEY, MAX_VALUE, Versioned};
 
 /// Maximum number of ranges, including duplicates, in one read batch.
 pub const MAX_BATCH_READS: usize = 128;
@@ -78,21 +77,35 @@ impl<'a> Plan<'a> {
     }
 
     /// Expand by slicing the immutable reply. A short read of a merged span
-    /// may leave some requested subranges completely beyond EOF.
-    pub fn scatter(&self, parts: &[ReadPart]) -> Result<Vec<Option<Bytes>>> {
+    /// may leave some requested subranges completely beyond EOF. A descriptor
+    /// is not subject to ranges and always returned whole.
+    pub fn scatter<T>(
+        &self,
+        parts: &[ReadPart],
+        finish: impl Fn(Versioned) -> Result<T>,
+    ) -> Result<Vec<T>> {
         self.input
             .iter()
             .zip(&self.slots)
             .map(|(item, &slot)| {
-                let Some(ReadPart::Clean { data, .. }) = parts.get(slot) else {
-                    return Err(invalid("unresolved range response"));
+                let (version, content) = match parts.get(slot) {
+                    Some(ReadPart::Clean { version, data }) => {
+                        let content = data.as_ref().map_or(Content::Absent, |value| {
+                            let offset = (item.offset - self.ranges[slot].offset) as usize;
+                            Content::Data(value.slice(
+                                offset.min(value.len())
+                                    ..(offset + item.len as usize).min(value.len()),
+                            ))
+                        });
+                        (version.unwrap_or(ChunkVer(0)), content)
+                    }
+                    Some(ReadPart::Sealed {
+                        version,
+                        descriptor,
+                    }) => (*version, Content::Sealed(descriptor.clone())),
+                    _ => return Err(invalid("unresolved range response")),
                 };
-                Ok(data.as_ref().map(|value| {
-                    let offset = (item.offset - self.ranges[slot].offset) as usize;
-                    value.slice(
-                        offset.min(value.len())..(offset + item.len as usize).min(value.len()),
-                    )
-                }))
+                finish(Versioned { version, content })
             })
             .collect()
     }
@@ -121,6 +134,7 @@ pub(crate) fn check_reply(ranges: &[ReadRange], parts: &[ReadPart]) -> Result<()
                         data: y,
                     },
                 ) => a == b && x.is_some() == y.is_some(),
+                (ReadPart::Sealed { .. }, ReadPart::Sealed { .. }) => &parts[i - 1] == part,
                 _ => false,
             };
             if !consistent {
@@ -149,11 +163,15 @@ pub(crate) fn resolve(parts: &mut [ReadPart], tail: Vec<ReadPart>) -> Result<()>
     let mut answers = tail.into_iter();
     for part in parts {
         if let ReadPart::Dirty(floor) = part {
-            let Some(answer @ ReadPart::Clean { version, .. }) = answers.next() else {
-                return Err(ThreeFsError::new(
-                    StatusCode::TransactionConflict,
-                    "expected clean range from tail",
-                ));
+            let (answer, version) = match answers.next() {
+                Some(answer @ ReadPart::Clean { version, .. }) => (answer, version),
+                Some(answer @ ReadPart::Sealed { version, .. }) => (answer, Some(version)),
+                _ => {
+                    return Err(ThreeFsError::new(
+                        StatusCode::TransactionConflict,
+                        "expected clean range from tail",
+                    ));
+                }
             };
             if version < *floor {
                 return Err(ThreeFsError::new(
@@ -173,7 +191,7 @@ pub(crate) fn resolve(parts: &mut [ReadPart], tail: Vec<ReadPart>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use threefs_core::ChunkVer;
+    use bytes::Bytes;
     fn range(id: u8, offset: u32, len: u32) -> ReadRange {
         ReadRange {
             id: ChunkId::new([id]),
@@ -230,7 +248,7 @@ mod tests {
                 );
             }
             check_reply(&plan.ranges, &parts)?;
-            let results = plan.scatter(&parts)?;
+            let results = plan.scatter(&parts, Versioned::into_data)?;
             assert_eq!(results.len(), n);
             for (item, value) in input.iter().zip(results) {
                 assert_eq!(value.unwrap().as_ref(), reference(item));

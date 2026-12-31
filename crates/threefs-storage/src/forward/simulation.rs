@@ -3,7 +3,7 @@
 //! threads or wall clocks participate in scheduling the failure cuts.
 
 use super::{Successor, handle};
-use crate::{Chain, Mutation, Replica, RequestId, wire::Request};
+use crate::{Chain, Content, Guard, Mutation, Replica, RequestId, wire::Request};
 use std::fs;
 use std::future::ready;
 use std::path::PathBuf;
@@ -53,7 +53,7 @@ impl Drop for Cluster {
     }
 }
 
-async fn run(seed: u64) -> Result<()> {
+async fn run(seed: u64, replace: fn(&'static str) -> Mutation) -> Result<()> {
     let net = SimNetwork::new(
         seed,
         SimConfig {
@@ -132,19 +132,21 @@ async fn run(seed: u64) -> Result<()> {
     for (index, (from, to, committed, pending)) in cuts.into_iter().enumerate() {
         let key = ChunkId::new([index as u8]);
         let write = |sequence, value: &'static str| {
-            writer.update(
+            writer.update_if(
                 &key,
                 RequestId {
                     client: ClientId(1),
                     channel: ChannelId(1),
                     sequence: ChannelSeqNum(sequence),
                 },
-                Mutation::Write {
-                    offset: 0,
-                    data: value.into(),
-                },
+                Guard::Version(ChunkVer(sequence as u32 - 1)),
+                replace(value),
                 FeatureFlags::DEFAULT,
             )
+        };
+        let content = |value: &'static str| match replace(value) {
+            Mutation::Seal(descriptor) => Content::Sealed(descriptor),
+            _ => Content::Data(value.into()),
         };
         assert_eq!(write(1, "old").await?, ChunkVer(1));
         if from == WRITER || to == WRITER {
@@ -163,13 +165,16 @@ async fn run(seed: u64) -> Result<()> {
                 pending[i].then_some(ChunkVer(2))
             );
             let visible = if committed[2] == 2 { "new" } else { "old" };
-            assert_eq!(reader.read(peer, &key).await?.unwrap(), visible);
+            let seen = reader.read_versioned(peer, &key).await?;
+            assert_eq!(seen.version, ChunkVer(committed[2]));
+            assert_eq!(seen.content, content(visible));
         }
         net.heal(from, to);
         assert_eq!(write(2, "new").await?, ChunkVer(2));
         assert_eq!(write(2, "new").await?, ChunkVer(2));
         for peer in [A, B, C] {
-            assert_eq!(reader.read(peer, &key).await?.unwrap(), "new");
+            let seen = reader.read_versioned(peer, &key).await?;
+            assert_eq!(seen.content, content("new"));
         }
         assert_eq!(write(3, "next").await?, ChunkVer(3));
     }
@@ -180,7 +185,16 @@ async fn run(seed: u64) -> Result<()> {
 #[tokio::test]
 async fn all_six_directed_cuts_preserve_tail_visibility_and_retry() -> Result<()> {
     for seed in [0, 17, 1013, u64::MAX] {
-        run(seed).await?;
+        for replace in [
+            |data: &'static str| Mutation::Write {
+                offset: 0,
+                data: data.into(),
+            },
+            |data: &'static str| Mutation::Put(data.into()),
+            |data: &'static str| Mutation::Seal(data.into()),
+        ] {
+            run(seed, replace).await?;
+        }
     }
     Ok(())
 }

@@ -11,9 +11,9 @@ use threefs_proto::{MessagePacket, RawPayload};
 use tokio::sync::RwLock;
 
 use crate::gates::KeyGates;
-use crate::value::{self, Mutation, Outcome, RequestId};
+use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
 use crate::wire::{self, Image, MAX_PAGE, Manifest, ReadPart, Reply, Request, Summary, View};
-use crate::{ReadRange, batch};
+use crate::{EntryState, ListPage, ListQuery, ReadRange, batch};
 
 /// A single coordinator for an ordered set of durable replicas. Share this
 /// instance between writers. Never attach an empty or stale disk as a serving
@@ -157,7 +157,7 @@ impl<T: Transport> Chain<T> {
             if previous.checked_add(1) != Some(image.version.get()) {
                 return Err(conflict("nonconsecutive pending image"));
             }
-            value::read(&image)?;
+            value::check(&image)?;
             let body = image.body(self.chain, self.epoch, id)?;
             self.propagate(id, image.version, body, true).await?;
             return Ok(Some(image));
@@ -184,21 +184,34 @@ impl<T: Transport> Chain<T> {
         op: Mutation,
         flags: FeatureFlags,
     ) -> Result<ChunkVer> {
+        self.update_if(id, request, Guard::Any, op, flags).await
+    }
+
+    /// Like [`Self::update`], but only if `guard` holds for the state that
+    /// the mutation would replace. Fails with `PreconditionFailed` otherwise.
+    /// Retry an ambiguous error with the same guard as well. With
+    /// deduplication skipped, a retry of a write that took effect sees its own
+    /// new version and fails the guard.
+    pub async fn update_if(
+        &self,
+        id: &ChunkId,
+        request: RequestId,
+        guard: Guard,
+        op: Mutation,
+        flags: FeatureFlags,
+    ) -> Result<ChunkVer> {
         let _serving = self.maintenance.read().await;
         let _key = self.serial.lock(id).await;
-        let query = match &op {
-            Mutation::Write { offset: 0, data } if (1..=value::MAX_VALUE).contains(&data.len()) => {
-                Request::InspectWrite(data.len() as u32)
-            }
-            _ => Request::Inspect,
-        };
+        let query = op
+            .coverage()
+            .map_or(Request::Inspect, Request::InspectWrite);
         // Build the next image inside the request that will carry it.
         let prefix = wire::image_prefix(self.chain, self.epoch, id)?;
         let outcome = match self.rpc(self.peers[0], id, query).await? {
-            Reply::Covered(old) => value::draft_covered(&old, prefix, request, &op, flags)?,
+            Reply::Covered(old) => value::draft_covered(&old, prefix, request, guard, &op, flags)?,
             Reply::View(head) => {
                 let previous = self.finish_pending(id, head).await?;
-                value::draft(previous.as_ref(), prefix, request, &op, flags)?
+                value::draft(previous.as_ref(), prefix, request, guard, &op, flags)?
             }
             _ => return Err(invalid("expected head state")),
         };
@@ -214,7 +227,13 @@ impl<T: Transport> Chain<T> {
 
     /// Read clean data locally at the selected replica. If that replica has
     /// staged a write, only the tail can decide which version is visible.
+    /// A sealed key fails with `InvalidArgument`.
     pub async fn read(&self, at: NodeId, id: &ChunkId) -> Result<Option<Bytes>> {
+        self.read_versioned(at, id).await?.into_data()
+    }
+
+    /// Like [`Self::read`], with the version and for any kind of content.
+    pub async fn read_versioned(&self, at: NodeId, id: &ChunkId) -> Result<Versioned> {
         if !self.peers.contains(&at) {
             return Err(invalid("read outside the serving chain"));
         }
@@ -232,7 +251,70 @@ impl<T: Transport> Chain<T> {
             }
             _ => return Err(invalid("expected a clean read or a non-tail redirect")),
         };
-        image.as_ref().map_or(Ok(None), value::read)
+        image.as_ref().map_or(
+            Ok(Versioned {
+                version: ChunkVer(0),
+                content: Content::Absent,
+            }),
+            value::open,
+        )
+    }
+
+    async fn fetch_list(&self, at: NodeId, query: &ListQuery) -> Result<Reply> {
+        // The common key only has to be valid.
+        let request = Request::List(query.clone());
+        let reply = self.rpc(at, &ChunkId::new(b"_"), request).await?;
+        if let Reply::Listing(page) = &reply {
+            query.check(page)?;
+        }
+        Ok(reply)
+    }
+
+    /// List keys in order at the selected replica, a page at a time, without
+    /// holding up writes. Follow [`ListPage::next`] until it is `None`. A page
+    /// can be empty before that, for example within a run of tombstones.
+    ///
+    /// Every row is a committed state, as [`Self::read`] would see it. If any
+    /// key of the page has a write in flight at the replica, the tail answers
+    /// for the whole page instead. A new key appears once its first write
+    /// commits at the tail. Tombstones are skipped unless requested.
+    ///
+    /// A page returns at most `limit` rows, examines at most
+    /// [`crate::MAX_LIST_ROWS`] keys and stops early after about 1 MiB of rows
+    /// or 8 MiB read from disk. A replica has to read the complete stored
+    /// image of each key whose header is not in its cache, so listing large
+    /// cold values costs as much as reading them.
+    pub async fn list(&self, at: NodeId, query: &ListQuery) -> Result<ListPage> {
+        if !self.peers.contains(&at) {
+            return Err(invalid("list outside the serving chain"));
+        }
+        query.validate()?;
+        let _serving = self.maintenance.read().await;
+        let floors = match self.fetch_list(at, query).await? {
+            Reply::Listing(page) => return Ok(page),
+            Reply::Unsettled(floors) if at != self.tail() => floors,
+            _ => return Err(invalid("expected a listing or a non-tail redirect")),
+        };
+        // Ask for tombstones to check that no version regressed.
+        let all = ListQuery {
+            tombstones: true,
+            ..query.clone()
+        };
+        let Reply::Listing(mut page) = self.fetch_list(self.tail(), &all).await? else {
+            return Err(conflict("tail cannot contain pending writes"));
+        };
+        for (id, floor) in &floors {
+            if page.next.as_ref().is_none_or(|next| id <= next) {
+                let row = page.entries.binary_search_by(|row| row.id.cmp(id));
+                if row.map_or(true, |i| page.entries[i].version < *floor) {
+                    return Err(diverged());
+                }
+            }
+        }
+        if !query.tombstones {
+            page.entries.retain(|row| row.state != EntryState::Removed);
+        }
+        Ok(page)
     }
 
     async fn fetch_ranges(&self, at: NodeId, ranges: &[ReadRange]) -> Result<Vec<ReadPart>> {
@@ -250,8 +332,29 @@ impl<T: Transport> Chain<T> {
     ///
     /// Each key is read at one version. Different keys can linearize at
     /// different times. All dirty keys share a single follow-up RPC to
-    /// the tail. Any failure rejects the entire result.
+    /// the tail. Any failure rejects the entire result, including a sealed
+    /// key, which fails with `InvalidArgument`.
     pub async fn read_batch(&self, at: NodeId, ranges: &[ReadRange]) -> Result<Vec<Option<Bytes>>> {
+        self.gather(at, ranges, Versioned::into_data).await
+    }
+
+    /// Like [`Self::read_batch`], with the version of each key and for any
+    /// kind of content. Ranges do not apply to a sealed key, which yields its
+    /// complete descriptor. Descriptors do not count towards the byte limit.
+    pub async fn read_batch_versioned(
+        &self,
+        at: NodeId,
+        ranges: &[ReadRange],
+    ) -> Result<Vec<Versioned>> {
+        self.gather(at, ranges, Ok).await
+    }
+
+    async fn gather<R>(
+        &self,
+        at: NodeId,
+        ranges: &[ReadRange],
+        finish: impl Fn(Versioned) -> Result<R>,
+    ) -> Result<Vec<R>> {
         if !self.peers.contains(&at) {
             return Err(invalid("read outside the serving chain"));
         }
@@ -272,7 +375,7 @@ impl<T: Transport> Chain<T> {
             let answers = self.fetch_ranges(self.tail(), &dirty).await?;
             batch::resolve(&mut parts, answers)?;
         }
-        plan.scatter(&parts)
+        plan.scatter(&parts, finish)
     }
 
     async fn page(

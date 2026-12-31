@@ -269,6 +269,9 @@ pub enum StatusCode {
     FileTooLarge = 19,
     /// The operation needs a regular file.
     NotFile = 20,
+    /// The caller's condition on current state does not hold. The operation
+    /// had no effect. Read the state again before deciding what to do.
+    PreconditionFailed = 21,
 }
 
 impl From<StatusCode> for u16 {
@@ -302,6 +305,7 @@ impl TryFrom<u16> for StatusCode {
             18 => Ok(Self::LockHeld),
             19 => Ok(Self::FileTooLarge),
             20 => Ok(Self::NotFile),
+            21 => Ok(Self::PreconditionFailed),
             _ => Err(ThreeFsError::new(
                 Self::InvalidArgument,
                 format!("unknown error code {value}"),
@@ -333,6 +337,7 @@ impl fmt::Display for StatusCode {
             Self::LockHeld => "LOCK_HELD",
             Self::FileTooLarge => "FILE_TOO_LARGE",
             Self::NotFile => "NOT_FILE",
+            Self::PreconditionFailed => "PRECONDITION_FAILED",
         };
         f.write_str(label)
     }
@@ -509,11 +514,11 @@ mod tests {
 
     #[test]
     fn wire_errors_round_trip_and_reject_success_or_unknown_codes() {
-        for value in 1..=20 {
+        for value in 1..=21 {
             let code = StatusCode::try_from(value).unwrap();
             assert_eq!(u16::from(code), value);
         }
-        for invalid in [0, 21, u16::MAX] {
+        for invalid in [0, 22, u16::MAX] {
             assert_eq!(
                 StatusCode::try_from(invalid).unwrap_err().code(),
                 StatusCode::InvalidArgument

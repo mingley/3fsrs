@@ -1,26 +1,30 @@
 //! Method 111. The common request key is range zero's ID. After a u16
 //! count, each row has an ID (omitted for row zero), u32 offset and u32
 //! length. Replies preserve order. Only live rows include a data length
-//! and logical bytes. A zero-length read at EOF remains a live result.
+//! and logical bytes. A zero-length read at EOF remains a live result. A
+//! sealed row has a version, a length and its complete descriptor.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{ChunkId, ChunkVer, Result};
 
 use super::{MAX_KEY, SCHEMA, get_id, invalid, put_id};
-use crate::{MAX_BATCH_READS, MAX_VALUE, ReadRange, batch};
+use crate::{MAX_BATCH_READS, MAX_DESCRIPTOR, MAX_VALUE, ReadRange, batch};
 
 const ABSENT: u8 = 0;
 const LIVE: u8 = 1;
 const DIRTY: u8 = 2;
 const DIRTY_FLOOR: u8 = 3;
 const TOMBSTONE: u8 = 4;
+const SEALED: u8 = 5;
 
 // Schema, chain, epoch, count, then the IDs (including the first) and ranges.
 const REQUEST_HEADER: usize = 1 + 4 + 4 + 2;
 const _: () = {
     assert!(MAX_BATCH_READS <= u16::MAX as usize);
     assert!(REQUEST_HEADER + MAX_BATCH_READS * (10 + MAX_KEY) <= threefs_proto::MAX_PAYLOAD_LEN);
-    assert!(3 + MAX_BATCH_READS * 9 + MAX_VALUE <= threefs_proto::MAX_PAYLOAD_LEN);
+    assert!(
+        3 + MAX_BATCH_READS * (9 + MAX_DESCRIPTOR) + MAX_VALUE <= threefs_proto::MAX_PAYLOAD_LEN
+    );
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +33,11 @@ pub enum ReadPart {
     Clean {
         version: Option<ChunkVer>,
         data: Option<Bytes>,
+    },
+    /// Clean, but the ranges do not apply to what the key holds.
+    Sealed {
+        version: ChunkVer,
+        descriptor: Bytes,
     },
 }
 
@@ -121,14 +130,21 @@ impl<'a> BatchEncoder<'a> {
                 version: Some(ver),
                 data: Some(data),
             } => (LIVE, Some(ver), Some(data)),
+            ReadPart::Sealed {
+                version,
+                descriptor,
+            } => (SEALED, Some(version), Some(descriptor)),
             ReadPart::Clean {
                 version: None,
                 data: Some(_),
             } => return Err(invalid()),
         };
-        if let Some(data) = bytes
-            && (data.len() > range.len as usize || data.len() > MAX_VALUE - range.offset as usize)
-        {
+        let limit = if tag == SEALED {
+            MAX_DESCRIPTOR
+        } else {
+            (range.len as usize).min(MAX_VALUE - range.offset as usize)
+        };
+        if bytes.is_some_and(|data| data.len() > limit) {
             return Err(invalid());
         }
         if version.is_some_and(|ver| ver.get() == 0) {
@@ -162,7 +178,7 @@ pub(super) fn decode_reply(input: &mut Bytes) -> Result<Vec<ReadPart>> {
         let tag = input.try_get_u8().map_err(|_| invalid())?;
         let version = match tag {
             ABSENT | DIRTY => None,
-            LIVE | DIRTY_FLOOR | TOMBSTONE => {
+            LIVE | DIRTY_FLOOR | TOMBSTONE | SEALED => {
                 let raw = input.try_get_u32().map_err(|_| invalid())?;
                 if raw == 0 {
                     return Err(invalid());
@@ -173,6 +189,16 @@ pub(super) fn decode_reply(input: &mut Bytes) -> Result<Vec<ReadPart>> {
         };
         let part = match tag {
             DIRTY | DIRTY_FLOOR => ReadPart::Dirty(version),
+            SEALED => {
+                let len = input.try_get_u32().map_err(|_| invalid())? as usize;
+                if len > MAX_DESCRIPTOR || len > input.len() {
+                    return Err(invalid());
+                }
+                ReadPart::Sealed {
+                    version: version.ok_or_else(invalid)?,
+                    descriptor: input.split_to(len),
+                }
+            }
             LIVE => {
                 let len = input.try_get_u32().map_err(|_| invalid())? as usize;
                 remaining = remaining.checked_sub(len).ok_or_else(invalid)?;
@@ -290,12 +316,12 @@ mod tests {
     #[test]
     fn batch_decoder_rejects_unknown_tags_zero_versions_and_excess_bytes() -> Result<()> {
         let req = packet(vec![row(1, 0, 1)])?;
-        for tag in 5..=u8::MAX {
+        for tag in 6..=u8::MAX {
             assert!(Reply::decode(&req.response(vec![SCHEMA, 0, 1, tag])).is_err());
         }
-        for tag in [LIVE, DIRTY_FLOOR, TOMBSTONE] {
+        for tag in [LIVE, DIRTY_FLOOR, TOMBSTONE, SEALED] {
             let mut payload = vec![SCHEMA, 0, 1, tag, 0, 0, 0, 0];
-            if tag == LIVE {
+            if matches!(tag, LIVE | SEALED) {
                 payload.extend_from_slice(&0u32.to_be_bytes());
             }
             assert!(Reply::decode(&req.response(payload)).is_err());

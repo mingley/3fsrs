@@ -49,7 +49,7 @@ struct Model {
 
 impl Model {
     fn apply(&mut self, op: &Mutation) -> bool {
-        if self.bytes.is_none() && !matches!(op, Mutation::Write { .. }) {
+        if self.bytes.is_none() && !matches!(op, Mutation::Write { .. } | Mutation::Put(_)) {
             return false;
         }
         match op {
@@ -69,6 +69,8 @@ impl Model {
                 bytes.resize(bytes.len().max(*len as usize), 0);
             }
             Mutation::Remove => self.bytes = None,
+            Mutation::Put(data) => self.bytes = Some(data.to_vec()),
+            Mutation::Seal(_) => unreachable!("these histories read plain data"),
         }
         self.version += 1;
         true
@@ -429,9 +431,10 @@ async fn run(seed: u64) -> Result<()> {
             offset: (c.network.draw() % 8) as u32,
             data: c.network.draw().to_be_bytes().to_vec().into(),
         };
-        let competing = match c.network.draw() % 3 {
+        let competing = match c.network.draw() % 4 {
             0 => Mutation::Remove,
             1 => Mutation::Truncate((c.network.draw() % 16) as u32),
+            2 => Mutation::Put(vec![sequence as u8; 3].into()),
             _ => Mutation::Write {
                 offset: 16,
                 data: vec![sequence as u8].into(),

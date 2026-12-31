@@ -10,6 +10,7 @@ use threefs_chunk::Chunk;
 use threefs_core::{ChunkId, Result, crc32c};
 use threefs_proto::RawPayload;
 
+use crate::list::EntryState;
 use crate::value;
 use crate::wire::{self, Image};
 
@@ -120,6 +121,17 @@ impl HotChunkCache {
         self.touch(chunk, |value| match value {
             Resident::Full(cached) => value::covered_prefix(&cached.image, len).ok().flatten(),
             Resident::Prefix(prefix) => value::is_covered(prefix, len).then(|| prefix.clone()),
+        })
+    }
+
+    /// Describe a resident chunk without marking it as recently used, so that
+    /// a listing does not displace the working set.
+    pub(crate) fn peek(&self, chunk: &Arc<Chunk>) -> Option<Result<EntryState>> {
+        let shard = self.shard(&chunk.meta().id).lock().unwrap();
+        let entry = shard.entries.get(&chunk.meta().id)?;
+        std::ptr::eq(entry.identity.as_ptr(), Arc::as_ptr(chunk)).then(|| match &entry.value {
+            Resident::Full(cached) => value::describe(&cached.image, true),
+            Resident::Prefix(prefix) => value::describe(prefix, false),
         })
     }
 

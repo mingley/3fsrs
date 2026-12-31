@@ -8,6 +8,7 @@
 //! Scrub pages return sorted IDs, u32 versions and 32-byte SHA-256 hashes.
 //! The next ID is the first unreturned key and is inclusive on resume.
 
+mod listing;
 mod ranges;
 pub use ranges::{BatchEncoder, ReadPart};
 
@@ -17,6 +18,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use threefs_core::{ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_proto::{MessagePacket, RawPayload, ServiceId};
+
+use crate::{ListPage, ListQuery};
 
 pub const MAX_KEY: usize = 4096;
 pub const MAX_IMAGE: usize = 1 << 20;
@@ -34,6 +37,7 @@ const SCRUB: u16 = 108;
 const FORWARD: u16 = 109;
 const INSPECT_WRITE: u16 = 110;
 const READ_BATCH: u16 = 111;
+const LIST: u16 = 112;
 
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
@@ -62,6 +66,7 @@ pub enum Request {
     },
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
+    List(ListQuery),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +121,10 @@ pub enum Reply {
         ids: Vec<ChunkId>,
         next: Option<ChunkId>,
     },
+    Listing(ListPage),
+    /// Some key of the requested page has a write in flight here. Carries the
+    /// committed version of each key in the page that has one.
+    Unsettled(Vec<(ChunkId, ChunkVer)>),
 }
 
 fn invalid() -> ThreeFsError {
@@ -125,7 +134,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=READ_BATCH).contains(&header.method_id)
+        || !(INSPECT..=LIST).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -332,6 +341,10 @@ impl Request {
             }
             Self::InspectWrite(_) => return Err(invalid()),
             Self::Verify => VERIFY,
+            Self::List(query) => {
+                listing::write_query(&mut out, query)?;
+                LIST
+            }
             Self::Forward(image) => {
                 image.write(&mut out)?;
                 FORWARD
@@ -399,6 +412,7 @@ impl Request {
                 Self::InspectWrite(len)
             }
             VERIFY => Self::Verify,
+            LIST => Self::List(listing::read_query(&mut input)?),
             STAGE => Self::Stage(Image::read(&mut input)?),
             FORWARD => Self::Forward(Image::read(&mut input)?),
             PUBLISH => Self::Publish(Image::read(&mut input)?),
@@ -529,6 +543,12 @@ impl Reply {
                 }
                 put_id(&mut out, next.as_ref())?;
             }
+            (Self::Listing(page), Request::List(query)) => {
+                listing::write_page(&mut out, &query, page)?;
+            }
+            (Self::Unsettled(floors), Request::List(_)) => {
+                listing::write_floors(&mut out, floors)?;
+            }
             _ => return Err(invalid()),
         }
         Ok(request.response(out.freeze()))
@@ -539,6 +559,7 @@ impl Reply {
         let mut input = body(packet, true)?;
         let reply = match packet.header.method_id {
             READ_BATCH => Self::Batch(ranges::decode_reply(&mut input)?),
+            LIST => listing::decode_reply(&mut input)?,
             READ => match input.try_get_u8().map_err(|_| invalid())? {
                 0 => Self::Visible(None),
                 1 => Self::Visible(Some(Image::read(&mut input)?)),
@@ -663,6 +684,25 @@ mod tests {
             ids: vec![key.clone()],
             next: Some(ChunkId::new([1])),
         };
+        let list = Request::List(ListQuery {
+            prefix: Bytes::from_static(&[0]),
+            after: Some(ChunkId::new([0])),
+            limit: 3,
+            tombstones: true,
+        });
+        let row = |n, state| crate::ListEntry {
+            id: ChunkId::new([0, n]),
+            version: ChunkVer(7),
+            state,
+        };
+        let rows = ListPage {
+            entries: vec![
+                row(1, crate::EntryState::Live(9)),
+                row(2, crate::EntryState::Removed),
+                row(3, crate::EntryState::Sealed(image.bytes.clone())),
+            ],
+            next: Some(ChunkId::new([0, 3])),
+        };
         for (req, rsp) in [
             (Request::Read, Reply::Visible(Some(image.clone()))),
             (Request::Read, Reply::Visible(None)),
@@ -670,7 +710,7 @@ mod tests {
             (Request::Read, Reply::Dirty(Some(ChunkVer(1)))),
             (
                 Request::ReadBatch(
-                    (0..6)
+                    (0..7)
                         .map(|i| crate::ReadRange {
                             id: ChunkId::new([i, 0xff]),
                             offset: 0,
@@ -697,6 +737,10 @@ mod tests {
                         version: Some(ChunkVer(3)),
                         data: Some(image.bytes.clone()),
                     },
+                    ReadPart::Sealed {
+                        version: ChunkVer(3),
+                        descriptor: image.bytes.clone(),
+                    },
                 ]),
             ),
             (Request::Inspect, view.clone()),
@@ -722,6 +766,8 @@ mod tests {
             ),
             (Request::Install(image), Reply::Ack),
             (scan, page),
+            (list.clone(), Reply::Listing(rows)),
+            (list, Reply::Unsettled(vec![(key.clone(), ChunkVer(3))])),
         ] {
             let msg = MessagePacket::decode(packet(req.clone())?.encode()?)?;
             assert_eq!(
