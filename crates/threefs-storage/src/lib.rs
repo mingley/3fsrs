@@ -2,6 +2,7 @@
 //! A trusted coordinator serializes each key. Each replica owns a dedicated
 //! chunk store. Local rotation requires one exclusive store authority.
 
+mod access;
 mod batch;
 mod cache;
 mod chain;

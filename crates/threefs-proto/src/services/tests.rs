@@ -365,6 +365,21 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
         summary,
     });
     round_trip(
+        ListAccesses {
+            at: at.clone(),
+            chunks: vec![chunk.clone(); 2],
+        },
+        AccessesListed {
+            accesses: vec![
+                ChunkAccess {
+                    last: 1 << 50,
+                    count: 3,
+                };
+                2
+            ],
+        },
+    );
+    round_trip(
         ListChunks {
             at,
             prefix: bytes,

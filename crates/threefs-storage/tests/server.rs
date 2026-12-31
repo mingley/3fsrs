@@ -13,9 +13,9 @@ use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, TargetId};
 use threefs_mgmtd::Command;
 use threefs_net::{TcpTransport, Transport};
 use threefs_proto::services::{
-    ChainEpoch, ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkRow, ChunkSummary,
-    ChunkVersion, ExtendChunk, ListChunks, QueryChunk, QueryEpoch, ReadVersions, RemoveChunk,
-    ReplaceChunk, TruncateChunk, WriteChunk,
+    ChainEpoch, ChunkAccess, ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkRow,
+    ChunkSummary, ChunkVersion, ExtendChunk, ListAccesses, ListChunks, QueryChunk, QueryEpoch,
+    ReadVersions, RemoveChunk, ReplaceChunk, TruncateChunk, WriteChunk,
 };
 use threefs_proto::{MessagePacket, ServiceId};
 use threefs_storage::{StorageServer, format_target};
@@ -787,4 +787,88 @@ async fn eventually_written(c: &Cluster, head: u32, sequence: u64, data: &str) {
         }
     }
     panic!("the chain did not continue without the lost disk");
+}
+
+/// Each replica reports the client reads that it served itself, and keeps
+/// that knowledge when the chain changes around it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicas_remember_client_reads_across_chain_versions() -> Result<()> {
+    let micros = || {
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        time.unwrap().as_micros() as u64
+    };
+    let before = micros();
+    let mut c = Cluster::new("accesses", 3).await?;
+    let started = micros();
+    for (sequence, key) in ["a", "b", "c"].into_iter().enumerate() {
+        c.write(1, key, sequence as u64 + 1, "data").await?;
+    }
+    let read = async |c: &Cluster, node: u32, flags, keys: &[&str]| {
+        let range = |key: &&str| ChunkRange {
+            chunk: ChunkId::new(*key),
+            offset: 0,
+            len: 4,
+        };
+        let request = ReadVersions {
+            at: c.at(),
+            flags,
+            ranges: keys.iter().map(range).collect(),
+        };
+        call(c.servers[&node].addresses().0, &request).await
+    };
+    let accesses = async |c: &Cluster, node: u32| {
+        let request = ListAccesses {
+            at: c.at(),
+            chunks: ["a", "b", "c", "absent"].map(ChunkId::new).into(),
+        };
+        let listed = call(c.servers[&node].addresses().0, &request).await;
+        listed.map(|listed| listed.accesses)
+    };
+    let counts = |list: &[ChunkAccess]| list.iter().map(|a| a.count).collect::<Vec<_>>();
+
+    let from = micros();
+    read(&c, 2, 0, &["a", "absent", "b"]).await?;
+    read(&c, 2, 0, &["a"]).await?;
+    read(&c, 2, ReadVersions::BACKGROUND, &["b", "c"]).await?;
+    let until = micros();
+    let seen = accesses(&c, 2).await?;
+    assert_eq!(counts(&seen), [2, 1, 0, 0]);
+    for access in &seen[..2] {
+        assert!((from..=until).contains(&access.last));
+    }
+    for access in &seen[2..] {
+        assert!((before..=started).contains(&access.last));
+    }
+    assert_eq!(counts(&accesses(&c, 1).await?), [0; 4]);
+
+    let old = c.at();
+    c.kill(3);
+    assert_eq!(c.expire().await, [threefs_core::NodeId(3)]);
+    c.settle().await;
+    assert_ne!(c.at(), old);
+    assert_eq!(c.serving(), [1, 2]);
+    assert_eq!(accesses(&c, 2).await?, seen);
+
+    let request = ListAccesses {
+        at: old,
+        chunks: vec![ChunkId::new("a")],
+    };
+    let refused = call(c.servers[&2].addresses().0, &request).await;
+    assert_eq!(code(refused), StatusCode::VersionMismatch);
+    let request = ListAccesses {
+        at: c.at(),
+        chunks: vec![ChunkId::new("a"); 257],
+    };
+    let refused = call(c.servers[&2].addresses().0, &request).await;
+    assert_eq!(code(refused), StatusCode::InvalidArgument);
+
+    // After a restart it knows nothing, and says since when.
+    c.kill(2);
+    let restart = micros();
+    c.start(2).await?;
+    c.settle().await;
+    let seen = accesses(&c, 2).await?;
+    assert_eq!(counts(&seen), [0; 4]);
+    assert!(seen.iter().all(|access| access.last >= restart));
+    Ok(())
 }

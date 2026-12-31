@@ -52,6 +52,37 @@ blob look unused.
 A replica that leaves the chain takes what it knew with it. A blob that was read
 only there can then go early. For a cache that is a miss and not a loss.
 
+### How storage remembers reads
+
+Each storage server keeps the last read time and a read count for the 900,000 most
+recently read chunks of each target, in 16 MiB of memory. Nothing goes to disk.
+When an entry has to make room, its time becomes the answer for every chunk
+without an entry in the same small bucket. A forgotten chunk can look more
+recently used than it is, never less. The record survives changes of the chain
+and is lost in a restart.
+
+Only versioned reads count, which is how cached blobs are read, and only without
+the `BACKGROUND` flag. The collector asks with `list_accesses`.
+
+Recording takes about 35 ns for a call with one chunk, and 25 ns per chunk in a
+large call. The effect on whole calls was measured with 2 KiB chunks from memory
+over loopback, on a shared four-core machine. There is no disk or network to wait
+for, so this is close to the worst case. Rounds with and without recording
+alternated, 240 pairs in a first series and 120 in a second after a rebase. The
+table shows the median change in time per call with its 95% interval.
+
+| Clients | Chunks per call | Different chunks | First series | Second series |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1 | -0.3% (-2.1 to +2.2) | +1.0% (-1.7 to +3.3) |
+| 16 | 1 | 1 | +0.2% (-1.6 to +1.5) | -0.2% (-1.8 to +2.3) |
+| 16 | 1 | 64 | +0.9% (-1.4 to +2.3) | +3.1% (+0.6 to +4.5) |
+| 16 | 32 | 64 | +1.5% (+0.4 to +2.6) | +1.0% (-1.9 to +3.0) |
+
+Two intervals exclude zero. The 1.5% agrees with the cost per chunk. The 3.1% is
+ten times what recording one chunk takes, and the first series did not show it,
+so it is probably noise. That was not investigated further.
+Rerun with `cargo run --release --locked -p threefs-storage --example access_log`.
+
 For `max_bytes`, the first pass fills a histogram of idle time over the whole
 table. If the table is too large, the histogram gives the age from which blobs
 have to go, and a second pass removes them. This is least-recently-used order

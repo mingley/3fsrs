@@ -148,8 +148,7 @@ message! {
 }
 impl ReadVersions {
     /// Repair, conversion, verification or collection, not use of the data by
-    /// a client. Servers do not record reads yet. Those that do must not count
-    /// this one.
+    /// a client. [`ListAccesses`] does not count it.
     pub const BACKGROUND: u32 = 1;
 }
 choice! {
@@ -192,6 +191,22 @@ message! {
     /// Can be short or empty before the end. Continue after `next` if present.
     ChunksListed { rows: Vec<ChunkRow>, next: Option<ChunkId> }
 }
+message! {
+    /// When clients last read these chunks from this one replica through
+    /// [`ReadVersions`]. Other reads are not counted. At most 256 chunks.
+    ListAccesses { at: ChainEpoch, chunks: Vec<ChunkId> }
+}
+message! {
+    /// The replica did not serve the chunk to a client after `last`, in
+    /// microseconds since the Unix epoch on its own clock. With a `count` of
+    /// zero it remembers no read, and `last` is as far back as it can tell.
+    /// Memory is bounded and does not survive a restart.
+    ChunkAccess { last: u64, count: u32 }
+}
+message! {
+    /// One entry per chunk in request order.
+    AccessesListed { accesses: Vec<ChunkAccess> }
+}
 
 service!(StorageService, Storage {
     /// Local state of one replica. A diagnostic, not a linearizable read.
@@ -208,6 +223,8 @@ service!(StorageService, Storage {
     /// Served by every serving replica of the chain, as is `list_chunks`.
     read_versions = 26: ReadVersions -> VersionsRead,
     list_chunks = 27: ListChunks -> ChunksListed,
+    /// Answered by every replica for itself. Ask all of them.
+    list_accesses = 28: ListAccesses -> AccessesListed,
 });
 
 message! { QueryEpoch { at: ChainEpoch } }

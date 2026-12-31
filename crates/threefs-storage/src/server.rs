@@ -19,11 +19,11 @@ use threefs_core::{
 use threefs_net::{Clock, ServerLimits, TcpServer};
 use threefs_proto::MessagePacket;
 use threefs_proto::services::{
-    ChainEpoch, ChunkChange, ChunkContent, ChunkGuard, ChunkMetadata, ChunkRange, ChunkRow,
-    ChunkSummary, ChunkUpdated, ChunkVersion, ChunksListed, ChunksRead, EpochAdopted, ExtendChunk,
-    FinishSync, ListChunks, QueryChunk, QueryEpoch, ReadChunks, ReadVersions, RemoveChunk,
-    ReplaceChunk, RpcRequest, StoragePeerService, StorageService, SyncFinished, TruncateChunk,
-    UpdateTag, VersionsRead, WriteChunk,
+    AccessesListed, ChainEpoch, ChunkAccess, ChunkChange, ChunkContent, ChunkGuard, ChunkMetadata,
+    ChunkRange, ChunkRow, ChunkSummary, ChunkUpdated, ChunkVersion, ChunksListed, ChunksRead,
+    EpochAdopted, ExtendChunk, FinishSync, ListAccesses, ListChunks, QueryChunk, QueryEpoch,
+    ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk, RpcRequest, StoragePeerService,
+    StorageService, SyncFinished, TruncateChunk, UpdateTag, VersionsRead, WriteChunk,
 };
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -35,7 +35,9 @@ use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::target::Target;
 use crate::wire::Request;
-use crate::{Content, EntryState, Guard, ListQuery, Mutation, ReadRange, RequestId, value};
+use crate::{
+    Content, EntryState, Guard, ListQuery, MAX_LIST_ROWS, Mutation, ReadRange, RequestId, value,
+};
 
 /// A forwarded write holds a server slot while it waits for another server,
 /// which may in turn wait for this one on behalf of another chain. Limit them
@@ -655,7 +657,14 @@ impl<M: Membership> StorageService for Client<M> {
             ));
         }
         let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
-        let values = epoch.read_versioned(&ranges(request.ranges)).await?;
+        let ranges = ranges(request.ranges);
+        let values = epoch.read_versioned(&ranges).await?;
+        if request.flags & ReadVersions::BACKGROUND == 0 {
+            let found = ranges.iter().zip(&values);
+            let found = found.filter(|(_, value)| !matches!(value.content, Content::Absent));
+            let accesses = &epoch.core.target.accesses;
+            accesses.record(found.map(|(range, _)| &range.id));
+        }
         let values = values.into_iter().map(|value| ChunkVersion {
             version: value.version,
             content: match value.content {
@@ -692,6 +701,24 @@ impl<M: Membership> StorageService for Client<M> {
         Ok(ChunksListed {
             rows: rows.collect(),
             next: page.next,
+        })
+    }
+
+    async fn list_accesses(&self, request: ListAccesses) -> Result<AccessesListed> {
+        // Also useful from a replica that does not serve yet or any more.
+        let epoch = self.0.epoch(request.at.chain, Some(request.at.version))?;
+        if request.chunks.len() > usize::from(MAX_LIST_ROWS) {
+            return Err(invalid("too many chunks in one request"));
+        }
+        let accesses = request.chunks.iter().map(|chunk| {
+            let access = epoch.core.target.accesses.get(chunk);
+            ChunkAccess {
+                last: access.last,
+                count: access.count,
+            }
+        });
+        Ok(AccessesListed {
+            accesses: accesses.collect(),
         })
     }
 }

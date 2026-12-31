@@ -18,6 +18,7 @@ use threefs_core::{
     ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
 
+use crate::access::AccessLog;
 use crate::health::Health;
 use crate::membership::Claim;
 use crate::route::{nonce, publish, regular};
@@ -128,6 +129,8 @@ pub(crate) struct Target {
     pub id: TargetId,
     pub engine: Arc<ChunkEngine>,
     pub health: Arc<Health>,
+    /// Kept across chain versions, because a target never changes its chain.
+    pub accesses: AccessLog,
     path: PathBuf,
     /// Held while the disk is written, which may take forever.
     changing: Mutex<()>,
@@ -170,6 +173,7 @@ impl Target {
             id,
             engine: Arc::new(engine),
             health: Arc::new(Health::new(disk_timeout)),
+            accesses: AccessLog::new(),
             path,
             changing: Mutex::default(),
             record: Mutex::new(record),
