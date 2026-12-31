@@ -48,7 +48,7 @@ pub enum Change {
 /// Linearizable single-key operations on a set of chains.
 ///
 /// `update` applies only while the key's version is `expected`, then returns
-/// the next version. A definite rejection is `VersionMismatch`. After any other
+/// the next version. A failed condition is `PreconditionFailed`. After any other
 /// error the change may or may not have happened, now or later.
 pub trait Chains: Send + Sync {
     /// Whether routing currently gives the chain a serving target. Only a hint:
@@ -73,12 +73,15 @@ pub trait Chains: Send + Sync {
         change: Change,
     ) -> impl Future<Output = Result<ChunkVer>> + Send;
 
-    /// At most `limit` keys from `start` on, in order, and where to resume.
-    /// Each row is current when read, but a scan is not a snapshot.
+    /// Keys that begin with `prefix` and follow `after`, in order, and the last
+    /// key examined unless the listing is complete. A page can be short or
+    /// empty before the end. Each row is current when read, but a scan is not a
+    /// snapshot. Removed keys may be left out.
     fn list(
         &self,
         chain: ChainId,
-        start: Option<&ChunkId>,
+        prefix: &[u8],
+        after: Option<&ChunkId>,
         limit: u16,
     ) -> impl Future<Output = Result<(Vec<Row>, Option<ChunkId>)>> + Send;
 }

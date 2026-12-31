@@ -168,7 +168,10 @@ impl Chains for &Cluster {
     ) -> Result<ChunkVer> {
         self.operate(chain, |inner| {
             if Cluster::get(inner, chain, id)?.version != expected {
-                return Err(ThreeFsError::new(StatusCode::VersionMismatch, "moved on"));
+                return Err(ThreeFsError::new(
+                    StatusCode::PreconditionFailed,
+                    "moved on",
+                ));
             }
             let state = match change {
                 Change::Put(data) => State::Data(data),
@@ -184,16 +187,19 @@ impl Chains for &Cluster {
     async fn list(
         &self,
         chain: ChainId,
-        start: Option<&ChunkId>,
+        prefix: &[u8],
+        after: Option<&ChunkId>,
         limit: u16,
     ) -> Result<(Vec<Row>, Option<ChunkId>)> {
         self.operate(chain, |inner| {
             let Some(table) = inner.tables.get(&chain) else {
                 return Ok((Vec::new(), None));
             };
-            let mut keys = table.range(start.cloned().unwrap_or_default()..);
-            let rows = keys.by_ref().take(PAGE.min(limit.into()));
-            let rows = rows
+            let matching = table.iter().filter(|(id, _)| {
+                id.as_bytes().starts_with(prefix) && after.is_none_or(|after| *id > after)
+            });
+            let rows: Vec<_> = matching
+                .take(PAGE.min(limit.into()))
                 .map(|(id, (version, state))| Row {
                     id: id.clone(),
                     version: *version,
@@ -204,7 +210,12 @@ impl Chains for &Cluster {
                     },
                 })
                 .collect();
-            Ok((rows, keys.next().map(|(id, _)| id.clone())))
+            // As in the storage crate, a listing cannot pass a damaged row.
+            for row in &rows {
+                Cluster::get(inner, chain, &row.id)?;
+            }
+            let next = rows.last().map(|row| row.id.clone());
+            Ok((rows, next))
         })
         .await
     }

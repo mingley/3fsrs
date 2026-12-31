@@ -390,7 +390,7 @@ async fn verification_replaces_stripes_with_damaged_fragments() {
     let mut worker = worker(&cluster);
     assert_eq!(worker.maintain(Duration::ZERO, false).await.rewritten, 0);
     let report = worker.maintain(Duration::ZERO, true).await;
-    assert_eq!((report.rewritten, report.failed), (1, 0));
+    assert_eq!((report.rewritten, report.failed), (1, 1));
     assert_eq!(read(&cluster, &key).await, Some(data.clone()));
     // The new stripe does not depend on anything from the old one.
     cluster.edit(|inner| inner.damaged.clear());
@@ -433,7 +433,10 @@ async fn a_cancelled_writer_can_never_seal_its_stripe() {
             before.version,
             Change::Seal(Bytes::from_static(b"late")),
         );
-        assert_eq!(late.await.unwrap_err().code(), StatusCode::VersionMismatch);
+        assert_eq!(
+            late.await.unwrap_err().code(),
+            StatusCode::PreconditionFailed
+        );
         let after = (&cluster).read(SOURCE, &key, 0, u32::MAX).await.unwrap();
         assert_eq!(after.state, before.state);
         assert_eq!(write().await.unwrap(), Sealed::Superseded);

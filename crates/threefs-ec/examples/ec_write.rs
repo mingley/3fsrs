@@ -6,172 +6,29 @@
 //! * `direct`: fragments first, then a small descriptor on the same chain.
 //!
 //! Every replica and every fragment chain has its own chunk store and TCP
-//! endpoint on loopback, but all share one disk and one machine. Storage has no
-//! conditional updates yet, so this driver tracks versions itself. There is one
-//! writer for each key, and the check would add no round trip. MB/s counts user
+//! endpoint on loopback, but all share one disk and one machine. MB/s counts user
 //! bytes. `disk_B` is what the kernel sent to the block device for this process,
 //! divided by user bytes. Set EC_WRITE_DIR to choose the filesystem.
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use threefs_chunk::{ChunkEngine, EngineConfig};
-use threefs_core::{
-    ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags,
-    NodeId, Result, StatusCode, ThreeFsError,
-};
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_ec::{
-    Chains, Change, EcStore, EncodingArgs, Layout, MatrixKind, Row, Sealed, State, Versioned,
+    ChainSet, Chains, Change, EcStore, EncodingArgs, Layout, MatrixKind, Sealed, State,
 };
-use threefs_net::{TcpMesh, TcpServer};
-use threefs_storage::{Chain, LocalChain, Mutation, ReadRange, Replica, RequestId};
+use threefs_net::TcpMesh;
+use threefs_storage::Chain;
+
+#[path = "../tests/support/disk.rs"]
+mod disk;
+use disk::{Disks, SOURCE};
 
 const VALUE: usize = 960 * 1024;
 const VALUES: usize = 160;
-const SOURCE: ChainId = ChainId(1);
-const CLIENT: NodeId = NodeId(1000);
-
-/// One replicated chain and one single-target chain per fragment.
-struct Cluster {
-    replicated: LocalChain,
-    fragments: HashMap<ChainId, (Chain<TcpMesh>, TcpServer)>,
-    /// Version of each key, and whether it holds a descriptor.
-    known: Mutex<HashMap<(ChainId, ChunkId), (u32, bool)>>,
-    down: Mutex<HashSet<ChainId>>,
-}
-
-impl Cluster {
-    async fn open(root: &Path, encoding: EncodingArgs) -> Result<(Self, Layout)> {
-        let total = encoding.data_fragments + encoding.parity_fragments;
-        let ids: Vec<_> = (100..100 + total).map(ChainId).collect();
-        let slot = (VALUE as u32 / encoding.data_fragments).next_power_of_two();
-        let mut fragments = HashMap::new();
-        for &id in &ids {
-            let config = EngineConfig {
-                slot_size: slot,
-                groups: 4,
-            };
-            let dir = root.join(id.get().to_string());
-            let engine = Arc::new(ChunkEngine::open_with_config(&dir, config)?);
-            let epoch = ChainVersion(1);
-            let replica = Arc::new(Replica::new(engine, id, epoch, true));
-            let node = NodeId(id.get());
-            let (transport, server) = TcpServer::pair(CLIENT, node, move |packet| {
-                let replica = replica.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || replica.handle(packet))
-                        .await
-                        .map_err(|_| ThreeFsError::new(StatusCode::Internal, "handler panicked"))?
-                }
-            })
-            .await?;
-            let mesh = TcpMesh::from_connections([transport])?;
-            fragments.insert(id, (Chain::new(id, epoch, vec![node], mesh)?, server));
-        }
-        let cluster = Self {
-            replicated: LocalChain::open(&root.join("replicated")).await?,
-            fragments,
-            known: Mutex::default(),
-            down: Mutex::default(),
-        };
-        Ok((cluster, Layout::new(encoding, ids)?))
-    }
-
-    fn chain(&self, id: ChainId) -> Result<(&Chain<TcpMesh>, NodeId)> {
-        if self.down.lock().unwrap().contains(&id) {
-            return Err(ThreeFsError::new(StatusCode::Unavailable, "chain is down"));
-        }
-        Ok(match self.fragments.get(&id) {
-            Some((chain, _)) => (chain, NodeId(id.get())),
-            None => (self.replicated.chain(), NodeId(3)),
-        })
-    }
-
-    fn known(&self, chain: ChainId, id: &ChunkId) -> (u32, bool) {
-        let known = self.known.lock().unwrap();
-        known.get(&(chain, id.clone())).copied().unwrap_or_default()
-    }
-}
-
-impl Chains for &Cluster {
-    fn available(&self, chain: ChainId) -> bool {
-        self.chain(chain).is_ok()
-    }
-
-    async fn read(&self, chain: ChainId, id: &ChunkId, offset: u32, len: u32) -> Result<Versioned> {
-        let (version, sealed) = self.known(chain, id);
-        let (chain, node) = self.chain(chain)?;
-        let state = if sealed {
-            chain.read(node, id).await?.map(State::Sealed)
-        } else {
-            let len = len.min(VALUE as u32 - offset);
-            let id = id.clone();
-            let range = ReadRange { id, offset, len };
-            let mut parts = chain.read_batch(node, &[range]).await?;
-            parts.remove(0).map(State::Data)
-        };
-        Ok(Versioned {
-            version: ChunkVer(version),
-            state: state.unwrap_or(State::Absent),
-        })
-    }
-
-    async fn update(
-        &self,
-        chain: ChainId,
-        id: &ChunkId,
-        expected: ChunkVer,
-        change: Change,
-    ) -> Result<ChunkVer> {
-        if self.known(chain, id).0 != expected.get() {
-            return Err(ThreeFsError::new(StatusCode::VersionMismatch, "moved on"));
-        }
-        let sealed = matches!(change, Change::Seal(_));
-        let (target, _) = self.chain(chain)?;
-        let skip = FeatureFlags::SKIP_DEDUPLICATION;
-        let mut version = expected;
-        let ops = match change {
-            Change::Put(data) | Change::Seal(data) => {
-                let write = Mutation::Write { offset: 0, data };
-                // Without `Seal`, shrinking a value takes a second update.
-                // It counts against `convert`, and is reported in the docs.
-                if expected.get() > 0 && sealed {
-                    vec![Mutation::Truncate(0), write]
-                } else {
-                    vec![write]
-                }
-            }
-            Change::Remove => vec![Mutation::Remove],
-        };
-        for op in ops {
-            version = target.update(id, request(), op, skip).await?;
-        }
-        let mut known = self.known.lock().unwrap();
-        known.insert((chain, id.clone()), (version.get(), sealed));
-        Ok(version)
-    }
-
-    async fn list(
-        &self,
-        _: ChainId,
-        _: Option<&ChunkId>,
-        _: u16,
-    ) -> Result<(Vec<Row>, Option<ChunkId>)> {
-        Err(ThreeFsError::unimplemented("listing in this driver"))
-    }
-}
-
-fn request() -> RequestId {
-    RequestId {
-        client: ClientId(1),
-        channel: ChannelId(1),
-        sequence: ChannelSeqNum(1),
-    }
-}
 
 fn key(index: usize) -> ChunkId {
     ChunkId::new((index as u32).to_be_bytes())
@@ -238,10 +95,11 @@ fn report(case: &str, width: usize, bytes: usize, times: &[u128], wall: f64, dis
 }
 
 async fn round(root: &Path, mode: &str, width: usize, encoding: EncodingArgs) -> Result<()> {
-    let (cluster, layout) = Cluster::open(root, encoding).await?;
-    let cluster: &'static Cluster = Box::leak(Box::new(cluster));
-    let store: &'static EcStore<&Cluster> = Box::leak(Box::new(EcStore::new(cluster)));
-    let layout: &'static Layout = Box::leak(Box::new(layout));
+    let layout: &'static Layout = Box::leak(Box::new(disk::layout(encoding)));
+    let slot = (VALUE as u32 / encoding.data_fragments).next_power_of_two();
+    let disks: &'static Disks = Box::leak(Box::new(Disks::open(root, layout, slot).await?));
+    let store: &'static EcStore<ChainSet<&Chain<TcpMesh>>> =
+        Box::leak(Box::new(EcStore::new(disks.chains()?)));
     let values: Arc<[Bytes]> = (0..VALUES).map(value).collect();
     let code = format!("{}+{}", encoding.data_fragments, encoding.parity_fragments);
     let before = written();
@@ -290,8 +148,9 @@ async fn round(root: &Path, mode: &str, width: usize, encoding: EncodingArgs) ->
     }
     let losses: &[usize] = if direct { &[0, 1, 2] } else { &[0] };
     for &lost in losses {
-        let down = layout.chains[..lost].iter().copied().collect();
-        *cluster.down.lock().unwrap() = down;
+        for &chain in &layout.chains[..lost] {
+            store.chains().set_available(chain, false);
+        }
         for len in [VALUE, 4096] {
             let count = if len == VALUE { VALUES } else { VALUES * 16 };
             let data = values.clone();

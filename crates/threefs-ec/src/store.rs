@@ -37,7 +37,7 @@ fn unavailable(reason: &'static str) -> ThreeFsError {
 }
 
 fn superseded(error: &ThreeFsError) -> bool {
-    error.code() == StatusCode::VersionMismatch
+    error.code() == StatusCode::PreconditionFailed
 }
 
 /// Reads replicated and striped keys alike, and writes stripes.

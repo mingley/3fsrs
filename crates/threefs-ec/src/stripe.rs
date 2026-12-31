@@ -109,9 +109,9 @@ impl StripeName {
         ChunkId::new(key)
     }
 
-    /// Where the fragments of a source chain begin.
-    pub(crate) fn scan_start(source: ChainId) -> ChunkId {
-        ChunkId::new(source.get().to_be_bytes())
+    /// What the keys of all fragments from one source chain begin with.
+    pub(crate) fn prefix(source: ChainId) -> [u8; 4] {
+        source.get().to_be_bytes()
     }
 
     /// `None` if the key is not a fragment name.
@@ -296,8 +296,8 @@ mod tests {
                     let name = name(source, id, base);
                     let key = name.fragment(255);
                     assert_eq!(StripeName::parse(&key), Some((name, 255)));
-                    assert!(key > StripeName::scan_start(ChainId(source)));
-                    assert!(key < StripeName::scan_start(ChainId(source + 1)));
+                    let prefix = StripeName::prefix(ChainId(source));
+                    assert!(key.as_bytes().starts_with(&prefix));
                     keys.push(key);
                 }
             }

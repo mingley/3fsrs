@@ -4,10 +4,9 @@
 values, and a worker that turns cold replicated chunks into stripes and keeps the
 stripes healthy.
 
-**Not connected yet:** the store and worker run on the `Chains` trait. So far only
-the in-memory chains of the tests implement it, because the replicated storage
-service lacks conditional updates. `threefs ec-worker` still reports that it is
-unimplemented.
+`ChainSet` connects them to the replicated chains that one process coordinates.
+**Not a daemon yet:** `threefs ec-worker` still reports that it is unimplemented,
+because the storage service does not offer these operations to other processes.
 
 ## Stripes
 
@@ -75,7 +74,14 @@ values must be exact, every live stripe complete and no other fragment stored.
 Removing the fence, the waiting period, the version check or the wait for durable
 fragments makes these tests fail.
 
-Limits: tombstones of removed fragments stay in the chunk store, and a chain with
+`crates/threefs-ec/tests/disk.rs` runs the same code on real chunk stores over TCP.
+Ordinary writes are converted, replaced and removed. Then everything restarts with
+two fragment disks wiped, and again with every slot of a third one altered on disk.
+All values must read back exactly each time.
+
+Limits: a chunk with damaged bytes stops the listing of its chain, so until storage
+can skip it, leftovers on that chain stay and each pass reports a failure. Values
+are still moved off it by `verify`. Tombstones of removed fragments stay in the chunk store, and a chain with
 1 MiB slots gives each fragment a whole slot, so fragment chains need smaller
 slots before striping saves space on disk.
 
@@ -89,35 +95,38 @@ descriptor on the replicated chain, with the same conditional commit.
 
 **Result: it holds here, and stays.** For 960 KiB chunks a direct write sends half as
 many bytes to disk as replication and about a third of what replicating and later
-converting costs. It is faster than replication in every case, clearly with 4+2 and
-within the noise with 8+3 and eight writers. Reads are not slower, even degraded.
+converting costs. Its median speed is higher than replication's in every case, though
+the ranges overlap with 8+3 and eight writers. Large reads take about as long as
+from replicas, even degraded. **Small reads of recently used chunks are slower:** a
+replica answers them from its cache in one round trip, while a stripe takes two,
+one for the descriptor and one for the fragment.
 
 `cargo run --release --locked -p threefs-ec --example ec_write -- 5`, medians of five
 rounds with ranges in parentheses. Each case stores 160 new chunks durably.
 
 | Code | Writers | Method | MB/s | p50, ms | p99, ms | Disk bytes per user byte |
 |---|---:|---|---:|---:|---:|---:|
-| 4+2 | 1 | replicate | 126 (108–151) | 7.5 | 11.4 | 3.03 |
-| 4+2 | 1 | convert | 51 (47–60) | 18.9 | 26.3 | 4.66 |
-| 4+2 | 1 | direct | 163 (143–196) | 5.8 | 9.8 | 1.58 |
-| 4+2 | 8 | replicate | 339 (285–376) | 21.0 | 42.1 | 3.03 |
-| 4+2 | 8 | convert | 189 (156–207) | 40.8 | 67.0 | 5.39 |
-| 4+2 | 8 | direct | 471 (436–498) | 15.1 | 28.0 | 1.58 |
-| 8+3 | 1 | replicate | 128 (120–139) | 7.2 | 12.2 | 3.03 |
-| 8+3 | 1 | convert | 52 (41–57) | 18.3 | 37.2 | 4.58 |
-| 8+3 | 1 | direct | 158 (135–189) | 5.9 | 10.2 | 1.50 |
-| 8+3 | 8 | replicate | 384 (351–404) | 19.8 | 32.2 | 3.03 |
-| 8+3 | 8 | convert | 172 (166–184) | 45.1 | 62.9 | 5.27 |
-| 8+3 | 8 | direct | 418 (344–508) | 18.2 | 28.5 | 1.49 |
+| 4+2 | 1 | replicate | 129 (112–152) | 6.9 | 17.5 | 3.04 |
+| 4+2 | 1 | convert | 83 (79–92) | 11.7 | 16.5 | 4.66 |
+| 4+2 | 1 | direct | 176 (167–190) | 5.4 | 9.8 | 1.60 |
+| 4+2 | 8 | replicate | 380 (357–456) | 19.8 | 32.2 | 3.04 |
+| 4+2 | 8 | convert | 237 (216–251) | 31.5 | 54.7 | 5.25 |
+| 4+2 | 8 | direct | 478 (452–564) | 15.0 | 23.2 | 1.59 |
+| 8+3 | 1 | replicate | 131 (127–157) | 7.2 | 11.6 | 3.04 |
+| 8+3 | 1 | convert | 82 (70–87) | 11.6 | 31.0 | 4.58 |
+| 8+3 | 1 | direct | 203 (177–210) | 4.7 | 7.8 | 1.52 |
+| 8+3 | 8 | replicate | 395 (376–416) | 18.9 | 31.8 | 3.04 |
+| 8+3 | 8 | convert | 219 (205–240) | 34.5 | 52.5 | 5.14 |
+| 8+3 | 8 | direct | 450 (384–502) | 16.6 | 27.4 | 1.50 |
 
 Latency of reads from the 8+3 stripes, p50 / p99 in ms, with a warm page cache:
 
 | Read | Readers | Replicated | Striped, healthy | 1 chain lost | 2 chains lost |
 |---|---:|---:|---:|---:|---:|
-| 4 KiB | 1 | 0.48 / 1.15 | 0.14 / 0.38 | 0.15 / 0.48 | 0.16 / 0.59 |
-| 4 KiB | 8 | 1.02 / 4.00 | 0.22 / 0.58 | 0.32 / 0.96 | 0.40 / 1.49 |
-| 960 KiB | 1 | 1.10 / 2.19 | 0.85 / 1.60 | 1.03 / 1.61 | 1.10 / 1.86 |
-| 960 KiB | 8 | 2.98 / 8.16 | 2.64 / 4.57 | 2.61 / 5.50 | 2.54 / 5.11 |
+| 4 KiB | 1 | 0.03 / 0.61 | 0.13 / 0.33 | 0.14 / 0.45 | 0.15 / 0.59 |
+| 4 KiB | 8 | 0.07 / 0.84 | 0.21 / 0.47 | 0.31 / 1.01 | 0.36 / 1.24 |
+| 960 KiB | 1 | 0.90 / 1.66 | 0.90 / 1.47 | 1.11 / 1.78 | 1.10 / 1.93 |
+| 960 KiB | 8 | 2.17 / 6.46 | 2.66 / 5.32 | 2.71 / 4.85 | 2.81 / 5.77 |
 
 What limits these numbers:
 
@@ -125,13 +134,12 @@ What limits these numbers:
   loopback. Halving the bytes helps such a disk directly. On separate disks and
   hosts the byte counts carry over, but the speed ratios need a new measurement.
 * `convert` runs in the writer's path to measure the total work. A background
-  worker would hide its latency from the writer, not its cost. It includes one
-  extra small update for each chunk that a real `Seal` will not need.
+  worker would hide its latency from the writer, not its cost.
 * A lost chain fails at once. A chain that hangs costs its timeout first, since
   reads are not hedged.
-* Small reads of a replicated 960 KiB chunk are slower because the chunk store
-  reads and checks the whole chunk, while a fragment is 120 KiB. That is a property
-  of the present chunk store, not of replication.
+* The 4 KiB reads repeat over 160 chunks, which favors the replicas' cache. On a miss
+  a replica reads and checks the whole 960 KiB chunk, a fragment only 120 KiB, which
+  shows in the higher p99 of the replicated chain.
 
 Direct striping does not suit small or partial writes: a partial write of a stripe
 first turns the chunk back into copies. Whether the file client should choose it, for

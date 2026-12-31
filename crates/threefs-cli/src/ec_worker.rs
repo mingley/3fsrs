@@ -5,8 +5,8 @@ use std::io::Write;
 use threefs_core::{Result, ThreeFsError};
 
 pub fn run(_args: &[String], _out: &mut impl Write) -> Result<()> {
-    // The worker itself exists as `threefs_ec::EcWorker`. A daemon needs a
-    // client that reaches the chains of other processes.
+    // The worker exists as `threefs_ec::EcWorker` and runs in the process that
+    // coordinates the chains. A daemon needs these operations over the network.
     Err(ThreeFsError::unimplemented("ec-worker daemon"))
 }
 

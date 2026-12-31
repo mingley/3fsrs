@@ -181,9 +181,13 @@ impl<C: Chains> EcWorker<C> {
         let mut known = self.seen.remove(&source).unwrap_or_default();
         let mut next_known = HashMap::new();
         let mut due = Vec::new();
-        let mut start = None;
+        let mut after = None;
         loop {
-            let page = self.store.chains().list(source, start.as_ref(), PAGE).await;
+            let page = self
+                .store
+                .chains()
+                .list(source, &[], after.as_ref(), PAGE)
+                .await;
             let (rows, next) = match page {
                 Ok(page) => page,
                 Err(error) => {
@@ -210,8 +214,8 @@ impl<C: Chains> EcWorker<C> {
                 }
                 next_known.insert(row.id, (row.version, since));
             }
-            start = next;
-            if start.is_none() {
+            after = next;
+            if after.is_none() {
                 self.seen.insert(source, next_known);
                 return Ok(due);
             }
@@ -380,7 +384,7 @@ impl<C: Chains> EcWorker<C> {
                         ));
                     }
                     match self.fence(source, &id, name.base).await {
-                        Err(error) if error.code() == StatusCode::VersionMismatch => {
+                        Err(error) if error.code() == StatusCode::PreconditionFailed => {
                             waiting.insert(name, since);
                             continue;
                         }
@@ -422,7 +426,7 @@ impl<C: Chains> EcWorker<C> {
         let key = chains.read(source, id, 0, u32::MAX).await?;
         if key.version != base {
             return Err(ThreeFsError::new(
-                StatusCode::VersionMismatch,
+                StatusCode::PreconditionFailed,
                 "the key moved on by itself",
             ));
         }
@@ -595,17 +599,17 @@ fn suspicious(source: ChainId, row: Option<&Row>, found: &[Found], known: &[Chai
 #[derive(Default)]
 struct Keys {
     rows: VecDeque<Row>,
-    next: Option<ChunkId>,
+    after: Option<ChunkId>,
     ended: bool,
 }
 
 impl Keys {
     async fn fill(&mut self, chains: &impl Chains, source: ChainId) -> Result<()> {
         while self.rows.is_empty() && !self.ended {
-            let (rows, next) = chains.list(source, self.next.as_ref(), PAGE).await?;
+            let (rows, next) = chains.list(source, &[], self.after.as_ref(), PAGE).await?;
             self.rows = rows.into();
             self.ended = next.is_none();
-            self.next = next;
+            self.after = next;
         }
         Ok(())
     }
@@ -635,7 +639,7 @@ struct Fragments {
     /// neither present nor missing.
     known: bool,
     rows: VecDeque<Found>,
-    next: Option<ChunkId>,
+    after: Option<ChunkId>,
     ended: bool,
 }
 
@@ -646,26 +650,24 @@ impl Fragments {
             chain,
             known,
             rows: VecDeque::new(),
-            next: Some(StripeName::scan_start(source)),
+            after: None,
             ended: !known,
         }
     }
 
     async fn fill(&mut self, chains: &impl Chains) -> Result<()> {
         while self.starved() {
-            let page = chains.list(self.chain, self.next.as_ref(), PAGE).await;
+            let prefix = StripeName::prefix(self.source);
+            let after = self.after.as_ref();
+            let page = chains.list(self.chain, &prefix, after, PAGE).await;
             let (rows, next) = page.inspect_err(|_| {
                 self.known = false;
                 self.ended = true;
             })?;
-            self.next = next;
-            self.ended = self.next.is_none();
+            self.after = next;
+            self.ended = self.after.is_none();
             for row in rows {
                 match StripeName::parse(&row.id) {
-                    Some((name, _)) if name.source != self.source => {
-                        self.ended = true;
-                        break;
-                    }
                     Some((name, index)) if row.state != RowState::Absent => {
                         self.rows.push_back(Found {
                             name,

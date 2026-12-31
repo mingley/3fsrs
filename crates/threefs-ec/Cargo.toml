@@ -13,11 +13,11 @@ description = "Pure-Rust Reed-Solomon erasure coding and CR-to-EC background wor
 bytes.workspace = true
 threefs-core.workspace = true
 threefs-mgmtd.workspace = true
+threefs-net.workspace = true
+threefs-storage.workspace = true
 
 [dev-dependencies]
 threefs-chunk.workspace = true
-threefs-net.workspace = true
-threefs-storage.workspace = true
 tokio.workspace = true
 
 # `deny` instead of the workspace's `forbid`, so that the kernel module alone
