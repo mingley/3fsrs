@@ -13,9 +13,7 @@ use support::{Flaky, Rng, chains, immediately, manual_clock, pattern, run};
 use threefs_client::kvcache::{BlobKey, Listed, WriteBlob, Written};
 use threefs_client::{KvCacheClient, KvCacheConfig, Placement, Spread, WallClock};
 use threefs_core::{ChainId, ClientId, NodeId, Result, StatusCode, ThreeFsError};
-use threefs_gc::{
-    AccessTimes, CacheCollector, CacheReport, CacheRules, NotTracked, Read, Reads, Recency,
-};
+use threefs_gc::{AccessTimes, CacheCollector, CacheReport, CacheRules, NotTracked, Read, Recency};
 
 const SECOND: u64 = 1_000_000;
 const CHAINS: std::ops::RangeInclusive<u32> = 1..=5;
@@ -67,31 +65,23 @@ impl Times {
 }
 
 impl AccessTimes for Times {
-    fn replicas(&self, _chain: ChainId) -> Result<Vec<NodeId>> {
-        Ok(self.0.lock().unwrap().keys().copied().collect())
-    }
-
-    async fn reads(&self, _chain: ChainId, node: NodeId, blobs: &[Listed]) -> Result<Reads> {
-        let answer = {
-            let replicas = self.0.lock().unwrap();
-            let replica = &replicas[&node];
+    async fn reads(&self, _chain: ChainId, blobs: &[Listed]) -> Result<Vec<Vec<Read>>> {
+        let mut answers = Vec::new();
+        for replica in self.0.lock().unwrap().values() {
             if replica.down {
                 return Err(ThreeFsError::new(StatusCode::Unavailable, "replica down"));
             }
-            Reads {
-                horizon: replica.horizon,
-                blobs: blobs
-                    .iter()
-                    .map(|blob| replica.reads.get(&blob.key.key).copied())
-                    .collect(),
-            }
-        };
-        if node == REPLICAS[2]
-            && let Some(hook) = self.1.lock().unwrap().take()
-        {
+            let unknown = Read {
+                last: replica.horizon,
+                count: 0,
+            };
+            let read = |blob: &Listed| *replica.reads.get(&blob.key.key).unwrap_or(&unknown);
+            answers.push(blobs.iter().map(read).collect());
+        }
+        if let Some(hook) = self.1.lock().unwrap().take() {
             hook();
         }
-        Ok(answer)
+        Ok(answers)
     }
 }
 

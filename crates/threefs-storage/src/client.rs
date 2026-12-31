@@ -307,6 +307,30 @@ impl<S: RouteSource> StorageClient<S> {
         route.validate()?;
         let member = self.choose::<R>(route, turn)?;
         request.at().version = route.version;
+        self.send(member, request, limit, &mut progress.sent).await
+    }
+
+    /// Ask one particular replica, once. For questions about the replica
+    /// itself, which no other one can answer. The caller takes the member and
+    /// the chain version in the request from the same routing snapshot, and
+    /// starts over with a new one after an error.
+    pub async fn ask<R: RpcRequest>(
+        &self,
+        member: &Member,
+        request: &R,
+        budget: Duration,
+    ) -> Result<R::Response> {
+        let limit = Instant::now() + budget.min(self.config.attempt);
+        self.send(member, request, limit, &mut false).await
+    }
+
+    async fn send<R: RpcRequest>(
+        &self,
+        member: &Member,
+        request: &R,
+        limit: Instant,
+        sent: &mut bool,
+    ) -> Result<R::Response> {
         let mut packet = request.encode_request(1)?;
         let transport = within(limit, self.connection(member))
             .await
@@ -314,7 +338,7 @@ impl<S: RouteSource> StorageClient<S> {
         // The connection has a clock of its own.
         let left = limit.saturating_duration_since(Instant::now());
         packet.header.deadline_micros = transport.now_micros() + left.as_micros().max(1) as u64;
-        progress.sent = true;
+        *sent = true;
         let reply = transport
             .call(member.node, packet)
             .await

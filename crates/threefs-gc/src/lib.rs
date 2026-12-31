@@ -20,7 +20,7 @@ mod files;
 mod stats;
 mod worker;
 
-pub use access::{AccessTimes, NotTracked, Read, Reads};
+pub use access::{AccessTimes, NotTracked, Read, ReplicaTimes};
 pub use blobkv::{BlobCollector, BlobReport, BlobRules};
 pub use cache::{CacheCollector, CacheReport, CacheRules, Recency};
 pub use files::{FileCollector, FileReport, FileRules, Inodes};
