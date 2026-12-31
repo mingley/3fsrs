@@ -3,13 +3,16 @@
 //! - [`KvCacheClient`]: chunk-direct blob cache for inference.
 //! - [`BlobKvClient`]: packed key-value store with last-write-wins updates.
 //! - [`FsClient`]: files and directories, on any metadata service.
-//! - FUSE and USRBIO: not implemented yet.
+//! - `fuse`: a mounted file system for Linux, behind the feature of that name.
+//! - USRBIO: not implemented yet.
 //!
 //! They run on any [`ChunkStore`], files on any [`FileStore`].
 
 pub mod blobkv;
 mod codec;
 pub mod fs;
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+pub mod fuse;
 pub mod kvcache;
 mod placement;
 mod replicated;

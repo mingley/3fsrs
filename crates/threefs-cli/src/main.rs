@@ -11,6 +11,7 @@ mod fs;
 mod fuse;
 mod gc_worker;
 mod kvcache;
+mod local;
 mod management;
 mod meta;
 mod storage;
@@ -37,10 +38,10 @@ COMMANDS:
     meta         [partial] Serve file system metadata, not yet connected to storage
     ec-worker    [unimplemented] Run the CR-to-EC background worker (Phase 7)
     gc-worker    [unimplemented] Run the three-phase chain GC worker (Phase 7)
-    fuse         [unimplemented] Mount a Linux FUSE / USRBIO client (Phase 8)
-    fs           [unimplemented] Run native filesystem client commands (Phase 6)
-    kvcache      [unimplemented] Run KVCache client operations (Phase 8)
-    blobkv       [unimplemented] Run BlobKV client operations (Phase 8)
+    fuse         [partial] Mount a local cluster (see threefs fuse --help)
+    fs           [partial] Work with files of a local cluster (see threefs fs --help)
+    kvcache      [partial] Work with cached blobs (see threefs kvcache --help)
+    blobkv       [partial] Work with a key-value table (see threefs blobkv --help)
 
 OPTIONS:
     -h, --help       Print this help message

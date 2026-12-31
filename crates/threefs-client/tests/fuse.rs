@@ -1,0 +1,395 @@
+//! A real mount. Needs `/dev/fuse` and the right to mount. Without them, the
+//! tests say so and check nothing else.
+#![cfg(all(target_os = "linux", feature = "fuse"))]
+
+mod support;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use support::{Rng, chains, pattern};
+use threefs_client::fs::{ChainTables, StoredFiles};
+use threefs_client::fuse::{Mount, MountOptions};
+use threefs_client::{FsClient, FsConfig, MemoryStore};
+use threefs_core::{ChainTableId, ChainTableVersion};
+use threefs_meta::{FixedChains, MetaStore, PartitionedKv, StoreOptions, SystemClock};
+use threefs_proto::services::Layout;
+
+type Data = Arc<MemoryStore>;
+type Fs = FsClient<MetaStore<PartitionedKv, StoredFiles<Data>>, Data>;
+
+struct Cluster {
+    runtime: tokio::runtime::Runtime,
+    client: Box<dyn Fn() -> Fs>,
+    data: Data,
+    root: PathBuf,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn may_mount() -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let mask = status.lines().find_map(|line| line.strip_prefix("CapEff:"));
+    let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
+    let able = mask & (1 << 21) != 0 && Path::new("/dev/fuse").exists();
+    if !able {
+        eprintln!("not run: this needs /dev/fuse and CAP_SYS_ADMIN");
+    }
+    able
+}
+
+impl Cluster {
+    fn new(name: &str) -> Option<Self> {
+        if !may_mount() {
+            return None;
+        }
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("fuse-{name}-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = Data::default();
+        let tables = ChainTables::default();
+        let (table, version) = (ChainTableId(1), ChainTableVersion(1));
+        tables.insert(table, version, chains(1..=4));
+        let fixed = FixedChains {
+            table,
+            version,
+            chains: 4,
+        };
+        let meta = runtime.block_on(MetaStore::open(
+            PartitionedKv::in_memory(16).unwrap(),
+            StoredFiles::new(data.clone(), tables.clone(), 8),
+            fixed,
+            SystemClock,
+            Layout::template(table, 64 << 10, 4),
+            StoreOptions::default(),
+        ));
+        let meta = meta.unwrap();
+        let store = data.clone();
+        let client = Box::new(move || {
+            FsClient::new(
+                meta.clone(),
+                store.clone(),
+                tables.clone(),
+                FsConfig::default(),
+            )
+        });
+        Some(Self {
+            runtime,
+            client,
+            data,
+            root,
+        })
+    }
+
+    fn mount(&self, name: &str, options: MountOptions) -> Mount {
+        let path = self.root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        let _entered = self.runtime.enter();
+        Mount::new((self.client)(), &path, options).unwrap()
+    }
+
+    fn unmount(&self, mut mount: Mount) {
+        self.runtime.block_on(mount.unmount()).unwrap();
+    }
+}
+
+/// No caching of names and attributes, to see other mounts at once.
+fn strict() -> MountOptions {
+    MountOptions {
+        entry_timeout: Duration::ZERO,
+        attribute_timeout: Duration::ZERO,
+        ..MountOptions::default()
+    }
+}
+
+fn names(path: &Path) -> Vec<String> {
+    let entries = fs::read_dir(path).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn ordinary_programs_work() {
+    let Some(cluster) = Cluster::new("ordinary") else {
+        return;
+    };
+    let mount = cluster.mount("with a blank", MountOptions::default());
+    let at = |name: &str| mount.path().join(name);
+    let device = fs::metadata(mount.path()).unwrap().dev();
+    let (major, minor) = (device >> 8, device & 0xff | (device >> 12) & 0xfff00);
+    let setting = format!("/sys/class/bdi/{major}:{minor}/read_ahead_kb");
+    if OpenOptions::new().write(true).open(&setting).is_ok() {
+        assert_eq!(fs::read_to_string(setting).unwrap().trim(), "4096");
+    }
+    assert!(names(mount.path()).is_empty());
+
+    let data = pattern(3_000_000, 1);
+    fs::write(at("f"), &data).unwrap();
+    assert_eq!(fs::read(at("f")).unwrap(), data);
+    let info = fs::metadata(at("f")).unwrap();
+    assert_eq!(info.len(), data.len() as u64);
+    assert!(info.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
+
+    // Overwrite with less.
+    fs::write(at("f"), b"short").unwrap();
+    assert_eq!(fs::read(at("f")).unwrap(), b"short");
+    let mut file = OpenOptions::new().append(true).open(at("f")).unwrap();
+    file.write_all(b" tail").unwrap();
+    // Visible through the path before anything was closed.
+    assert_eq!(fs::metadata(at("f")).unwrap().len(), 10);
+    assert_eq!(fs::read(at("f")).unwrap(), b"short tail");
+    drop(file);
+
+    fs::create_dir_all(at("a/b/c")).unwrap();
+    fs::rename(at("f"), at("a/b/g")).unwrap();
+    fs::hard_link(at("a/b/g"), at("h")).unwrap();
+    assert_eq!(fs::metadata(at("h")).unwrap().nlink(), 2);
+    assert_eq!(
+        fs::metadata(at("h")).unwrap().ino(),
+        fs::metadata(at("a/b/g")).unwrap().ino()
+    );
+    symlink("a/b", at("s")).unwrap();
+    assert_eq!(fs::read_link(at("s")).unwrap(), Path::new("a/b"));
+    assert_eq!(fs::read(at("s/g")).unwrap(), b"short tail");
+    assert!(fs::symlink_metadata(at("s")).unwrap().is_symlink());
+    assert_eq!(names(mount.path()), ["a", "h", "s"]);
+
+    let error = fs::remove_dir(at("a")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
+    let error = File::create_new(at("h")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::metadata(at("x")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let error = fs::read_dir(at("h")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+
+    fs::set_permissions(at("h"), fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(fs::metadata(at("a/b/g")).unwrap().mode(), 0o100_640);
+    let time = SystemTime::UNIX_EPOCH + Duration::from_micros(1_234_567_890_123_456);
+    let file = File::options().write(true).open(at("h")).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(at("h")).unwrap().modified().unwrap(), time);
+    let made = std::process::Command::new("mkfifo").arg(at("p")).status();
+    assert!(made.unwrap().success());
+    assert!(fs::metadata(at("p")).unwrap().file_type().is_fifo());
+
+    fs::remove_file(at("h")).unwrap();
+    fs::remove_dir_all(at("a")).unwrap();
+    assert_eq!(names(mount.path()), ["p", "s"]);
+    cluster.unmount(mount);
+}
+
+/// The same operations on a mounted file and a local one.
+#[test]
+fn random_io_matches_a_local_file() {
+    let Some(cluster) = Cluster::new("random") else {
+        return;
+    };
+    for (round, direct_io) in [(0, false), (1, true), (2, false)] {
+        let options = MountOptions {
+            direct_io,
+            ..MountOptions::default()
+        };
+        let mount = cluster.mount("m", options);
+        let mut rng = Rng(round);
+        let path = mount.path().join(format!("f{round}"));
+        let open = |path: &Path| {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            options.open(path).unwrap()
+        };
+        let local_path = cluster.root.join("local");
+        let _ = fs::remove_file(&local_path);
+        let mut files = [open(&path), open(&path)];
+        let local = open(&local_path);
+        for step in 0..600 {
+            let offset = rng.below(400_000);
+            let len = rng.below(150_000) as usize;
+            let file = &mut files[step % 2];
+            match rng.below(10) {
+                0..=3 => {
+                    let data = pattern(len, rng.next());
+                    file.write_all_at(&data, offset).unwrap();
+                    local.write_all_at(&data, offset).unwrap();
+                }
+                4 => {
+                    file.set_len(offset).unwrap();
+                    local.set_len(offset).unwrap();
+                }
+                5 => {
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().len(),
+                        local.metadata().unwrap().len()
+                    );
+                }
+                6 => {
+                    file.sync_all().unwrap();
+                    *file = open(&path);
+                }
+                _ => {
+                    let (mut a, mut b) = (vec![1; len], vec![1; len]);
+                    let n = file.read_at(&mut a, offset).unwrap();
+                    let m = local.read_at(&mut b, offset).unwrap();
+                    assert_eq!((n, &a[..n]), (m, &b[..m]), "round {round} step {step}");
+                }
+            }
+        }
+        drop(files);
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&local_path).unwrap());
+        cluster.unmount(mount);
+    }
+}
+
+#[test]
+fn large_directories_list_completely() {
+    let Some(cluster) = Cluster::new("listing") else {
+        return;
+    };
+    let mount = cluster.mount("m", MountOptions::default());
+    let expected: Vec<_> = (0..1500).map(|n| format!("entry-{n:05}")).collect();
+    for name in &expected {
+        File::create(mount.path().join(name)).unwrap();
+    }
+    assert_eq!(names(mount.path()), expected);
+    // Removal while listing, as `rm -r` does it.
+    for entry in fs::read_dir(mount.path()).unwrap() {
+        let entry = entry.unwrap();
+        assert!(entry.metadata().unwrap().is_file());
+        fs::remove_file(entry.path()).unwrap();
+    }
+    assert!(names(mount.path()).is_empty());
+    cluster.unmount(mount);
+}
+
+#[test]
+fn mounts_see_each_other_after_a_close() {
+    let Some(cluster) = Cluster::new("two") else {
+        return;
+    };
+    let (a, b) = (cluster.mount("a", strict()), cluster.mount("b", strict()));
+    let mut rng = Rng(5);
+    for round in 0..40 {
+        let (from, to) = if round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let data = pattern(rng.below(300_000) as usize, round);
+        fs::write(from.path().join("f"), &data).unwrap();
+        assert_eq!(
+            fs::read(to.path().join("f")).unwrap(),
+            data,
+            "round {round}"
+        );
+    }
+    // A reader that stays open sees growth.
+    let mut reader = File::open(b.path().join("f")).unwrap();
+    let end = reader.seek(SeekFrom::End(0)).unwrap();
+    let mut writer = OpenOptions::new()
+        .append(true)
+        .open(a.path().join("f"))
+        .unwrap();
+    writer.write_all(b"more").unwrap();
+    writer.sync_all().unwrap();
+    assert_eq!(reader.metadata().unwrap().len(), end + 4);
+    let mut more = String::new();
+    reader.read_to_string(&mut more).unwrap();
+    assert_eq!(more, "more");
+    drop((reader, writer));
+    cluster.unmount(a);
+    cluster.unmount(b);
+}
+
+#[test]
+fn threads_share_files_and_a_mount() {
+    let Some(cluster) = Cluster::new("threads") else {
+        return;
+    };
+    let mount = cluster.mount("m", MountOptions::default());
+    let shared = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(mount.path().join("shared"))
+        .unwrap();
+    std::thread::scope(|scope| {
+        for thread in 0..8_u64 {
+            let (shared, root) = (&shared, mount.path());
+            scope.spawn(move || {
+                for n in 0..30 {
+                    let data = pattern(20_000, thread * 100 + n);
+                    let offset = (n * 8 + thread) * 20_000;
+                    shared.write_all_at(&data, offset).unwrap();
+                    let own = root.join(format!("own-{thread}-{n}"));
+                    fs::write(&own, &data).unwrap();
+                    let mut back = vec![0; data.len()];
+                    shared.read_exact_at(&mut back, offset).unwrap();
+                    assert_eq!(back, data);
+                    assert_eq!(fs::read(&own).unwrap(), data);
+                    fs::remove_file(&own).unwrap();
+                }
+            });
+        }
+    });
+    let whole = fs::read(mount.path().join("shared")).unwrap();
+    assert_eq!(whole.len(), 8 * 30 * 20_000);
+    for (index, block) in whole.chunks(20_000).enumerate() {
+        let (n, thread) = (index as u64 / 8, index as u64 % 8);
+        assert_eq!(block, pattern(20_000, thread * 100 + n));
+    }
+    // A mount in use refuses to go. Nothing is lost by that.
+    let mut mount = mount;
+    assert!(cluster.runtime.block_on(mount.unmount()).is_err());
+    drop(shared);
+    cluster.unmount(mount);
+    assert!(!cluster.data.is_empty());
+}
+
+#[test]
+fn other_users_get_their_own_permissions() {
+    let Some(cluster) = Cluster::new("users") else {
+        return;
+    };
+    let mount = cluster.mount("m", strict());
+    // The path to the mount can be closed to others, so enter it as root.
+    let shell = |script: &str, groups: &str| {
+        let mut command = std::process::Command::new("setpriv");
+        command.args(["--reuid=1234", "--regid=1234", groups, "sh", "-c", script]);
+        command.current_dir(mount.path());
+        command.stderr(std::process::Stdio::null());
+        command.status().map(|status| status.success())
+    };
+    if shell("true", "--clear-groups").is_err() {
+        eprintln!("not run: this needs setpriv");
+        cluster.unmount(mount);
+        return;
+    }
+    let at = |name: &str| mount.path().join(name);
+    fs::write(at("secret"), "x").unwrap();
+    fs::set_permissions(at("secret"), fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::chown(at("secret"), Some(0), Some(777)).unwrap();
+    fs::create_dir(at("open")).unwrap();
+    fs::set_permissions(at("open"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!shell("cat secret", "--clear-groups").unwrap());
+    assert!(shell("cat secret", "--groups=777").unwrap());
+    assert!(!shell("echo y > secret", "--groups=777").unwrap());
+    assert!(!shell("echo y > new", "--clear-groups").unwrap());
+    assert!(shell("echo y > open/new && chmod 600 open/new", "--clear-groups").unwrap());
+    let info = fs::metadata(at("open/new")).unwrap();
+    assert_eq!(
+        (info.uid(), info.gid(), info.mode()),
+        (1234, 1234, 0o100_600)
+    );
+    cluster.unmount(mount);
+}
