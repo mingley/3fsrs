@@ -9,6 +9,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use crate::auth::{security, server_security};
+use threefs_client::fs::StoredFiles;
+use threefs_client::{Cluster, ClusterConfig};
 use threefs_core::{
     ChainTableId, ChainTableVersion, NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError,
 };
@@ -19,11 +21,13 @@ use threefs_meta::{
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
 use threefs_net::Role;
 use threefs_proto::services::{DEFAULT_CHUNK, GroupMember, GroupView, Layout};
+use threefs_storage::ClientConfig;
 use tokio::runtime::Builder;
 
 const USAGE: &str = "\
 Usage: threefs meta format MANAGERS ID=ADDR
        threefs meta run ID DIR SERVERS MANAGERS TABLE [STRIPE [CHUNK]]
+                        [--removal-delay SECONDS]
        threefs meta show MANAGERS
        threefs meta serve DIR ADDR CHAINS [STRIPE [CHUNK]]
 
@@ -50,9 +54,10 @@ The service trusts the user in each request. Without certificates it also trusts
 everyone who can reach ADDR, and encrypts nothing, see threefs auth --help. Run
 needs the certificate of its ID, and format that of an admin.
 
-These commands do not connect to chunk storage yet. Names, attributes and
-recorded lengths work. The data of removed files stays in storage, and a request
-that needs a stored length fails with Unavailable.";
+The primary of run also removes the data of deleted files from the storage
+servers, SECONDS after the last name is gone, or 300. A reader that has the file
+open can go on for that long. Serve has no storage. There the data stays, and a
+request that needs a stored length fails with Unavailable.";
 
 const TABLE: ChainTableId = ChainTableId(1);
 const PARTITIONS: usize = 256;
@@ -63,6 +68,10 @@ const BUDGET: Duration = Duration::from_secs(30);
 const GROUP: u64 = 1;
 /// Limits one call about the view. The replica repeats it as needed.
 const VIEW_BUDGET: Duration = Duration::from_secs(5);
+/// Limits one storage operation. Background work repeats what failed.
+const STORAGE_BUDGET: Duration = Duration::from_secs(10);
+/// Storage calls in flight for one file.
+const STORAGE_CALLS: usize = 16;
 
 fn invalid(message: &str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
@@ -243,6 +252,7 @@ struct Serve<'a> {
     source: Source<'a>,
     stripe: Option<u32>,
     chunk: u32,
+    removal_delay: Option<Duration>,
 }
 
 fn cluster<'a>(node: &str, servers: &str, managers: &'a str, table: &str) -> Result<Source<'a>> {
@@ -265,6 +275,13 @@ fn cluster<'a>(node: &str, servers: &str, managers: &'a str, table: &str) -> Res
 }
 
 fn parse(args: &[String]) -> Result<Serve<'_>> {
+    let (args, removal_delay) = match args {
+        [rest @ .., flag, seconds] if flag == "--removal-delay" => {
+            let delay = Duration::from_secs(number::<u32>(seconds, "SECONDS")?.into());
+            (rest, Some(delay))
+        }
+        _ => (args, None),
+    };
     let (dir, source, rest) = match args {
         [op, dir, addr, chains, rest @ ..] if op == "serve" => {
             let source = Source::Fixed(number(addr, "ADDR")?, number(chains, "CHAINS")?);
@@ -275,7 +292,11 @@ fn parse(args: &[String]) -> Result<Serve<'_>> {
         }
         _ => return Err(invalid(USAGE)),
     };
-    if dir.is_empty() || matches!(source, Source::Fixed(_, 0)) || rest.len() > 2 {
+    let unusable = match source {
+        Source::Fixed(_, chains) => chains == 0 || removal_delay.is_some(),
+        Source::Cluster { .. } => false,
+    };
+    if dir.is_empty() || unusable || rest.len() > 2 {
         return Err(invalid(USAGE));
     }
     let stripe = rest.first().map(|value| number(value, "STRIPE"));
@@ -285,6 +306,7 @@ fn parse(args: &[String]) -> Result<Serve<'_>> {
         source,
         stripe: stripe.transpose()?,
         chunk: chunk.transpose()?.unwrap_or(DEFAULT_CHUNK),
+        removal_delay,
     };
     serve.layout(TABLE, 1)?;
     Ok(serve)
@@ -300,7 +322,8 @@ impl Serve<'_> {
 }
 
 async fn start(serve: Serve<'_>) -> Result<MetaServer> {
-    let options = StoreOptions::default();
+    let mut options = StoreOptions::default();
+    options.removal_delay = serve.removal_delay.unwrap_or(options.removal_delay);
     match &serve.source {
         Source::Fixed(addr, chains) => {
             let layout = serve.layout(TABLE, *chains)?;
@@ -331,6 +354,18 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
                 ));
             };
             let layout = serve.layout(*table, count)?;
+            let config = ClusterConfig {
+                retry_for: STORAGE_BUDGET,
+                storage: ClientConfig {
+                    security: security.clone(),
+                    ..ClientConfig::default()
+                },
+                // Looking up a length does not count as use of the file.
+                background: true,
+            };
+            let cluster = Cluster::with(Arc::clone(&client), config).await?;
+            let store = Arc::clone(cluster.store());
+            let files = StoredFiles::new(store, cluster.tables().clone(), STORAGE_CALLS);
             let mut nodes: Vec<_> = servers.keys().copied().collect();
             nodes.sort_unstable();
             // Refuses the directory of a server that belongs elsewhere.
@@ -344,8 +379,8 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
             let replica = Replica::start(Path::new(serve.dir), view, peers, replica).await?;
             let open = move |kv| {
                 let (chains, layout) = (chains.clone(), layout.clone());
-                let options = options.clone();
-                MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options)
+                let (files, options) = (files.clone(), options.clone());
+                MetaStore::open(kv, files, chains, SystemClock, layout, options)
             };
             MetaServer::start_replica(servers[node], &security, replica, open, MAINTENANCE).await
         }
@@ -435,6 +470,9 @@ mod tests {
             "format 127.0.0.1:9",
             "format 127.0.0.1:9 127.0.0.1:1",
             "show",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay soon",
+            "serve dir 127.0.0.1:0 4 --removal-delay 1",
         ] {
             let error = run(&args(line), &mut Vec::new()).unwrap_err();
             assert_eq!(error.code(), StatusCode::InvalidArgument, "{line}");
@@ -442,7 +480,7 @@ mod tests {
         let line = args("serve dir 127.0.0.1:0 40");
         let layout = parse(&line).unwrap().layout(TABLE, 40).unwrap();
         assert_eq!((layout.stripe_size, layout.chunk_size), (16, DEFAULT_CHUNK));
-        let line = args("run 2 dir 1=127.0.0.1:1,2=127.0.0.1:2 a:1,b:2 7 3 4096");
+        let line = args("run 2 dir 1=127.0.0.1:1,2=127.0.0.1:2 a:1,b:2 7 3 4096 --removal-delay 5");
         let serve = parse(&line).unwrap();
         let address = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let expected = Source::Cluster {
@@ -453,6 +491,7 @@ mod tests {
         };
         assert_eq!(serve.source, expected);
         assert_eq!((serve.stripe, serve.chunk), (Some(3), 4096));
+        assert_eq!(serve.removal_delay, Some(Duration::from_secs(5)));
         let mut out = Vec::new();
         run(&args("--help"), &mut out).unwrap();
         assert!(out.starts_with(b"Usage"));

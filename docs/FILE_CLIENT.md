@@ -72,9 +72,6 @@ that write the same bytes at the same time.
 
 ## Limits
 
-- The metadata servers do not reach chunk storage yet. Until they do, the data
-  of removed files stays, and a file whose writer vanished without closing it
-  cannot settle its length.
 - Free space is not reported for replicated chains, so `df` fails.
 - No speed over a network was measured.
 - Access times are not updated by reads.

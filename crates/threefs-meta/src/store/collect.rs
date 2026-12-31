@@ -6,6 +6,10 @@
 //! nothing behind that nobody knows about.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use tokio::task::JoinSet;
 
 use threefs_core::ClientId;
 use threefs_proto::services::{
@@ -18,6 +22,10 @@ use super::*;
 
 /// Keys handled per scan and entries removed per transaction.
 const PAGE: usize = 256;
+/// Inodes removed at the same time. Most of the time goes to chunk storage.
+const REMOVALS: usize = 64;
+/// Storage that does not answer must not hold up sessions for longer.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// What one round did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,10 +43,32 @@ pub struct Collected {
 }
 
 impl Collected {
+    fn add(&mut self, other: Self) {
+        self.inodes += other.inodes;
+        self.directories += other.directories;
+        self.in_use += other.in_use;
+        self.sessions += other.sessions;
+        self.requests += other.requests;
+        self.failed += other.failed;
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+
     fn fail(&mut self, error: ThreeFsError) {
         self.failed += 1;
         self.error.get_or_insert(error);
     }
+}
+
+fn finished(removal: Option<std::result::Result<Collected, tokio::task::JoinError>>) -> Collected {
+    let mut done = Collected::default();
+    match removal {
+        Some(Ok(removed)) => done = removed,
+        Some(Err(_)) => done.fail(error(StatusCode::Internal, "removing a file failed")),
+        None => {}
+    }
+    done
 }
 
 fn after(key: &[u8]) -> Vec<u8> {
@@ -58,11 +88,17 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         self.collect_sessions(&mut done).await?;
         // Removing a directory makes its contents due, possibly in a slot
         // that was already visited.
+        let start = Instant::now();
         loop {
             let before = done.directories;
             done.in_use = 0;
-            for slot in 0..=u8::MAX {
-                self.collect_garbage(slot, &mut done).await?;
+            for _ in 0..=u8::MAX {
+                // The next round goes on where this one gives up.
+                let slot = self.0.garbage_slot.fetch_add(1, Ordering::Relaxed);
+                self.collect_garbage(slot, start, &mut done).await?;
+                if done.failed > 0 && start.elapsed() > PATIENCE {
+                    return Ok(done);
+                }
             }
             if done.directories == before {
                 return Ok(done);
@@ -77,16 +113,31 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
         Ok(page)
     }
 
-    async fn collect_garbage(&self, slot: u8, done: &mut Collected) -> Result<()> {
+    async fn collect_garbage(&self, slot: u8, start: Instant, done: &mut Collected) -> Result<()> {
         let mut begin = keys::all_garbage(slot);
         let end = keys::garbage_until(slot, self.now().saturating_add(1));
         loop {
             let page = self.page(&begin, &end).await?;
+            let mut removals = JoinSet::new();
             for (key, _) in &page {
                 let id = keys::parse_garbage(key)?;
-                if let Err(error) = self.remove_inode(id, key, done).await {
-                    done.fail(error);
+                if removals.len() == REMOVALS {
+                    done.add(finished(removals.join_next().await));
                 }
+                let (store, key) = (self.clone(), key.clone());
+                removals.spawn(async move {
+                    let mut done = Collected::default();
+                    if let Err(error) = store.remove_inode(id, &key, &mut done).await {
+                        done.fail(error);
+                    }
+                    done
+                });
+            }
+            while !removals.is_empty() {
+                done.add(finished(removals.join_next().await));
+            }
+            if done.failed > 0 && start.elapsed() > PATIENCE {
+                return Ok(());
             }
             match page.last() {
                 Some((key, _)) if page.len() == PAGE => begin = after(key),

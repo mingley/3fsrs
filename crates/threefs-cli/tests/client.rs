@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use threefs_client::{ChunkStore, Cluster, ClusterConfig};
+use threefs_core::{ChainId, ChunkId};
+use threefs_net::{Protection, Security};
+
 const LIMIT: Duration = Duration::from_secs(60);
 
 struct Site {
@@ -120,7 +124,17 @@ impl Site {
         site.serve(
             "meta-1",
             &[
-                "meta", "run", "1", &dir, &metadata, &managers, "1", "1", "32768",
+                "meta",
+                "run",
+                "1",
+                &dir,
+                &metadata,
+                &managers,
+                "1",
+                "1",
+                "32768",
+                "--removal-delay",
+                "0",
             ],
         );
         site
@@ -132,6 +146,21 @@ impl Site {
 
     fn certificate(&self, name: &str) -> Option<String> {
         self.certified.then(|| self.dir(name))
+    }
+
+    /// Every live chunk in storage.
+    fn chunks(&self) -> Vec<ChunkId> {
+        let mut config = ClusterConfig::default();
+        if let Some(dir) = self.certificate("client-1") {
+            config.storage.security = Security::open(dir.as_ref(), Protection::default()).unwrap();
+        }
+        let managers = vec![self.managers.clone()];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let cluster = Cluster::connect(managers, config).await.unwrap();
+            let list = cluster.store().list(ChainId(1), Vec::new(), None, 1000);
+            list.await.unwrap()
+        })
     }
 
     /// Repeat a command that depends on servers that are still starting.
@@ -196,9 +225,20 @@ fn outlive_a_storage_server(certified: bool) {
         assert!(output.status.success(), "{args:?}: {output:?}");
         output.stdout
     };
+    let empty = site.chunks();
     let data: Vec<u8> = (0..300_000_u32).map(|i| ((i * 7) >> 3) as u8).collect();
     run(&["fs", "mkdir", "a/b"], b"");
     run(&["fs", "write", "a/b/f"], &data);
+    // The metadata server removes the data of a deleted file by itself.
+    assert_eq!(site.chunks().len(), empty.len() + 10);
+    run(&["fs", "write", "gone"], &data);
+    assert_eq!(site.chunks().len(), empty.len() + 20);
+    run(&["fs", "rm", "gone"], b"");
+    let start = Instant::now();
+    while site.chunks().len() > empty.len() + 10 {
+        assert!(start.elapsed() < LIMIT, "the data of a removed file stays");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     run(&["kvcache", "put", "t", "k"], b"cached");
     run(&["blobkv", "put", "t", "k"], b"value");
 

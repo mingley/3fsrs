@@ -31,6 +31,8 @@ impl WallClock for TestClock {
 struct Disk {
     files: Arc<Mutex<BTreeMap<InodeId, u64>>>,
     down: Arc<std::sync::atomic::AtomicBool>,
+    /// Removals in progress, and the most at any time.
+    removing: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Disk {
@@ -70,6 +72,13 @@ impl FileStorage for Disk {
 
     async fn remove(&self, file: &Inode) -> Result<()> {
         self.check()?;
+        {
+            let mut removing = self.removing.lock().unwrap();
+            removing.0 += 1;
+            removing.1 = removing.1.max(removing.0);
+        }
+        tokio::task::yield_now().await;
+        self.removing.lock().unwrap().0 -= 1;
         self.files.lock().unwrap().remove(&file.id);
         Ok(())
     }
@@ -1124,4 +1133,27 @@ async fn servers_agree_on_exclusive_creation_and_link_counts() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 201, "inode IDs are unique across servers");
+}
+
+#[tokio::test]
+async fn data_of_many_files_goes_at_the_same_time() {
+    let f = fixture().await;
+    f.mkdir("/d").await;
+    for number in 0..600 {
+        let file = f.touch(&format!("/d/{number}")).await;
+        f.disk.write(file.id, 1);
+        f.remove(&format!("/d/{number}"), RemoveKind::File)
+            .await
+            .unwrap();
+    }
+    f.clock.0.fetch_add(301 * SECOND, Ordering::Relaxed);
+    f.disk.down.store(true, Ordering::Relaxed);
+    let done = f.store.collect().await.unwrap();
+    assert_eq!((done.inodes, done.failed), (0, 600));
+    assert_eq!(done.error.unwrap().code(), StatusCode::Unavailable);
+    f.disk.down.store(false, Ordering::Relaxed);
+    assert_eq!(f.collect().await.inodes, 600);
+    assert_eq!(f.disk.count(), 0);
+    let peak = f.disk.removing.lock().unwrap().1;
+    assert!(peak > 1 && peak <= 64, "{peak} at once");
 }

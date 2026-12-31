@@ -10,7 +10,7 @@
 //! therefore may or may not affect an operation.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -156,6 +156,7 @@ struct Shared<K, S> {
     ids: Mutex<Range<u64>>,
     next_chain: AtomicU32,
     conflicts: AtomicU64,
+    garbage_slot: AtomicU8,
 }
 
 /// Clones share everything.
@@ -231,6 +232,7 @@ impl<K: TransactionalKv, S: FileStorage> MetaStore<K, S> {
             // Instances that start together should not pick the same chains.
             next_chain: AtomicU32::new(now as u32),
             conflicts: AtomicU64::new(0),
+            garbage_slot: AtomicU8::new(0),
         }));
         transact!(store, write, |txn| store.format(&mut txn, &layout, now))?;
         Ok(store)

@@ -93,6 +93,7 @@ epochs could make different histories look the same.
 | POSIX behaviour | Path and link resolution, permissions, sticky and set-ID bits, immutable files, rename rules, open-unlinked files, listings in pages |
 | Several servers on one store | Random directory moves never make a cycle or lose a directory. Exclusive creation has one winner |
 | File lengths | Concurrent writers, late reports from before a truncation, lazy lengths, and expired sessions with unsynced data |
+| Deleted data in a real cluster | Separate processes, with and without certificates. The chunks of a deleted file disappear from the storage servers |
 | Garbage collection | Repeated after storage errors, and leaves no key and no chunk |
 
 Removing the check of point reads, the check of range reads, or the wait for
@@ -227,9 +228,12 @@ many real drives. A slower sync favours neither variant at low concurrency.
   about 550 bytes, so 64 GiB hold roughly 120 million files.
 - `threefs meta run` places new files by the cluster's current chain table. It
   keeps the last known one while no manager answers.
-- The commands have no storage client yet. Removed files keep their data,
-  and lengths that must come from storage fail with `Unavailable`. The library
-  takes any `FileStorage`.
+- `threefs meta run` removes the data of deleted files, 64 files at a time. Files
+  on storage that does not answer wait for a later round. A round that meets such
+  failures stops this work after 30 seconds, so that sessions still expire.
+  `threefs meta serve` has no storage, so the data stays there, and lengths that
+  must come from storage fail with `Unavailable`.
+- The free space of a cluster is not reported.
 - The server trusts the identity in each request.
 - Read sessions, blob directories, layout migration and the meta cache directory
   are not implemented.

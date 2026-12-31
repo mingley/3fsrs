@@ -37,7 +37,7 @@ COMMANDS:
     auth         Issue the certificates that secure a cluster (see threefs auth --help)
     mgmtd        Manage local routing snapshots (see threefs mgmtd --help)
     storage      Run a storage server or three local replicas (see threefs storage --help)
-    meta         [partial] Serve file system metadata, not yet connected to storage
+    meta         [partial] Serve file system metadata (see threefs meta --help)
     ec-worker    Turn cold chunks into erasure-coded stripes (see threefs ec-worker --help)
     gc-worker    Evict cached blobs, remove orphaned chunks and compact BlobKV locally
     fuse         [partial] Mount a cluster (see threefs fuse --help)
