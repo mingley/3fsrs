@@ -96,9 +96,9 @@ the same disk peaked at 2.3 GB/s, so no engine change can add much there.
 
 ## What favors the Rust engine here
 
-* **Its log is never compacted.** It grows with every write and is replayed in
-  full on open. RocksDB pays for that work as it goes. A long run, a restart
-  after many writes or a full disk would show a cost that these runs do not.
+* The tables predate [log compaction](#metadata-log-compaction). Then the log only
+  grew, while RocksDB paid for compaction as it went. In the runs below compaction
+  made no write rate difference beyond the noise.
 * It stores less metadata per value: no client identity, access times or fragment
   checksums. Upstream also supports partial updates and appends in place.
 * Upstream stores 4 KiB values inline in RocksDB and is tuned for larger ones.
@@ -106,6 +106,26 @@ the same disk peaked at 2.3 GB/s, so no engine change can add much there.
 
 Direct data writes were tried in the Rust engine too. They gained around 10% at
 64 KiB and left the next read cold, so writes stay buffered.
+
+## Metadata log compaction
+
+The engine rewrites its log in the background once at least half of it, and at
+least 4 MiB, is obsolete. Writers pause only while the last 64 KiB or less is
+copied and the new log is synced and renamed. A crash leaves one complete log.
+`log_bench` overwrites 64-byte values from 64 threads, 400,000 times after the
+fill, and then reopens the store. Two alternating runs on the machine above:
+
+| Live keys | Build | Log bytes | Reopen, ms | Writes/s | p99, us | Max, us |
+|---:|---|---:|---:|---:|---:|---:|
+| 10,000 | before | 18,040,020 | 225, 228 | 58,134, 66,330 | 2,832, 2,070 | 13,361, 60,691 |
+| 10,000 | after | 1,253,016, 1,250,288 | 7.7, 6.9 | 64,353, 64,976 | 2,491, 2,365 | 9,763, 42,456 |
+| 200,000 | before | 26,400,020 | 390, 446 | 58,952, 59,589 | 2,758, 2,673 | 7,460, 11,666 |
+| 200,000 | after | 17,598,664, 17,597,388 | 259, 241 | 59,091, 54,507 | 3,198, 3,406 | 21,279, 36,548 |
+
+Before, both columns grow with every write ever made. Now they follow the live
+set. With 200,000 live keys p99 was about 20% higher in both pairs, which is at
+the edge of the noise, and the slowest write took longer. Two runs cannot settle
+either.
 
 ## Three replicas over loopback TCP
 
@@ -145,6 +165,9 @@ cargo build --release --locked -p threefs-chunk --example engine_load
 target/release/examples/engine_load DIRECTORY 65536 16 128 500 buffered
 bench/upstream/target/release/upstream-engine-load DIRECTORY 65536 16 128 500 buffered
 ```
+
+For the log, `log_bench DIRECTORY 10000 400000 64` takes live keys, overwrites and
+threads.
 
 Alternate the two and repeat. The upstream build compiles RocksDB and needs a C++
 compiler. It takes several minutes.

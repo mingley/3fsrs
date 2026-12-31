@@ -11,12 +11,17 @@
 //! notably when a sync of the extent file commits the same journal transaction.
 //! Other complete corrupt records fail closed. Detecting the loss of an entire
 //! valid suffix would require an independent durable high-water mark.
+//!
+//! A compacted log starts with a longer header. It states how many bytes were
+//! durable before the log took its name, so only bytes after those can be a
+//! torn append. See `checkpoint` for how such a log is built.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
 
@@ -24,6 +29,8 @@ use crate::{ChunkMeta, Position};
 
 const MAGIC: &[u8; 8] = b"3FSWAL\0\x01";
 pub(crate) const FILE_HEADER: usize = 20; // magic/version, slot size, group count, CRC
+const COMPACTED: &[u8; 8] = b"3FSWAL\0\x02";
+pub(crate) const COMPACTED_HEADER: usize = 28; // the same, with the durable length before the CRC
 const RECORD_HEADER: usize = 19; // offset, op, ID length, body CRC, header CRC
 const SECTOR: u64 = 512; // smallest unit that a power cut can lose
 const PAGE: u64 = 4096; // assumed to persist or vanish as a unit, up to a torn tail
@@ -65,8 +72,76 @@ fn file_header(slot_size: u32, groups: u32) -> [u8; FILE_HEADER] {
     header
 }
 
+pub(crate) fn compacted_header(
+    slot_size: u32,
+    groups: u32,
+    durable: u64,
+) -> [u8; COMPACTED_HEADER] {
+    let mut header = [0; COMPACTED_HEADER];
+    header[..8].copy_from_slice(COMPACTED);
+    header[8..12].copy_from_slice(&slot_size.to_le_bytes());
+    header[12..16].copy_from_slice(&groups.to_le_bytes());
+    header[16..24].copy_from_slice(&durable.to_le_bytes());
+    let crc = crc32c(&header[..24]);
+    header[24..].copy_from_slice(&crc.to_le_bytes());
+    header
+}
+
+/// Bytes that a live entry needs in the log, as a `Put` or a `Stage`.
+pub(crate) fn entry_size(id: &ChunkId) -> u64 {
+    (RECORD_HEADER + id.as_bytes().len() + META_LEN) as u64
+}
+
+/// Encode a live index entry without building an owned record.
+pub(crate) fn encode_entry(
+    meta: &ChunkMeta,
+    pending: bool,
+    offset: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let op = if pending { STAGE } else { PUT };
+    encode(op, &meta.id, Some(meta), offset, out)
+}
+
+fn encode(
+    op: u8,
+    id: &ChunkId,
+    meta: Option<&ChunkMeta>,
+    offset: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let id = id.as_bytes();
+    if !(1..=u16::MAX as usize).contains(&id.len()) {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            "invalid WAL chunk ID length",
+        ));
+    }
+
+    let start = out.len();
+    out.reserve(RECORD_HEADER + id.len() + META_LEN);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.push(op);
+    out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+    out.resize(start + RECORD_HEADER, 0);
+    out.extend_from_slice(id);
+    if let Some(meta) = meta {
+        out.extend_from_slice(&meta.version.get().to_le_bytes());
+        out.extend_from_slice(&meta.position.group.to_le_bytes());
+        out.push(meta.position.slot);
+        out.extend_from_slice(&meta.len.to_le_bytes());
+        out.extend_from_slice(&meta.checksum.to_le_bytes());
+    }
+    let out = &mut out[start..];
+    let body_crc = crc32c(&out[RECORD_HEADER..]);
+    out[11..15].copy_from_slice(&body_crc.to_le_bytes());
+    let header_crc = crc32c(&out[..15]);
+    out[15..19].copy_from_slice(&header_crc.to_le_bytes());
+    Ok(())
+}
+
 impl Record {
-    fn encode(&self, offset: u64, out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn encode(&self, offset: u64, out: &mut Vec<u8>) -> Result<()> {
         let (op, id, meta) = match self {
             Self::Put(m) => (PUT, &m.id, Some(m)),
             Self::Stage(m) => (STAGE, &m.id, Some(m)),
@@ -75,39 +150,16 @@ impl Record {
             Self::Discard(id) => (DISCARD, id, None),
             Self::Remove(id) => (REMOVE, id, None),
         };
-        let id = id.as_bytes();
-        if !(1..=u16::MAX as usize).contains(&id.len()) {
-            return Err(ThreeFsError::new(
-                StatusCode::InvalidArgument,
-                "invalid WAL chunk ID length",
-            ));
-        }
-
-        let start = out.len();
-        out.reserve(RECORD_HEADER + id.len() + META_LEN);
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.push(op);
-        out.extend_from_slice(&(id.len() as u16).to_le_bytes());
-        out.resize(start + RECORD_HEADER, 0);
-        out.extend_from_slice(id);
-        if let Some(meta) = meta {
-            out.extend_from_slice(&meta.version.get().to_le_bytes());
-            out.extend_from_slice(&meta.position.group.to_le_bytes());
-            out.push(meta.position.slot);
-            out.extend_from_slice(&meta.len.to_le_bytes());
-            out.extend_from_slice(&meta.checksum.to_le_bytes());
-        }
-        let out = &mut out[start..];
-        let body_crc = crc32c(&out[RECORD_HEADER..]);
-        out[11..15].copy_from_slice(&body_crc.to_le_bytes());
-        let header_crc = crc32c(&out[..15]);
-        out[15..19].copy_from_slice(&header_crc.to_le_bytes());
-        Ok(())
+        encode(op, id, meta, offset, out)
     }
 
     /// A short suffix is recoverable only when the available header fields
     /// are consistent. A read error before the observed EOF is a hard error.
-    fn read(input: &mut impl Read, offset: u64, remaining: u64) -> Result<Option<(Self, u64)>> {
+    pub(crate) fn read(
+        input: &mut impl Read,
+        offset: u64,
+        remaining: u64,
+    ) -> Result<Option<(Self, u64)>> {
         let n = remaining.min(RECORD_HEADER as u64) as usize;
         let mut header = [0; RECORD_HEADER];
         input.read_exact(&mut header[..n])?;
@@ -206,12 +258,13 @@ fn unwritten(file: &File, offset: u64, len: u64) -> Result<bool> {
 
 #[derive(Debug)]
 pub(crate) struct Wal {
-    file: File,
-    offset: u64,
+    // Shared with a rewrite, which reads behind the append position.
+    pub(crate) file: Arc<File>,
+    pub(crate) offset: u64,
     frame: Vec<u8>,
-    poisoned: bool,
+    pub(crate) poisoned: bool,
     #[cfg(test)]
-    fail_sync: bool,
+    pub(crate) fail_sync: bool,
     #[cfg(test)]
     pub(crate) trace: Option<std::sync::Arc<crate::power_tests::Trace>>,
 }
@@ -230,37 +283,19 @@ impl Wal {
             .truncate(false)
             .open(root.join("metadata.wal"))?;
         let len = file.metadata()?.len();
-        let expected = file_header(slot_size, groups);
-        let mut actual = [0; FILE_HEADER];
-        let n = len.min(FILE_HEADER as u64) as usize;
-        file.read_exact(&mut actual[..n])?;
-        if n < FILE_HEADER {
-            // The first sync may have been interrupted. Never overwrite a
-            // partial file whose bytes disagree with the requested geometry.
-            if actual[..n] != expected[..n] {
-                return Err(corrupt(0));
-            }
-            file.write_all(&expected[n..])?;
-        } else if actual[16..] != crc32c(&actual[..16]).to_le_bytes() {
-            return Err(corrupt(0));
-        } else if actual[..8] != MAGIC[..] {
-            return Err(ThreeFsError::new(
-                StatusCode::VersionMismatch,
-                "unsupported metadata WAL format",
-            ));
-        } else if actual != expected {
-            return Err(ThreeFsError::new(
-                StatusCode::InvalidArgument,
-                "metadata WAL geometry mismatch",
-            ));
-        }
+        let (header, durable) = Self::check_header(&file, len, slot_size, groups)?;
+        file.seek(SeekFrom::Start(header))?;
 
-        let mut offset = FILE_HEADER as u64;
-        let mut reader = BufReader::new(&file);
+        let mut offset = header;
+        let mut reader = BufReader::with_capacity(256 * 1024, &file);
         while offset < len {
-            let next = match Record::read(&mut reader, offset, len - offset) {
+            // A record cannot span the durable length.
+            let settled = offset < durable;
+            let end = if settled { durable } else { len };
+            let next = match Record::read(&mut reader, offset, end - offset) {
                 Err(error)
-                    if error.code() == StatusCode::ChecksumMismatch
+                    if !settled
+                        && error.code() == StatusCode::ChecksumMismatch
                         && unwritten(&file, offset, len)? =>
                 {
                     None
@@ -268,6 +303,9 @@ impl Wal {
                 next => next?,
             };
             let Some((record, size)) = next else {
+                if settled {
+                    return Err(corrupt(offset));
+                }
                 file.set_len(offset)?;
                 break;
             };
@@ -280,7 +318,7 @@ impl Wal {
         file.sync_all()?;
         file.seek(SeekFrom::Start(offset))?;
         Ok(Self {
-            file,
+            file: Arc::new(file),
             offset,
             frame: Vec::new(),
             poisoned: false,
@@ -289,6 +327,55 @@ impl Wal {
             #[cfg(test)]
             trace: None,
         })
+    }
+
+    /// Validate the header, or finish one whose creation was interrupted.
+    /// Return its length and the length that was durable from the start.
+    fn check_header(mut file: &File, len: u64, slot_size: u32, groups: u32) -> Result<(u64, u64)> {
+        let mismatch = || {
+            ThreeFsError::new(
+                StatusCode::InvalidArgument,
+                "metadata WAL geometry mismatch",
+            )
+        };
+        let mut actual = [0; COMPACTED_HEADER];
+        let n = len.min(COMPACTED_HEADER as u64) as usize;
+        file.read_exact(&mut actual[..n])?;
+        if actual[..8] == COMPACTED[..] {
+            let durable = u64::from_le_bytes(actual[16..24].try_into().unwrap());
+            if n < COMPACTED_HEADER || actual[24..] != crc32c(&actual[..24]).to_le_bytes() {
+                return Err(corrupt(0));
+            }
+            if actual != compacted_header(slot_size, groups, durable) {
+                return Err(mismatch());
+            }
+            if !(COMPACTED_HEADER as u64..=len).contains(&durable) {
+                return Err(corrupt(len));
+            }
+            return Ok((COMPACTED_HEADER as u64, durable));
+        }
+        let expected = file_header(slot_size, groups);
+        let n = n.min(FILE_HEADER);
+        let actual = &actual[..FILE_HEADER];
+        if n < FILE_HEADER {
+            // The first sync may have been interrupted. Never overwrite a
+            // partial file whose bytes disagree with the requested geometry.
+            if actual[..n] != expected[..n] {
+                return Err(corrupt(0));
+            }
+            file.seek(SeekFrom::Start(n as u64))?;
+            file.write_all(&expected[n..])?;
+        } else if actual[16..] != crc32c(&actual[..16]).to_le_bytes() {
+            return Err(corrupt(0));
+        } else if actual[..8] != MAGIC[..] {
+            return Err(ThreeFsError::new(
+                StatusCode::VersionMismatch,
+                "unsupported metadata WAL format",
+            ));
+        } else if actual != expected {
+            return Err(mismatch());
+        }
+        Ok((FILE_HEADER as u64, FILE_HEADER as u64))
     }
 
     /// Check before reserving or overwriting any data slots. A failed sync
@@ -339,13 +426,13 @@ impl Wal {
         #[cfg(test)]
         let started = self.trace.as_ref().map(|t| t.log_write(end));
         #[cfg(not(test))]
-        self.file.write_all(&self.frame[part])?;
+        (&*self.file).write_all(&self.frame[part])?;
         #[cfg(test)]
         {
             let split = part.start + part.len().min(RECORD_HEADER);
-            self.file.write_all(&self.frame[part.start..split])?;
+            (&*self.file).write_all(&self.frame[part.start..split])?;
             crate::crash_tests::cut("wal_partial");
-            self.file.write_all(&self.frame[split..part.end])?;
+            (&*self.file).write_all(&self.frame[split..part.end])?;
             crate::crash_tests::cut("wal_written");
         }
         #[cfg(test)]
@@ -599,7 +686,7 @@ mod tests {
         for fail_write in [true, false] {
             let (mut wal, _) = dir.open().unwrap();
             if fail_write {
-                wal.file = File::open(dir.path()).unwrap(); // read-only
+                wal.file = File::open(dir.path()).unwrap().into(); // read-only
             } else {
                 wal.fail_next_sync();
             }

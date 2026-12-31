@@ -15,6 +15,7 @@ use std::thread;
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode};
 
 use crate::allocator::Allocator;
+use crate::checkpoint::{LOG, NEXT_LOG};
 use crate::chunk::ExtentFile;
 use crate::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
 
@@ -30,6 +31,14 @@ pub(crate) enum Op {
     Sync,
     LogWrite(u64),
     LogSync(u64),
+    /// A rewritten log took the place of the old one. Its first `synced` of
+    /// `len` bytes were durable by then.
+    LogSwap {
+        old: Vec<u8>,
+        len: u64,
+        synced: u64,
+    },
+    DirSync,
 }
 
 struct Event {
@@ -51,13 +60,21 @@ impl std::fmt::Debug for Trace {
 }
 
 impl Trace {
-    fn tick(&self) -> usize {
+    pub(crate) fn tick(&self) -> usize {
         self.clock.fetch_add(1, Ordering::SeqCst)
     }
 
     pub(crate) fn push(&self, begin: usize, op: Op) {
         let end = self.tick();
         self.events.lock().unwrap().push(Event { begin, end, op });
+    }
+
+    pub(crate) fn swap_begin(&self, log: &Path) -> (usize, Vec<u8>) {
+        (self.tick(), fs::read(log).unwrap())
+    }
+
+    pub(crate) fn swap_end(&self, (begin, old): (usize, Vec<u8>), len: u64, synced: u64) {
+        self.push(begin, Op::LogSwap { old, len, synced });
     }
 
     pub(crate) fn log_write(&self, len: u64) -> usize {
@@ -236,6 +253,21 @@ fn lose_power(
             .iter()
             .any(|s| matches!(s.op, Op::Sync) && s.begin > end && s.end <= at)
     };
+    let renamed = |end: usize| {
+        events
+            .iter()
+            .any(|s| matches!(s.op, Op::DirSync) && s.begin > end && s.end <= at)
+    };
+    // Every log that ever had the name, with its final contents.
+    let mut logs = events
+        .iter()
+        .filter_map(|e| match &e.op {
+            Op::LogSwap { old, .. } => Some(old.as_slice()),
+            _ => None,
+        })
+        .chain([log]);
+    let mut log = logs.next().unwrap();
+    let mut lost_rename = false;
     let mut data = base.to_vec();
     let (mut synced, mut written) = (log_base, log_base);
     for event in events.iter().filter(|e| e.begin <= at) {
@@ -256,6 +288,18 @@ fn lose_power(
             Op::Len(len) if certain(event.end) || rng.below(2) == 0 => {
                 data.resize(*len as usize, 0);
             }
+            // The directory still names the log from before the rename.
+            Op::LogWrite(_) | Op::LogSync(_) | Op::LogSwap { .. } if lost_rename => {}
+            Op::LogSwap {
+                len, synced: kept, ..
+            } => {
+                if renamed(event.end) || rng.below(2) == 0 {
+                    log = logs.next().unwrap();
+                    (synced, written) = (*kept as usize, *len as usize);
+                } else {
+                    lost_rename = true;
+                }
+            }
             Op::LogWrite(len) => written = written.max(*len as usize),
             Op::LogSync(len) if event.end <= at => synced = synced.max(*len as usize),
             _ => {}
@@ -275,7 +319,11 @@ fn lose_power(
     }
     fs::create_dir(root).unwrap();
     fs::write(root.join("extents.bin"), data).unwrap();
-    fs::write(root.join("metadata.wal"), log).unwrap();
+    if rng.below(2) == 0 {
+        let unfinished = &log[..rng.below(log.len() + 1)];
+        fs::write(root.join(NEXT_LOG), unfinished).unwrap();
+    }
+    fs::write(root.join(LOG), log).unwrap();
 }
 
 fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: &str) {
@@ -314,6 +362,7 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
     const FILLER: usize = 1000;
     let runs: u64 = std::env::var("THREEFS_POWER_RUNS").map_or(8, |n| n.parse().unwrap());
     let scratch = Scratch::new("power");
+    let mut swaps = 0;
     for seed in 0..runs {
         let mut rng = Rng(seed);
         let root = scratch.0.join(format!("live-{seed}"));
@@ -342,27 +391,34 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         let trace = Arc::new(Trace::default());
         trace.tick();
         db.storage.file.disk.trace.set(trace.clone()).unwrap();
-        db.writer.lock().unwrap().trace = Some(trace.clone());
+        db.metadata.writer.lock().unwrap().trace = Some(trace.clone());
         if seed % 3 == 1 {
             let nth = 1 + rng.below(60) as u32;
             db.storage.file.disk.fail_sync.store(nth, Ordering::SeqCst);
         }
 
+        let writing = AtomicUsize::new(WRITERS);
         let log_fault = (seed % 3 == 2).then(|| rng.below(12));
         thread::scope(|scope| {
-            let (db, trace) = (&db, &*trace);
+            let (db, trace, writing) = (&db, &*trace, &writing);
             let mut keys = histories.iter_mut().map(|(&key, history)| (key, history));
             for (key, history) in keys.by_ref().take(WRITERS) {
                 let mut rng = Rng(seed << 8 | key as u64);
                 scope.spawn(move || {
                     // An injected failure ends the run early.
                     let _ = mutate(db, trace, history, key, &mut rng);
+                    writing.fetch_sub(1, Ordering::SeqCst);
                 });
             }
+            scope.spawn(
+                move || {
+                    while writing.load(Ordering::SeqCst) > 0 && db.compact_log().is_ok() {}
+                },
+            );
             scope.spawn(move || {
                 for (n, (key, history)) in keys.take(64).enumerate() {
                     if log_fault == Some(n) {
-                        db.writer.lock().unwrap().fail_next_sync();
+                        db.metadata.writer.lock().unwrap().fail_next_sync();
                     }
                     let removed = step(trace, history, (None, None), || db.remove(&id(key)));
                     if removed.is_err() || (n % 2 == 0 && db.compact_once().is_err()) {
@@ -376,6 +432,10 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         let mut events = std::mem::take(&mut *trace.events.lock().unwrap());
         events.sort_by_key(|e| e.begin);
         let end = trace.tick();
+        swaps += events
+            .iter()
+            .filter(|e| matches!(e.op, Op::LogSwap { .. }))
+            .count();
         for n in 0..48 {
             let at = if n == 0 { end } else { rng.below(end) };
             let root = scratch.0.join(format!("cut-{seed}-{n}"));
@@ -385,6 +445,7 @@ fn acknowledged_state_survives_power_loss_at_any_instant() {
         }
         fs::remove_dir_all(&root).unwrap();
     }
+    assert!(swaps as u64 > runs);
 }
 
 #[test]

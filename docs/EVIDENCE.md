@@ -79,9 +79,9 @@ log, repair pages, and concurrent readers, writers and compaction on real
 files. The scanner test covers 65,536 pending entries in 1,024 byte-limited
 pages. Recovery checks all byte prefixes of a six-record log, per-byte
 corruption, conflicting geometry, missing header bytes and failed sync.
-The crash harness exits a child process without running destructors in 35
-operation and interruption combinations, including during relocation and
-truncation. It verifies data and slot ownership after reopening and writing
+The crash harness exits a child process without running destructors in 39
+operation and interruption combinations, including during relocation,
+truncation and log rewrites. It verifies data and slot ownership after reopening and writing
 again. These are process-crash tests with a live kernel page cache. They do
 not establish hardware power-loss guarantees.
 

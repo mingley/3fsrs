@@ -6,14 +6,17 @@
 //! the log holds operations on a key in the order they were validated.
 //! No index guard spans disk I/O. Readers pin old extents independently,
 //! including across deletes, compaction and engine shutdown.
+//! The log is rewritten in the background once most of it is obsolete.
 
 mod allocator;
+mod checkpoint;
 mod chunk;
 #[cfg(test)]
 mod crash_tests;
 mod group;
 #[cfg(test)]
 mod power_tests;
+mod recovery;
 mod scan;
 mod wal;
 
@@ -22,7 +25,7 @@ use std::fs::{self, File, TryLockError};
 #[cfg_attr(test, allow(unused_imports, reason = "tests shadow its methods"))]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 
@@ -32,9 +35,12 @@ use threefs_core::{
 
 pub use allocator::Position;
 use allocator::{Allocator, Lease};
+pub use checkpoint::LogStats;
+use checkpoint::Metadata;
 pub use chunk::Chunk;
 use chunk::ExtentFile;
 use group::{Group, KeyGates};
+use recovery::Recovery;
 pub use scan::{SyncEntry, SyncPage};
 use wal::{Record, Wal};
 
@@ -102,6 +108,10 @@ struct Index {
     committed: BTreeMap<ChunkId, Arc<Chunk>>,
     pending: BTreeMap<ChunkId, Arc<Chunk>>,
     locations: BTreeMap<Position, ChunkId>,
+    // Log bytes needed to describe the entries above.
+    live_bytes: u64,
+    // End of the last log record that the entries reflect.
+    applied: u64,
 }
 
 impl Record {
@@ -148,22 +158,27 @@ impl Index {
     fn insert(&mut self, chunk: Arc<Chunk>, pending: bool) {
         let id = chunk.meta.id.clone();
         self.locations.insert(chunk.meta.position, id.clone());
+        self.live_bytes += wal::entry_size(&id);
         let index = if pending {
             &mut self.pending
         } else {
             &mut self.committed
         };
         if let Some(old) = index.insert(id, chunk) {
-            self.locations.remove(&old.meta.position);
+            self.forget(&old.meta);
         }
+    }
+
+    fn forget(&mut self, meta: &ChunkMeta) {
+        self.locations.remove(&meta.position);
+        self.live_bytes -= wal::entry_size(&meta.id);
     }
 
     fn resolve(&mut self, id: &ChunkId, commit: bool) -> Result<()> {
         let staged = self.pending.remove(id).ok_or_else(missing)?;
+        self.forget(&staged.meta);
         if commit {
             self.insert(staged, false);
-        } else {
-            self.locations.remove(&staged.meta.position);
         }
         Ok(())
     }
@@ -176,32 +191,7 @@ impl Index {
             ));
         }
         let old = self.committed.remove(id).ok_or_else(missing)?;
-        self.locations.remove(&old.meta.position);
-        Ok(())
-    }
-
-    fn replay(&mut self, record: Record, storage: &Storage) -> Result<()> {
-        let pending = matches!(record, Record::Stage(_));
-        match &record {
-            Record::Put(m) | Record::Stage(m) => self.validate_write(&m.id, m.version)?,
-            Record::Move(m) => {
-                let old = &self.committed.get(&m.id).ok_or_else(missing)?.meta;
-                if m.version != old.version || m.len != old.len || m.checksum != old.checksum {
-                    return Err(corrupt("relocation changed chunk contents"));
-                }
-            }
-            Record::Commit(id) => return self.resolve(id, true),
-            Record::Discard(id) => return self.resolve(id, false),
-            Record::Remove(id) => return self.remove(id),
-        }
-        let (Record::Put(meta) | Record::Stage(meta) | Record::Move(meta)) = record else {
-            unreachable!()
-        };
-        if meta.len > storage.config.slot_size || meta.id.as_bytes().is_empty() {
-            return Err(corrupt("invalid persisted chunk metadata"));
-        }
-        let lease = storage.allocator.reserve(meta.position)?;
-        self.insert(storage.chunk(meta, lease, false), pending);
+        self.forget(&old.meta);
         Ok(())
     }
 }
@@ -287,13 +277,12 @@ pub struct ChunkEngine {
     // Committed entries again, for `get` alone. Even uncontended readers of
     // one lock serialize on its cache line, so spread keys over many.
     lookup: Box<[LookupShard]>,
-    index: RwLock<Index>,
-    writer: Mutex<Wal>,
+    metadata: Arc<Metadata>,
+    // The latest background rewrite of the log, running or finished.
+    rewriter: Mutex<Option<JoinHandle<()>>>,
     keys: KeyGates,
     data_syncs: Group<()>,
     log_syncs: Group<Publication>,
-    // Set before any slot of a failed batch could be released.
-    failed: AtomicBool,
     // Extents that an ambiguous log write may own after recovery. Holding
     // them keeps a concurrent write from reusing their slots.
     quarantine: Mutex<Vec<Publication>>,
@@ -345,12 +334,17 @@ impl ChunkEngine {
             len: AtomicU64::new(len),
             grow: Mutex::default(),
         };
-        let mut index = Index::default();
+        Metadata::discard_unfinished(root)?;
+        let mut recovery = Recovery::new(config);
         let wal = Wal::open(root, config.slot_size, config.groups, |record| {
-            index
-                .replay(record, &storage)
+            recovery
+                .replay(record)
                 .map_err(|_| corrupt("inconsistent chunk WAL"))
         })?;
+        let mut index = recovery
+            .finish(&storage)
+            .map_err(|_| corrupt("inconsistent chunk WAL"))?;
+        index.applied = wal.offset;
         // Compaction can remove entire trailing groups. Only surviving
         // mappings need to point into the current file.
         if index
@@ -367,17 +361,20 @@ impl ChunkEngine {
         let engine = Self {
             storage,
             lookup: (0..LOOKUP_SHARDS).map(|_| LookupShard::default()).collect(),
-            index: RwLock::new(index),
-            writer: Mutex::new(wal),
+            metadata: Arc::new(Metadata::new(root, config, index, wal)?),
+            rewriter: Mutex::default(),
             keys: KeyGates::default(),
             data_syncs: Group::default(),
             log_syncs: Group::default(),
-            failed: AtomicBool::new(false),
             quarantine: Mutex::default(),
         };
-        for (id, chunk) in &engine.index.read().unwrap().committed {
+        for (id, chunk) in &engine.metadata.index.read().unwrap().committed {
             let mut shard = engine.shard(id).0.write().unwrap();
             shard.insert(id.clone(), chunk.clone());
+        }
+        // A log from before a crash, or from a version without compaction.
+        if engine.metadata.due(&engine.metadata.index.read().unwrap()) {
+            engine.rewrite_log_in_background();
         }
         Ok(engine)
     }
@@ -389,13 +386,7 @@ impl ChunkEngine {
     /// Reject new work once a sync has failed. Neither the log tail nor the
     /// page cache can be trusted again. Reopening rereads both files.
     fn ensure_healthy(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(ThreeFsError::new(
-                StatusCode::Unavailable,
-                "chunk engine requires reopen after failed sync",
-            ));
-        }
-        Ok(())
+        self.metadata.ensure_healthy()
     }
 
     /// Persist every extent written before this call.
@@ -405,7 +396,7 @@ impl ChunkEngine {
             // success would say nothing about them.
             self.ensure_healthy()?;
             self.storage.file.sync_data().inspect_err(|_| {
-                self.failed.store(true, Ordering::Release);
+                self.metadata.failed.store(true, Ordering::Release);
             })?;
             Ok(())
         })?;
@@ -419,19 +410,25 @@ impl ChunkEngine {
         self.log_syncs
             .submit(Publication { record, chunk }, |batch| {
                 self.ensure_healthy()?;
-                let mut wal = self.writer.lock().expect("chunk writer poisoned");
+                let mut wal = self.metadata.writer.lock().expect("chunk writer poisoned");
                 if let Err(error) = wal.append(batch.iter().map(|p| &p.record)) {
-                    self.failed.store(true, Ordering::Release);
+                    self.metadata.failed.store(true, Ordering::Release);
                     self.quarantine.lock().unwrap().extend(batch);
                     return Err(error);
                 }
                 #[cfg(test)]
                 crash_tests::cut("wal_synced");
-                let mut index = self.index.write().unwrap();
+                let mut index = self.metadata.index.write().unwrap();
                 for Publication { record, chunk } in batch {
                     self.apply(&mut index, record, chunk);
                 }
+                index.applied = wal.offset;
+                let due = self.metadata.due(&index);
                 drop(index);
+                drop(wal);
+                if due {
+                    self.rewrite_log_in_background();
+                }
                 #[cfg(test)]
                 crash_tests::cut("published");
                 Ok(())
@@ -470,11 +467,12 @@ impl ChunkEngine {
     /// Pin an uncommitted version for replication and recovery only.
     /// Never expose these bytes as a locally committed read.
     pub fn pending(&self, id: &ChunkId) -> Option<Arc<Chunk>> {
-        self.index.read().unwrap().pending.get(id).cloned()
+        self.metadata.index.read().unwrap().pending.get(id).cloned()
     }
 
     pub fn is_current(&self, id: &ChunkId, cached: &Weak<Chunk>) -> bool {
-        self.index
+        self.metadata
+            .index
             .read()
             .unwrap()
             .committed
@@ -513,7 +511,11 @@ impl ChunkEngine {
         }
         self.ensure_healthy()?;
         let _key = self.keys.lock(&id);
-        self.index.read().unwrap().validate_write(&id, version)?;
+        self.metadata
+            .index
+            .read()
+            .unwrap()
+            .validate_write(&id, version)?;
         let lease = self.storage.claim(Allocator::allocate)?;
         let chunk = self.storage.write(id.clone(), version, data, lease)?;
         self.sync_data()?;
@@ -530,7 +532,7 @@ impl ChunkEngine {
     pub fn commit(&self, id: &ChunkId, version: ChunkVer) -> Result<Arc<Chunk>> {
         self.ensure_healthy()?;
         let _key = self.keys.lock(id);
-        let staged = self.index.read().unwrap().staged(id, version)?;
+        let staged = self.metadata.index.read().unwrap().staged(id, version)?;
         // Catch corruption of a recovered extent before making it visible.
         // One staged by this engine would come straight back from the page
         // cache, and every later read checks it anyway.
@@ -544,7 +546,7 @@ impl ChunkEngine {
     pub fn discard(&self, id: &ChunkId, version: ChunkVer) -> Result<()> {
         self.ensure_healthy()?;
         let _key = self.keys.lock(id);
-        self.index.read().unwrap().staged(id, version)?;
+        self.metadata.index.read().unwrap().staged(id, version)?;
         self.publish(Record::Discard(id.clone()), None)
     }
 
@@ -552,7 +554,7 @@ impl ChunkEngine {
         self.ensure_healthy()?;
         let _key = self.keys.lock(id);
         {
-            let index = self.index.read().unwrap();
+            let index = self.metadata.index.read().unwrap();
             if index.pending.contains_key(id) {
                 return Err(ThreeFsError::new(
                     StatusCode::TransactionConflict,
@@ -569,7 +571,8 @@ impl ChunkEngine {
     /// Startup inventory. Resolve each entry using the authoritative chain
     /// decision. Reopening alone never promotes a staged write.
     pub fn handle_uncommitted_chunks(&self, prefix: &[u8]) -> Vec<ChunkMeta> {
-        self.index
+        self.metadata
+            .index
             .read()
             .unwrap()
             .pending
@@ -605,7 +608,7 @@ impl ChunkEngine {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<SyncPage> {
-        let index = self.index.read().unwrap();
+        let index = self.metadata.index.read().unwrap();
         scan::scan(
             &index.committed,
             &index.pending,
@@ -614,6 +617,40 @@ impl ChunkEngine {
             max_rows,
             max_bytes,
         )
+    }
+
+    /// Replace the metadata log with one that holds only live entries. The
+    /// engine does this by itself once most of the log is obsolete. Reads and
+    /// writes keep running. Return after the new log is durable.
+    pub fn compact_log(&self) -> Result<LogStats> {
+        self.metadata.rewrite()?;
+        Ok(self.log_stats())
+    }
+
+    pub fn log_stats(&self) -> LogStats {
+        self.metadata.stats()
+    }
+
+    fn rewrite_log_in_background(&self) {
+        let mut rewriter = self.rewriter.lock().unwrap();
+        if rewriter.as_ref().is_some_and(|r| !r.is_finished()) {
+            return;
+        }
+        if rewriter.take().is_some_and(|r| r.join().is_err()) {
+            self.metadata.postpone(ThreeFsError::new(
+                StatusCode::Internal,
+                "log rewrite panicked",
+            ));
+            return;
+        }
+        let metadata = self.metadata.clone();
+        match thread::Builder::new()
+            .name("chunk-log".into())
+            .spawn(move || metadata.rewrite_if_due())
+        {
+            Ok(handle) => *rewriter = Some(handle),
+            Err(error) => self.metadata.postpone(error.into()),
+        }
     }
 
     /// Move committed chunks down into holes. Revalidate each candidate
@@ -629,7 +666,7 @@ impl ChunkEngine {
         };
         'groups: loop {
             let candidates = {
-                let index = self.index.read().unwrap();
+                let index = self.metadata.index.read().unwrap();
                 let mut iter = index.locations.range(..upper).rev().peekable();
                 let Some((last, _)) = iter.peek() else {
                     break;
@@ -644,13 +681,20 @@ impl ChunkEngine {
             };
             for pos in candidates {
                 self.ensure_healthy()?;
-                let owner = self.index.read().unwrap().locations.get(&pos).cloned();
+                let owner = self
+                    .metadata
+                    .index
+                    .read()
+                    .unwrap()
+                    .locations
+                    .get(&pos)
+                    .cloned();
                 let Some(id) = owner else {
                     continue;
                 };
                 let _key = self.keys.lock(&id);
                 let old = {
-                    let index = self.index.read().unwrap();
+                    let index = self.metadata.index.read().unwrap();
                     let Some(chunk) = index.committed.get(&id) else {
                         continue;
                     };
@@ -707,6 +751,16 @@ impl ChunkEngine {
         thread::Builder::new()
             .name("chunk-compact".into())
             .spawn(move || engine.compact_once())
+    }
+}
+
+impl Drop for ChunkEngine {
+    fn drop(&mut self) {
+        // The next owner of the directory must not see a late rename.
+        self.metadata.stop.store(true, Ordering::Release);
+        if let Some(rewriter) = self.rewriter.get_mut().unwrap().take() {
+            let _ = rewriter.join();
+        }
     }
 }
 

@@ -198,6 +198,13 @@ engine still exists. CRC32C covers exactly the logical bytes returned.
 Compaction walks high groups in bounded batches, rewrites into lower holes
 and truncates the tail only after the last lease leaves those groups.
 
+The metadata log is replaced once most of it is obsolete. A background thread
+writes the live entries to a second log in short index reads, then copies the
+records that arrived meanwhile. It syncs that log, renames it over the first
+and syncs the directory before any further append. The new header states how
+much was durable by then, so recovery never mistakes a loss there for a torn
+append. A failed rewrite leaves the old log in use and shows in `log_stats`.
+
 1. Reserve a fresh slot and sync the data file. An interruption here can
    leave unreachable bytes, but the old committed mapping is intact.
 2. Append and sync one metadata record binding the ID, version, position,

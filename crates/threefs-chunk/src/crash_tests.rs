@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use threefs_core::{ChunkId, ChunkVer, StatusCode, crc32c};
 
+use crate::checkpoint::{LOG, NEXT_LOG};
 use crate::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig, Position};
 
 const CRASH: i32 = 73;
@@ -60,6 +61,9 @@ fn run_child(op: &str) -> ! {
         "compact" => {
             db.compact_once().unwrap();
         }
+        "rewrite" => {
+            db.compact_log().unwrap();
+        }
         _ => panic!("unexpected operation {op}"),
     }
     panic!("{op} missed cut at {point}");
@@ -73,6 +77,12 @@ fn prepare(root: &Path, op: &str) {
         for i in 0..=u8::MAX {
             db.put(ChunkId::new([i]), ChunkVer(1), &[i]).unwrap();
         }
+    }
+    if op == "rewrite" {
+        for version in 1..=20 {
+            db.put(key(), ChunkVer(version), NEW).unwrap();
+        }
+        db.remove(&key()).unwrap();
     }
     db.put(key(), ChunkVer(1), OLD).unwrap();
     if op == "compact" {
@@ -105,7 +115,13 @@ fn check_replay(root: &Path, op: &str, point: &str) {
         (op, applied),
         ("stage", true) | ("commit" | "discard", false)
     );
+    if op == "rewrite" {
+        let renamed = matches!(point, "rewrite_renamed" | "rewrite_durable");
+        assert_eq!(root.join(NEXT_LOG).exists(), !renamed);
+        assert_eq!(fs::metadata(root.join(LOG)).unwrap().len() < 100, renamed);
+    }
     let db = open(root);
+    assert!(!root.join(NEXT_LOG).exists());
     check_value(&db, removed, replaced);
     if op == "compact" {
         let groups = if truncated { 1 } else { 2 };
@@ -183,14 +199,23 @@ fn recovered_state_at_each_cut() {
     let data = ["allocated", "data_written", "data_synced"];
     let metadata = ["wal_partial", "wal_written", "wal_synced", "published"];
     let truncation = ["truncated", "truncate_synced"];
-    for op in ["put", "stage", "commit", "discard", "remove", "compact"] {
+    let rewrite = [
+        "rewrite_partial",
+        "rewrite_synced",
+        "rewrite_renamed",
+        "rewrite_durable",
+    ];
+    for op in [
+        "put", "stage", "commit", "discard", "remove", "compact", "rewrite",
+    ] {
         let baseline = scratch.0.join(op);
         prepare(&baseline, op);
         let writes_data = matches!(op, "put" | "stage" | "compact");
         let points = data
             .iter()
             .filter(|_| writes_data)
-            .chain(&metadata)
+            .chain(metadata.iter().filter(|_| op != "rewrite"))
+            .chain(rewrite.iter().filter(|_| op == "rewrite"))
             .chain(truncation.iter().filter(|_| op == "compact"));
         for &point in points {
             eprintln!("testing {op} at {point}");
@@ -226,7 +251,7 @@ fn recovered_state_at_each_cut() {
 fn ambiguous_sync_blocks_reuse_and_truncation_until_replay() {
     let scratch = Scratch::new("sync");
     let db = open(&scratch.0);
-    db.writer.lock().unwrap().fail_next_sync();
+    db.metadata.writer.lock().unwrap().fail_next_sync();
     let error = db.put(key(), ChunkVer(1), OLD).unwrap_err();
     assert_eq!(error.code(), StatusCode::Internal);
     let other = ChunkId::new(b"other");
@@ -279,7 +304,7 @@ fn a_failed_batch_keeps_its_slots_from_concurrent_writers() {
     const WRITERS: u8 = 8;
     let scratch = Scratch::new("batch");
     let db = open(&scratch.0);
-    db.writer.lock().unwrap().fail_next_sync();
+    db.metadata.writer.lock().unwrap().fail_next_sync();
     let start = std::sync::Barrier::new(usize::from(WRITERS));
     // Later rounds would reuse any slot that the failed batch released.
     std::thread::scope(|scope| {
