@@ -11,12 +11,14 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
 };
 
+use crate::health::Health;
 use crate::membership::Claim;
 use crate::route::{nonce, publish, regular};
 
@@ -125,12 +127,22 @@ pub fn format_target(dir: &Path, cluster: u64, target: TargetId) -> Result<()> {
 pub(crate) struct Target {
     pub id: TargetId,
     pub engine: Arc<ChunkEngine>,
+    pub health: Arc<Health>,
     path: PathBuf,
+    /// Held while the disk is written, which may take forever.
+    changing: Mutex<()>,
+    /// What the disk holds. Never locked during disk access.
     record: Mutex<Record>,
 }
 
 impl Target {
-    pub fn open(dir: &Path, cluster: u64, id: TargetId, config: EngineConfig) -> Result<Self> {
+    pub fn open(
+        dir: &Path,
+        cluster: u64,
+        id: TargetId,
+        config: EngineConfig,
+        disk_timeout: Duration,
+    ) -> Result<Self> {
         let path = dir.join(FILE);
         match regular(&path)? {
             Some(len) if len == SIZE as u64 => {}
@@ -157,7 +169,9 @@ impl Target {
         Ok(Self {
             id,
             engine: Arc::new(engine),
+            health: Arc::new(Health::new(disk_timeout)),
             path,
+            changing: Mutex::default(),
             record: Mutex::new(record),
         })
     }
@@ -179,7 +193,8 @@ impl Target {
         version: ChainVersion,
         role: PublicTargetState,
     ) -> Result<bool> {
-        let mut record = self.record.lock().unwrap();
+        let _one = self.changing.lock().unwrap();
+        let record = *self.record.lock().unwrap();
         let blank = record.contents == Contents::Blank;
         if !blank && record.chain != chain {
             return Err(refuse(format!("{} belongs to {}", self.id, record.chain)));
@@ -209,15 +224,16 @@ impl Target {
             chain,
             version,
             contents,
-            ..*record
+            ..record
         };
-        self.store(&mut record, next)?;
+        self.store(record, next)?;
         Ok(contents == Contents::CaughtUp)
     }
 
     /// Record that the predecessor copied everything under this version.
     pub fn caught_up(&self, version: ChainVersion) -> Result<()> {
-        let mut record = self.record.lock().unwrap();
+        let _one = self.changing.lock().unwrap();
+        let record = *self.record.lock().unwrap();
         if record.version != version
             || !matches!(record.contents, Contents::Behind | Contents::CaughtUp)
         {
@@ -225,15 +241,16 @@ impl Target {
         }
         let next = Record {
             contents: Contents::CaughtUp,
-            ..*record
+            ..record
         };
-        self.store(&mut record, next)
+        self.store(record, next)
     }
 
-    fn store(&self, record: &mut Record, next: Record) -> Result<()> {
-        if *record != next {
+    /// The caller holds `changing`.
+    fn store(&self, record: Record, next: Record) -> Result<()> {
+        if record != next {
             publish(&self.path, &next.encode())?;
-            *record = next;
+            *self.record.lock().unwrap() = next;
         }
         Ok(())
     }
@@ -259,7 +276,7 @@ mod tests {
             Self(dir)
         }
         fn open(&self, id: u64) -> Result<Target> {
-            Target::open(&self.0, CLUSTER, TargetId(id), SMALL)
+            Target::open(&self.0, CLUSTER, TargetId(id), SMALL, Duration::MAX)
         }
     }
 
@@ -282,7 +299,7 @@ mod tests {
         format_target(&dir.0, CLUSTER, TargetId(1))?;
         assert!(format_target(&dir.0, CLUSTER, TargetId(1)).is_err());
         assert_eq!(code(dir.open(2)), refused);
-        let foreign = Target::open(&dir.0, 8, TargetId(1), SMALL);
+        let foreign = Target::open(&dir.0, 8, TargetId(1), SMALL, Duration::MAX);
         assert_eq!(code(foreign), refused);
 
         let chain = ChainId(3);

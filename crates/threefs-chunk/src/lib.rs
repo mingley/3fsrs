@@ -385,7 +385,7 @@ impl ChunkEngine {
 
     /// Reject new work once a sync has failed. Neither the log tail nor the
     /// page cache can be trusted again. Reopening rereads both files.
-    fn ensure_healthy(&self) -> Result<()> {
+    pub fn ensure_healthy(&self) -> Result<()> {
         self.metadata.ensure_healthy()
     }
 

@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use cluster::*;
-use threefs_core::{ChunkId, Result, StatusCode};
+use threefs_core::{ChunkId, Result, StatusCode, TargetId};
 use threefs_mgmtd::Command;
 use threefs_proto::services::{ChainEpoch, WriteChunk};
-use threefs_storage::ChainRoute;
+use threefs_storage::{ChainRoute, StorageServer};
 
 const KEYS: usize = 3;
 
@@ -248,6 +248,11 @@ async fn run(seed: u64) -> Result<()> {
             3 | 4 => c.manager.isolate(node, true),
             5 | 6 => c.manager.isolate(node, false),
             7 => c.manager.apply(Command::Rotate(CHAIN))?,
+            8 if up => {
+                // Isolated, it can only stop. Later checks report it.
+                let disk = TargetId(node.into());
+                let _ = c.servers[&node].fail_target(disk, "random").await;
+            }
             _ => {}
         }
         // Servers renew at different times, or miss their turn.
@@ -257,6 +262,7 @@ async fn run(seed: u64) -> Result<()> {
                 if rng.below(5) > 0 {
                     let _ = server.heartbeat().await;
                 }
+                let _ = server.check_disks().await;
                 if rng.below(4) > 0 {
                     let _ = server.advance().await;
                 }
@@ -272,6 +278,14 @@ async fn run(seed: u64) -> Result<()> {
     }
     c.expire().await;
     for node in 1..=3 {
+        // A server with a failed disk serves only after a restart.
+        let failed = |server: &StorageServer<Manager>| {
+            let trouble = server.status().remove(0).trouble;
+            trouble.is_some_and(|error| error.message().starts_with("disk failed"))
+        };
+        if c.servers.get(&node).is_some_and(failed) {
+            c.kill(node);
+        }
         if !c.servers.contains_key(&node) {
             c.start(node).await?;
         }

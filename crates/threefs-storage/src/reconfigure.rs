@@ -55,9 +55,8 @@ async fn on_disk<T: Send + 'static>(
     work: impl FnOnce(&ChunkEngine) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let engine = std::sync::Arc::clone(&epoch.core.target.engine);
-    tokio::task::spawn_blocking(move || work(&engine))
-        .await
-        .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))?
+    let health = &epoch.core.target.health;
+    health.run(move || work(&engine)).await
 }
 
 impl Epoch {

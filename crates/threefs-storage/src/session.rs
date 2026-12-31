@@ -12,6 +12,7 @@ use threefs_proto::MessagePacket;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::forward::{self, Successor};
+use crate::health::Health;
 use crate::wire::Request;
 use crate::{Chain, LocalRoute, Replica};
 
@@ -38,6 +39,38 @@ async fn admit(gate: Weak<Gate>) -> Result<OwnedRwLockReadGuard<Option<Members>>
     Ok(admitted)
 }
 
+/// Like [`serve`], with blocking work under the watch of one disk.
+pub(crate) async fn serve_watched(
+    gate: Weak<Gate>,
+    node: NodeId,
+    packet: MessagePacket,
+    disk: &Arc<Health>,
+) -> Result<MessagePacket> {
+    let admitted = admit(gate).await?;
+    if let Some(reply) = resident(&admitted, node, &packet) {
+        return reply;
+    }
+    disk.run(move || with_member(&admitted, node, |r| r.handle(packet)))
+        .await
+}
+
+fn resident(
+    admitted: &Option<Members>,
+    node: NodeId,
+    packet: &MessagePacket,
+) -> Option<Result<MessagePacket>> {
+    admitted.as_ref()?.get(&node)?.handle_resident(packet)
+}
+
+fn with_member<T>(
+    admitted: &Option<Members>,
+    node: NodeId,
+    task: impl FnOnce(&Replica) -> Result<T>,
+) -> Result<T> {
+    let replica = admitted.as_ref().and_then(|m| m.get(&node));
+    task(replica.ok_or_else(retired)?)
+}
+
 /// Serve one packet. Requests answered from memory stay on this worker.
 /// Two thread handoffs would cost more than the whole lookup.
 pub(crate) async fn serve(
@@ -46,9 +79,7 @@ pub(crate) async fn serve(
     packet: MessagePacket,
 ) -> Result<MessagePacket> {
     let admitted = admit(gate).await?;
-    if let Some(replica) = admitted.as_ref().and_then(|m| m.get(&node))
-        && let Some(reply) = replica.handle_resident(&packet)
-    {
+    if let Some(reply) = resident(&admitted, node, &packet) {
         return reply;
     }
     blocking(admitted, node, move |r| r.handle(packet)).await
@@ -68,15 +99,9 @@ async fn blocking<T: Send + 'static>(
     node: NodeId,
     task: impl FnOnce(&Replica) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        let replica = admitted
-            .as_ref()
-            .and_then(|m| m.get(&node))
-            .ok_or_else(retired)?;
-        task(replica)
-    })
-    .await
-    .map_err(|_| ThreeFsError::new(StatusCode::Internal, "replica task aborted"))?
+    tokio::task::spawn_blocking(move || with_member(&admitted, node, task))
+        .await
+        .map_err(|_| ThreeFsError::new(StatusCode::Internal, "replica task aborted"))?
 }
 
 pub(crate) struct Session {

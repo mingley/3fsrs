@@ -69,6 +69,11 @@ async fn every_replica_serves_and_misdirected_requests_change_nothing() -> Resul
         let refused = transport.call(threefs_core::NodeId(1), packet).await;
         assert_eq!(code(refused), StatusCode::Unimplemented);
     }
+    // A reused port can send clients to the replication port of another
+    // process. They have to look for the right one.
+    let peer = c.servers[&1].addresses().1;
+    let lost = read(peer, c.at(), "k").await;
+    assert_eq!(code(lost), StatusCode::VersionMismatch);
     let query = QueryEpoch { at: c.at() };
     assert_eq!(code(call(head, &query).await), StatusCode::Unimplemented);
     c.check("k", Some("one")).await;
@@ -715,4 +720,70 @@ async fn servers_run_unattended() -> Result<()> {
     }
     fs::remove_dir_all(root)?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_disk_leaves_its_chain_while_the_node_keeps_its_lease() -> Result<()> {
+    let mut c = Cluster::new("disk", 3).await?;
+    c.write(1, "k", 1, "one").await?;
+    // Any role, without letting a lease run out.
+    for (sequence, lost) in [(2, 1), (3, 3), (4, 2)] {
+        let id = TargetId(lost.into());
+        c.servers[&lost].fail_target(id, "for the test").await?;
+        assert!(!c.serving().contains(&lost));
+        let status = c.servers[&lost].status().remove(0);
+        assert!(!status.reads && !status.writes && status.epoch.is_none());
+        let refused = c.read(lost, "k").await;
+        assert_eq!(code(refused), StatusCode::Unavailable);
+        // It keeps its lease but never offers the disk again.
+        for _ in 0..5 {
+            for (node, server) in &c.servers {
+                server.heartbeat().await?;
+                server.check_disks().await?;
+                let step = server.advance().await;
+                assert!(step.is_err() || *node != lost);
+            }
+        }
+        let head = c.serving()[0];
+        let data = ["one", "two", "six", "ten"][sequence as usize - 1];
+        eventually_written(&c, head, sequence, data).await;
+        assert_eq!(c.serving().len(), 2);
+        c.check("k", Some(data)).await;
+
+        c.kill(lost);
+        c.start(lost).await?;
+        c.settle().await;
+        assert_eq!(c.serving().len(), 3);
+        c.check("k", Some(data)).await;
+    }
+    let unknown = c.servers[&1].fail_target(TargetId(9), "none").await;
+    assert_eq!(code(unknown), StatusCode::NotFound);
+
+    // The last replica may only return itself.
+    for node in [1, 2, 3] {
+        c.servers[&node]
+            .fail_target(TargetId(node.into()), "all")
+            .await?;
+    }
+    assert!(c.serving().is_empty());
+    for node in [1, 2, 3] {
+        c.kill(node);
+        c.start(node).await?;
+    }
+    c.settle().await;
+    c.check("k", Some("ten")).await;
+    Ok(())
+}
+
+async fn eventually_written(c: &Cluster, head: u32, sequence: u64, data: &str) {
+    for _ in 0..100 {
+        if c.write(head, "k", sequence, data).await.is_ok() {
+            return;
+        }
+        for server in c.servers.values() {
+            let _ = server.heartbeat().await;
+            let _ = server.advance().await;
+        }
+    }
+    panic!("the chain did not continue without the lost disk");
 }

@@ -30,6 +30,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::epoch::{Epoch, unavailable};
+use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::target::Target;
@@ -74,6 +75,8 @@ pub struct StorageConfig {
     pub engine: EngineConfig,
     /// Limits each call to another storage server.
     pub peer_timeout: Duration,
+    /// A disk operation that takes longer means that the disk is lost.
+    pub disk_timeout: Duration,
     /// Send heartbeats and follow routing changes in the background. Without
     /// it the caller drives [`StorageServer::heartbeat`] and
     /// [`StorageServer::advance`], for instance with a simulated clock.
@@ -227,6 +230,9 @@ impl<M: Membership> Node<M> {
 
     async fn step(&self, host: &Host) -> Result<bool> {
         let target = host.target.lock().unwrap().clone().ok_or_else(stopping)?;
+        if let Some(error) = target.health.failure() {
+            return Err(error);
+        }
         let Some(snapshot) = self.routing.lock().unwrap().clone() else {
             return Err(unavailable("no routing information yet"));
         };
@@ -247,12 +253,10 @@ impl<M: Membership> Node<M> {
             None => {
                 self.retire(host).await;
                 let (disk, version, role) = (Arc::clone(&target), route.version, member.state);
-                let caught_up =
-                    tokio::task::spawn_blocking(move || disk.adopt(chain, version, role))
-                        .await
-                        .map_err(|_| {
-                            ThreeFsError::new(StatusCode::Internal, "storage task aborted")
-                        })??;
+                let caught_up = target
+                    .health
+                    .run(move || disk.adopt(chain, version, role))
+                    .await?;
                 // The authority should soon know what this disk recorded.
                 self.wake.notify_one();
                 match member.state {
@@ -279,6 +283,10 @@ impl<M: Membership> Node<M> {
                     || self.closing.load(Ordering::SeqCst)
                 {
                     return Err(unavailable("routing changed again"));
+                }
+                // Isolating a target takes the same lock.
+                if let Some(error) = epoch.core.target.health.failure() {
+                    return Err(error);
                 }
                 self.active
                     .write()
@@ -309,6 +317,9 @@ impl<M: Membership> Node<M> {
     ) -> Result<bool> {
         if self.closing.load(Ordering::SeqCst) {
             return Err(stopping());
+        }
+        if let Some(error) = self.lost(target) {
+            return Err(error);
         }
         let result = self.membership.report(target, chain, version, state).await;
         self.wake.notify_one();
@@ -349,19 +360,79 @@ impl<M: Membership> Node<M> {
         }
     }
 
+    fn lost(&self, target: TargetId) -> Option<ThreeFsError> {
+        let host = self.hosts.iter().find(|host| host.id == target)?;
+        let target = host.target.lock().unwrap().clone()?;
+        target.health.failure()
+    }
+
+    /// Look after the disks. A lost one stops serving at once, so that the
+    /// chain can go on without it while the other targets keep the lease.
+    async fn check_disks(&self) -> Result<()> {
+        let mut lost = Vec::new();
+        for host in &self.hosts {
+            let Some(target) = host.target.lock().unwrap().clone() else {
+                continue;
+            };
+            let engine = target.engine.ensure_healthy();
+            target.health.examine(self.lease.now(), engine);
+            if target.health.failure().is_some() {
+                self.isolate(host);
+                lost.push(host.id);
+            }
+        }
+        let routing = self.routing.lock().unwrap().clone();
+        let mut result = Ok(());
+        for target in lost {
+            // Repeat it if an earlier report of ours, still under way when
+            // the disk failed, brought the target back.
+            let given_up = routing.as_ref().is_some_and(|snapshot| {
+                snapshot.find(target).is_none_or(|(_, _, member)| {
+                    matches!(
+                        member.state,
+                        PublicTargetState::Offline | PublicTargetState::LastSrv
+                    )
+                })
+            });
+            if !given_up {
+                result = result.and(self.give_up(target).await);
+                self.wake.notify_one();
+            }
+        }
+        result
+    }
+
+    /// Its disk work may still go on, but nobody will hear of it. That is as
+    /// good as a crash. The target returns only through a restart.
+    fn isolate(&self, host: &Host) {
+        let _routing = self.routing.lock().unwrap();
+        let current = host.current.lock().unwrap().take();
+        if let Some(epoch) = current {
+            epoch.close();
+            self.forget(&epoch);
+        }
+    }
+
+    fn forget(&self, epoch: &Arc<Epoch>) {
+        let mut active = self.active.write().unwrap();
+        if active
+            .get(&epoch.core.chain)
+            .is_some_and(|other| Arc::ptr_eq(other, epoch))
+        {
+            active.remove(&epoch.core.chain);
+        }
+    }
+
     async fn retire(&self, host: &Host) {
         let current = host.current.lock().unwrap().clone();
         if let Some(epoch) = current {
             // Keep it visible until its work is drained, then forget it. In
             // between it answers that it is unavailable.
-            epoch.retire().await;
-            let mut active = self.active.write().unwrap();
-            if active
-                .get(&epoch.core.chain)
-                .is_some_and(|other| Arc::ptr_eq(other, &epoch))
-            {
-                active.remove(&epoch.core.chain);
+            tokio::select! {
+                () = epoch.retire() => {}
+                _ = epoch.core.target.health.failed() => epoch.close(),
             }
+            self.forget(&epoch);
             *host.current.lock().unwrap() = None;
         }
     }
@@ -458,6 +529,11 @@ impl<M: Membership> Node<M> {
             QueryEpoch::METHOD_ID | FinishSync::METHOD_ID
         ) {
             return Peer(self).dispatch(&packet).await;
+        }
+        if !Request::is_private(&packet) {
+            // This address may have belonged to the client API of another
+            // process when the caller learned it.
+            return Err(stale("not a replication request, refresh routing"));
         }
         let (chain, version) = Request::address(&packet)?;
         let epoch = self.epoch(chain, Some(version))?;
@@ -635,9 +711,8 @@ impl<M: Membership> StoragePeerService for Peer<M> {
             return Err(unavailable("replica is not catching up"));
         }
         let (target, version) = (Arc::clone(&epoch.core.target), epoch.version());
-        tokio::task::spawn_blocking(move || target.caught_up(version))
-            .await
-            .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))??;
+        let health = Arc::clone(&target.health);
+        health.run(move || target.caught_up(version)).await?;
         epoch.caught_up.store(true, Ordering::SeqCst);
         self.0.wake_target(epoch.target());
         Ok(SyncFinished {})
@@ -663,14 +738,19 @@ impl<M: Membership> StorageServer<M> {
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self> {
         let ids: BTreeSet<_> = config.targets.iter().map(|t| t.id).collect();
-        if ids.is_empty() || ids.len() != config.targets.len() || config.peer_timeout.is_zero() {
-            return Err(invalid("expected distinct targets and a peer timeout"));
+        if ids.is_empty()
+            || ids.len() != config.targets.len()
+            || config.peer_timeout.is_zero()
+            || config.disk_timeout.is_zero()
+        {
+            return Err(invalid("expected distinct targets and timeouts above zero"));
         }
-        let (disks, cluster, engine) = (config.targets.clone(), config.cluster, config.engine);
+        let (disks, cluster) = (config.targets.clone(), config.cluster);
+        let (engine, limit) = (config.engine, config.disk_timeout);
         let targets = tokio::task::spawn_blocking(move || {
             disks
                 .iter()
-                .map(|disk| Target::open(&disk.path, cluster, disk.id, engine))
+                .map(|disk| Target::open(&disk.path, cluster, disk.id, engine, limit))
                 .collect::<Result<Vec<_>>>()
         })
         .await
@@ -737,6 +817,8 @@ impl<M: Membership> StorageServer<M> {
         if server.node.config.background {
             let node = Arc::clone(&server.node);
             server.loops.push(tokio::spawn(send_heartbeats(node)));
+            let node = Arc::clone(&server.node);
+            server.loops.push(tokio::spawn(watch_disks(node)));
             for host in &server.node.hosts {
                 let node = Arc::clone(&server.node);
                 let task = follow_routing(node, Arc::clone(host));
@@ -777,6 +859,26 @@ impl<M: Membership> StorageServer<M> {
         done
     }
 
+    /// Take targets with a lost disk out of service. The background tasks do
+    /// this by themselves.
+    pub async fn check_disks(&self) -> Result<()> {
+        self.node.check_disks().await
+    }
+
+    /// Give up a target as if its disk had failed, for instance to replace a
+    /// disk that is about to. It serves again after a restart. On an error
+    /// the target has stopped, but the management service does not know yet
+    /// and will be told by the next [`Self::check_disks`].
+    pub async fn fail_target(&self, target: TargetId, reason: &str) -> Result<()> {
+        let host = self.node.hosts.iter().find(|host| host.id == target);
+        let disk = host.and_then(|host| host.target.lock().unwrap().clone());
+        let disk = disk.ok_or_else(|| {
+            ThreeFsError::new(StatusCode::NotFound, format!("{target} is not hosted here"))
+        })?;
+        disk.health.fail(reason);
+        self.node.check_disks().await
+    }
+
     /// The state of every hosted target.
     #[must_use]
     pub fn status(&self) -> Vec<TargetStatus> {
@@ -793,7 +895,11 @@ impl<M: Membership> StorageServer<M> {
                     reads: live
                         .is_some_and(|e| e.joined() && e.core.role == PublicTargetState::Serving),
                     writes: live.is_some_and(|e| e.is_head() && e.leading()),
-                    trouble: blocked.or_else(|| host.trouble.lock().unwrap().clone()),
+                    trouble: self
+                        .node
+                        .lost(host.id)
+                        .or(blocked)
+                        .or_else(|| host.trouble.lock().unwrap().clone()),
                 }
             })
             .collect()
@@ -815,7 +921,11 @@ impl<M: Membership> StorageServer<M> {
         for host in &node.hosts {
             let _one = host.transition.lock().await;
             let current = host.current.lock().unwrap().clone();
-            node.retire(host).await;
+            // Nobody watches the disks any more.
+            let retired = timeout(node.config.disk_timeout, node.retire(host)).await;
+            if retired.is_err() {
+                node.isolate(host);
+            }
             if current.is_some() {
                 handover = handover.and(node.give_up(host.id).await);
             }
@@ -884,6 +994,15 @@ async fn send_heartbeats<M: Membership>(node: Arc<Node<M>>) {
         // Bound the rate when peers or clients keep asking for a version
         // that the authority does not know.
         sleep(RETRY).await;
+    }
+}
+
+async fn watch_disks<M: Membership>(node: Arc<Node<M>>) {
+    let interval = Health::interval(node.config.disk_timeout);
+    loop {
+        // An error repeats until the managers know.
+        let _ = node.check_disks().await;
+        sleep(interval).await;
     }
 }
 

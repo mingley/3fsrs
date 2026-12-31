@@ -148,6 +148,14 @@ impl Site {
         self.storage.call(request, BUDGET).await.map(drop)
     }
 
+    async fn complete(&self) {
+        eventually(async || match self.route().await?.serving().count() {
+            3 => Ok(()),
+            n => Err(not_yet(format!("{n} serve"))),
+        })
+        .await;
+    }
+
     /// Exactly these nodes serve, in this order, and all return the value.
     async fn check(&self, nodes: &[u32], data: &str) {
         eventually(async || {
@@ -213,11 +221,29 @@ async fn servers_follow_the_managers_through_failover_and_return() -> Result<()>
     copy_dir(&old, &site.path(3));
     site.start(3).await;
     site.write("end").await?;
-    eventually(async || match site.route().await?.serving().count() {
-        3 => Ok(()),
-        n => Err(not_yet(format!("{n} serve"))),
-    })
-    .await;
+    site.complete().await;
+
+    // An operator takes one out and back in.
+    site.client
+        .apply(&Command::DisableTarget(TargetId(1)), BUDGET)
+        .await?;
+    site.check(&[3, 2], "end").await;
+    site.client
+        .apply(&Command::EnableTarget(TargetId(1)), BUDGET)
+        .await?;
+    site.complete().await;
+
+    // A disk that has gone back in time must not come back as it is.
+    site.servers.remove(&3).unwrap().shutdown().await?;
+    let new = site.root.join("new");
+    copy_dir(&site.path(3), &new);
+    copy_dir(&old, &site.path(3));
+    let refused = site.try_start(3).await.err();
+    let refused = refused.expect("a rolled back disk was accepted");
+    assert!(refused.message().contains("RolledBack"), "{refused}");
+    copy_dir(&new, &site.path(3));
+    site.start(3).await;
+    site.complete().await;
     let route = site.route().await?;
     let order: Vec<_> = route.serving().map(|m| m.node.get()).collect();
     site.check(&order, "end").await;

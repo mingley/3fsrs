@@ -21,7 +21,7 @@ use crate::forward::{self, Successor};
 use crate::gates::KeyGates;
 use crate::links::{Links, Onward};
 use crate::membership::{ChainRoute, Lease};
-use crate::session::{Gate, Members, serve};
+use crate::session::{Gate, Members, serve_watched};
 use crate::target::Target;
 use crate::wire::{Reply, Request, View};
 use crate::{
@@ -66,7 +66,13 @@ impl Core {
 
     async fn local(&self, packet: MessagePacket) -> Result<MessagePacket> {
         self.check()?;
-        let reply = serve(Arc::downgrade(&self.gate), self.node, packet).await?;
+        let reply = serve_watched(
+            Arc::downgrade(&self.gate),
+            self.node,
+            packet,
+            &self.target.health,
+        )
+        .await?;
         self.check()?;
         Ok(reply)
     }
@@ -233,7 +239,8 @@ impl Epoch {
         self.core.open.store(false, Ordering::SeqCst);
     }
 
-    /// Wait until no disk work of this version can still happen.
+    /// Wait until no disk work of this version can still happen. That can take
+    /// forever on a disk that hangs.
     pub async fn retire(&self) {
         self.close();
         self.core.gate.write().await.take();

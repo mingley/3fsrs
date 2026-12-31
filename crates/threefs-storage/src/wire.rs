@@ -279,6 +279,11 @@ impl Request {
         packet.header.method_id == INSPECT
     }
 
+    /// Whether the method is one of the replication methods.
+    pub fn is_private(packet: &MessagePacket) -> bool {
+        (INSPECT..INSPECT + 20).contains(&packet.header.method_id)
+    }
+
     /// The chain and epoch in front of every request, without decoding it.
     pub fn address(packet: &MessagePacket) -> Result<(ChainId, ChainVersion)> {
         let mut input = body(packet, false)?;

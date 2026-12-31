@@ -1,0 +1,215 @@
+//! Decides when a disk is lost. A chunk engine fences itself after a failed
+//! sync, but a disk that never answers reports nothing. So all blocking work
+//! of a target runs through here, and work that does not end in time counts
+//! as a failure too. Its callers then get an error at once. The thread itself
+//! cannot be stopped, so a limit per target keeps threads for other disks.
+//!
+//! A failure is final for this process. Only a restart reads back what the
+//! disk really holds.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use threefs_core::{Result, StatusCode, ThreeFsError};
+use tokio::sync::{Semaphore, watch};
+
+/// Disk operations of one target at a time. A runtime with many targets needs
+/// at least this many blocking threads for each of them, and some to spare.
+pub const DISK_THREADS: usize = 64;
+
+pub(crate) struct Health {
+    limit: u64,
+    /// Time that passed while someone was looking. A gap counts only in part,
+    /// because the whole process may have been paused.
+    watched: AtomicU64,
+    last_look: Mutex<Option<u64>>,
+    next: AtomicU64,
+    /// When each running operation began, in watched time.
+    running: Mutex<BTreeMap<u64, u64>>,
+    threads: Arc<Semaphore>,
+    failure: watch::Sender<Option<ThreeFsError>>,
+}
+
+/// Held by the blocking thread, because its caller can disappear earlier.
+struct Running(Arc<Health>, u64);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.lock().unwrap().remove(&self.1);
+    }
+}
+
+fn lost(reason: &str) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::Unavailable, format!("disk failed: {reason}"))
+}
+
+impl Health {
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            limit: u64::try_from(limit.as_micros()).unwrap_or(u64::MAX),
+            watched: AtomicU64::new(0),
+            last_look: Mutex::default(),
+            next: AtomicU64::new(0),
+            running: Mutex::default(),
+            threads: Arc::new(Semaphore::new(DISK_THREADS)),
+            failure: watch::Sender::new(None),
+        }
+    }
+
+    /// Look at least this often.
+    pub fn interval(limit: Duration) -> Duration {
+        (limit / 8).clamp(Duration::from_millis(1), Duration::from_millis(500))
+    }
+
+    pub fn failure(&self) -> Option<ThreeFsError> {
+        self.failure.borrow().clone()
+    }
+
+    /// Returns once the disk is lost.
+    pub async fn failed(&self) -> ThreeFsError {
+        let mut failure = self.failure.subscribe();
+        let failure = failure.wait_for(Option::is_some).await;
+        // The sender lives as long as `self`.
+        failure
+            .ok()
+            .and_then(|error| error.clone())
+            .unwrap_or_else(|| lost("no longer watched"))
+    }
+
+    /// Keeps the first reason.
+    pub fn fail(&self, reason: &str) {
+        self.failure.send_if_modified(|failure| {
+            let first = failure.is_none();
+            failure.get_or_insert_with(|| lost(reason));
+            first
+        });
+    }
+
+    /// Compare the work in progress with the limit. `engine` is the engine's
+    /// own opinion.
+    pub fn examine(&self, now: u64, engine: Result<()>) {
+        let mut last = self.last_look.lock().unwrap();
+        let passed = now.saturating_sub(last.replace(now).unwrap_or(now));
+        let watched = self
+            .watched
+            .fetch_add(passed.min(self.limit / 4), Ordering::SeqCst)
+            + passed.min(self.limit / 4);
+        drop(last);
+        if let Err(error) = engine {
+            self.fail(error.message());
+        }
+        let running = self.running.lock().unwrap();
+        // Operation numbers increase with time, so the first is the oldest.
+        if let Some((_, begin)) = running.first_key_value()
+            && watched.saturating_sub(*begin) > self.limit
+        {
+            self.fail("an operation did not finish in time");
+        }
+    }
+
+    fn begin(self: &Arc<Self>) -> Running {
+        let mut running = self.running.lock().unwrap();
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        running.insert(id, self.watched.load(Ordering::SeqCst));
+        Running(Arc::clone(self), id)
+    }
+
+    /// Run disk work on a blocking thread. If the disk fails meanwhile, the
+    /// work may still finish at any time later.
+    pub async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let done = async {
+            let thread = Arc::clone(&self.threads).acquire_owned().await;
+            let health = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let _thread = thread;
+                let _running = health.begin();
+                work()
+            })
+            .await
+            .map_err(|_| ThreeFsError::new(StatusCode::Internal, "storage task aborted"))?
+        };
+        tokio::select! {
+            biased;
+            error = self.failed() => Err(error),
+            result = done => result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const LIMIT: Duration = Duration::from_micros(800);
+
+    #[tokio::test]
+    async fn work_that_never_ends_fails_the_disk_and_releases_its_callers() {
+        let health = Arc::new(Health::new(LIMIT));
+        health.examine(1000, Ok(()));
+        assert_eq!(health.run(|| Ok(5)).await, Ok(5));
+        let (release, blocked) = mpsc::channel::<()>();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let stuck = tokio::spawn({
+            let health = Arc::clone(&health);
+            async move {
+                let work = move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                    Ok(())
+                };
+                health.run(work).await
+            }
+        });
+        start.await.unwrap();
+        // A pause of the process is not the disk's fault.
+        health.examine(1_000_000, Ok(()));
+        for step in 1..=3 {
+            health.examine(1_000_000 + step * 200, Ok(()));
+        }
+        assert_eq!(health.failure(), None);
+        assert_eq!(health.run(|| Ok(6)).await, Ok(6), "others continue");
+        health.examine(1_000_601, Ok(()));
+        let error = stuck.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), StatusCode::Unavailable);
+        assert_eq!(health.failure(), Some(error.clone()));
+        let refused = health.run(|| -> Result<()> { panic!("disk was used again") });
+        assert_eq!(refused.await, Err(error));
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_call_still_counts_and_a_fenced_engine_fails() {
+        let health = Arc::new(Health::new(LIMIT));
+        health.examine(0, Ok(()));
+        let (_release, blocked) = mpsc::channel::<()>();
+        let (started, start) = tokio::sync::oneshot::channel();
+        {
+            let work = move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+                Ok(())
+            };
+            let call = health.run(work);
+            tokio::select! {
+                _ = call => panic!("blocked work finished"),
+                result = start => result.unwrap(),
+            }
+        }
+        for step in 1..=5 {
+            health.examine(step * 200, Ok(()));
+        }
+        assert!(health.failure().is_some());
+        drop(_release);
+
+        let fenced = Health::new(LIMIT);
+        fenced.examine(0, Err(ThreeFsError::new(StatusCode::Internal, "sync")));
+        fenced.fail("later");
+        assert!(fenced.failure().unwrap().message().ends_with("sync"));
+    }
+}

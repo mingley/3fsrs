@@ -12,7 +12,8 @@ use threefs_core::{NodeId, Result, StatusCode, TargetId, ThreeFsError};
 use threefs_mgmtd::{ManagerClient, SteadyClock};
 use threefs_net::ServerLimits;
 use threefs_storage::{
-    ManagedMembership, StorageConfig, StorageServer, TargetPath, TargetStatus, format_target,
+    DISK_THREADS, ManagedMembership, StorageConfig, StorageServer, TargetPath, TargetStatus,
+    format_target,
 };
 use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -20,6 +21,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use super::{invalid, number};
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than any healthy disk takes, even for a sync under load.
+const DISK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often to look for changes worth a line on standard error.
 const WATCH: Duration = Duration::from_millis(500);
 
@@ -47,6 +50,10 @@ change all data. Addresses must therefore be on the loopback interface unless
 --allow-remote confirms that the network is trusted. Let clients reach the
 first address only. With 0.0.0.0, advertise addresses that others can use.
 All addresses are numeric.
+
+A disk that fails a sync, or takes more than 10 s for any operation, leaves
+its chain at once. The other targets keep serving. Restart the server to use
+that disk again.
 
 Each target holds up to 16 GiB, or as many as --gib says when it is first run.
 Later runs must repeat the same number.";
@@ -110,6 +117,7 @@ fn parse(args: &[String]) -> Result<Options> {
         targets: Vec::new(),
         engine: EngineConfig::default(),
         peer_timeout: PEER_TIMEOUT,
+        disk_timeout: DISK_TIMEOUT,
         background: true,
     };
     let mut remote = false;
@@ -265,7 +273,10 @@ async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
 
 pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
     let options = parse(args)?;
-    let runtime = Builder::new_multi_thread().enable_all().build()?;
+    let runtime = Builder::new_multi_thread()
+        .max_blocking_threads(DISK_THREADS * (options.config.targets.len() + 1))
+        .enable_all()
+        .build()?;
     let result = runtime.block_on(serve(options, stdout));
     // A disk that hangs must not keep the process alive.
     runtime.shutdown_background();
