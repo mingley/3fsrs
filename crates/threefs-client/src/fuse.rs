@@ -11,6 +11,7 @@
 //! be out of date by the times in [`MountOptions`].
 
 mod blobs;
+mod extras;
 mod ops;
 mod wire;
 
@@ -126,7 +127,12 @@ impl Mount {
         greet(&device)?;
         let threads = options.threads.max(1);
         set_readahead(&mount.path, options.readahead);
-        let filesystem = Arc::new(Filesystem::new(fs, options));
+        let filesystem = Arc::new(Filesystem::new(
+            fs,
+            options,
+            device.clone(),
+            mount.path.as_os_str().len(),
+        ));
         let runtime = tokio::runtime::Handle::current();
         for n in 0..threads {
             let (device, filesystem) = (device.clone(), filesystem.clone());
@@ -256,6 +262,17 @@ fn respond(device: &File, unique: u64, answer: &wire::Answer<Bytes>) -> io::Resu
     }
 }
 
+/// Tell the kernel to forget something. It is no error if it did not know.
+fn notify(device: &File, code: i32, body: &[u8]) {
+    let mut message = BytesMut::with_capacity(wire::HEADER_OUT + body.len());
+    message.put_u32_ne((wire::HEADER_OUT + body.len()) as u32);
+    message.put_i32_ne(code);
+    message.put_u64_ne(0);
+    message.extend_from_slice(body);
+    let mut device = device;
+    let _ = device.write(&message);
+}
+
 /// Agree on a protocol version. The kernel sends nothing else before.
 fn greet(device: &File) -> Result<()> {
     let mut buffer = vec![0; MAX_TRANSFER + WRITE_OVERHEAD];
@@ -285,6 +302,7 @@ fn greet(device: &File) -> Result<()> {
         let wanted = wire::ASYNC_READ
             | wire::ATOMIC_O_TRUNC
             | wire::BIG_WRITES
+            | wire::IOCTL_DIR
             | wire::AUTO_INVAL_DATA
             | wire::DO_READDIRPLUS
             | wire::READDIRPLUS_AUTO

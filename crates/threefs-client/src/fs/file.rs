@@ -348,6 +348,43 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
         Ok(())
     }
 
+    /// Give a range the value zero and free the chunks that lie inside it. The
+    /// length stays, so nothing happens behind the end. If this fails, part of
+    /// the range can be zero already.
+    pub async fn punch(&self, offset: u64, len: u64) -> Result<()> {
+        let _exclusive = self.writes.write().await;
+        self.check(Access::Write)?;
+        let length = self.length().await?;
+        let end = offset.saturating_add(len).min(length);
+        let size = u64::from(self.state().inode.file()?.layout.chunk_size);
+        let mut whole = Vec::new();
+        let mut at = offset;
+        while at < end {
+            let start = at - at % size;
+            let next = end.min(start + size);
+            // The last chunk also tells where the file ends.
+            if at == start && next == start + size && next < length {
+                whole.push(start);
+            } else {
+                let zeros = Bytes::from(vec![0; (next - at) as usize]);
+                self.write(at, zeros).await?;
+            }
+            at = next;
+        }
+        if whole.is_empty() {
+            return Ok(());
+        }
+        let shared = &self.fs.0;
+        self.data()
+            .discard(&shared.store, shared.config.concurrency, &whole)
+            .await?;
+        self.state().pending.merge(Pending {
+            modified: Some(now()),
+            ..Pending::default()
+        });
+        Ok(())
+    }
+
     /// Publish the exact length of everything written so far.
     pub async fn sync(&self) -> Result<()> {
         self.report(false).await

@@ -29,6 +29,47 @@ pub(super) const S_IFMT: u32 = 0o170_000;
 const GROUPS_FOR: Duration = Duration::from_secs(1);
 const MAX_GROUPS_CACHED: usize = 4096;
 
+/// What the kernel was told about files not long ago, and still believes. It
+/// would apply an old length even to a file that is opened later.
+#[derive(Default)]
+struct Told {
+    since: Option<Instant>,
+    /// Length and time of each file in this period, and in the one before.
+    now: HashMap<u64, (u64, i64)>,
+    before: HashMap<u64, (u64, i64)>,
+}
+
+impl Told {
+    fn turn(&mut self, period: Duration) {
+        if self.since.is_none_or(|since| since.elapsed() >= period) {
+            let old = self.since.is_none_or(|since| since.elapsed() >= period * 2);
+            self.before = std::mem::take(&mut self.now);
+            if old {
+                self.before = HashMap::new();
+            }
+            self.since = Some(Instant::now());
+        }
+    }
+
+    fn note(&mut self, period: Duration, node: u64, seen: (u64, i64)) {
+        self.turn(period);
+        self.now.insert(node, seen);
+    }
+
+    /// Whether the kernel can believe something else than this.
+    fn is_wrong(&mut self, period: Duration, node: u64, seen: (u64, i64)) -> bool {
+        self.turn(period);
+        let told = [self.now.remove(&node), self.before.remove(&node)];
+        told.into_iter().flatten().any(|told| told != seen)
+    }
+}
+
+/// `None` for anything but a file.
+fn extent(inode: &Inode) -> Option<(u64, i64)> {
+    let file = inode.file().ok()?;
+    Some((file.length, inode.modified))
+}
+
 pub(super) fn errno(error: ThreeFsError) -> Errno {
     match error.code() {
         StatusCode::InvalidArgument | StatusCode::NotFile => Errno::INVAL,
@@ -88,6 +129,10 @@ pub struct Filesystem<M: MetaService + Send, S: FileStore> {
     writers: Mutex<Writers<M, S>>,
     groups: Mutex<HashMap<Process, (Instant, Vec<Gid>)>>,
     pub(super) blobs: Blobs<M, S>,
+    told: [Mutex<Told>; 16],
+    pub(super) device: Arc<std::fs::File>,
+    /// Length of the path that this is mounted on.
+    pub(super) path_len: usize,
 }
 
 impl<M, S> Filesystem<M, S>
@@ -95,7 +140,12 @@ where
     M: MetaService + Send + Sync + 'static,
     S: FileStore + 'static,
 {
-    pub fn new(fs: FsClient<M, S>, options: MountOptions) -> Self {
+    pub fn new(
+        fs: FsClient<M, S>,
+        options: MountOptions,
+        device: Arc<std::fs::File>,
+        path_len: usize,
+    ) -> Self {
         Self {
             fs,
             options,
@@ -104,6 +154,9 @@ where
             writers: Mutex::default(),
             groups: Mutex::default(),
             blobs: Blobs::default(),
+            told: Default::default(),
+            device,
+            path_len,
         }
     }
 
@@ -221,7 +274,7 @@ where
                 let (_, handle) = self
                     .open(&self.user(&request), PathAt::inode(node), options)
                     .await?;
-                Ok(self.open_reply(handle, 0))
+                Ok(self.open_reply(handle, direct(flags)))
             }
             wire::CREATE => {
                 let flags = body.u32()?;
@@ -233,7 +286,7 @@ where
                 let path = PathAt::new(node, body.name()?);
                 let (inode, handle) = self.open(&self.user(&request), path, options).await?;
                 let mut out = BytesMut::from(&self.entry(inode).await?[..]);
-                out.extend_from_slice(&self.open_reply(handle, 0));
+                out.extend_from_slice(&self.open_reply(handle, direct(flags)));
                 Ok(out.freeze())
             }
             wire::READ => {
@@ -285,8 +338,12 @@ where
                 self.close_all().await;
                 Ok(Bytes::new())
             }
-            wire::IOCTL => Err(Errno::NOTTY),
-            wire::FALLOCATE => Err(Errno::OPNOTSUPP),
+            wire::IOCTL => self.ioctl(&request, body).await,
+            wire::FALLOCATE => self.allocate(node, body).await,
+            wire::SETXATTR => self.set_attribute(&request, body).await,
+            wire::GETXATTR => self.get_attribute(request.node, body).await,
+            wire::LISTXATTR => self.list_attributes(request.node, body).await,
+            wire::REMOVEXATTR => self.remove_attribute(&request, body).await,
             // The kernel then falls back to a generic way, if there is one.
             _ => Err(Errno::NOSYS),
         }
@@ -355,12 +412,16 @@ where
         if !cached {
             timeouts = [Duration::ZERO; 2];
         }
+        if cached {
+            self.told(node, inode);
+        }
         Self::put_timeout(&mut out, &timeouts);
         wire::put_attributes(&mut out, inode);
         out.freeze()
     }
 
     pub(super) fn attributes_reply(&self, inode: &Inode) -> Bytes {
+        self.told(node_id(inode.id), inode);
         let mut out = BytesMut::with_capacity(104);
         Self::put_timeout(&mut out, &[self.options.attribute_timeout]);
         out.put_u32_ne(0);
@@ -371,6 +432,36 @@ where
     async fn entry(&self, inode: Inode) -> Answer<Bytes> {
         let inode = self.refresh(inode).await?;
         Ok(self.found_entry(&inode))
+    }
+
+    fn told_by(&self, node: u64) -> std::sync::MutexGuard<'_, Told> {
+        let shard = &self.told[node as usize % self.told.len()];
+        shard.lock().expect("attribute lock")
+    }
+
+    fn told(&self, node: u64, inode: &Inode) {
+        let period = self.options.attribute_timeout;
+        if let Some(seen) = extent(inode).filter(|_| !period.is_zero()) {
+            self.told_by(node).note(period, node, seen);
+        }
+    }
+
+    /// A file that is opened after someone else closed it has to show all that
+    /// they wrote.
+    fn correct(&self, inode: &Inode) {
+        let period = self.options.attribute_timeout;
+        let node = node_id(inode.id);
+        if let Some(seen) = extent(inode).filter(|_| !period.is_zero())
+            && !self.has_writers(inode.id)
+            && self.told_by(node).is_wrong(period, node, seen)
+        {
+            // A negative offset spares the pages, which every open drops.
+            let mut body = BytesMut::with_capacity(24);
+            body.put_u64_ne(node);
+            body.put_i64_ne(-1);
+            body.put_i64_ne(0);
+            super::notify(&self.device, wire::NOTIFY_INVAL_INODE, &body);
+        }
     }
 
     /// The kernel will know this inode.
@@ -399,7 +490,11 @@ where
     }
 
     /// Let the service know what this mount wrote to a file so far.
-    async fn publish(&self, inode: InodeId, except: Option<&Arc<File<M, S>>>) -> Answer<()> {
+    pub(super) async fn publish(
+        &self,
+        inode: InodeId,
+        except: Option<&Arc<File<M, S>>>,
+    ) -> Answer<()> {
         let files: Vec<_> = {
             let writers = self.writers.lock().expect("writer lock");
             let Some(files) = writers.get(&inode) else {
@@ -427,14 +522,14 @@ where
         self.handles.write().expect("handle lock").remove(&id)
     }
 
-    fn file(&self, id: u64) -> Answer<Arc<File<M, S>>> {
+    pub(super) fn file(&self, id: u64) -> Answer<Arc<File<M, S>>> {
         match self.handles.read().expect("handle lock").get(&id) {
             Some(Handle::File(file)) => Ok(file.clone()),
             _ => Err(Errno::BADF),
         }
     }
 
-    async fn open(
+    pub(super) async fn open(
         &self,
         user: &UserInfo,
         path: PathAt,
@@ -444,6 +539,7 @@ where
         let file = self.fs.open(user, path, options).await.map_err(errno)?;
         let file = Arc::new(file);
         let inode = file.inode();
+        self.correct(&inode);
         if writes {
             let mut writers = self.writers.lock().expect("writer lock");
             writers.entry(inode.id).or_default().push(file.clone());
@@ -505,7 +601,7 @@ where
             }
             0o010_000 => SpecialKind::Fifo,
             0o140_000 => SpecialKind::Socket,
-            _ => return Err(Errno::OPNOTSUPP),
+            _ => return Err(Errno::PERM),
         };
         let made = self.fs.make_special(&user, path, permissions, kind).await;
         self.entry(made.map_err(errno)?).await
@@ -726,6 +822,17 @@ where
         listing.entries = page.entries.into_iter().map(plain).collect();
         listing.more = page.more;
         Ok(())
+    }
+}
+
+/// The kernel cuts and pads a direct read by the length that it remembers,
+/// unless it is told to pass the read on.
+fn direct(flags: u32) -> u32 {
+    let direct = flags & rustix::fs::OFlags::DIRECT.bits() != 0;
+    if direct && flags & O_ACCMODE != 1 {
+        wire::FOPEN_DIRECT_IO
+    } else {
+        0
     }
 }
 

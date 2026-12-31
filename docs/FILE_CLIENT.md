@@ -105,8 +105,8 @@ sudo target/release/threefs fuse /var/lib/3fsrs /mnt/3fsrs
 - A write is durable on all replicas when the system call returns. The page
   cache only serves reads.
 - `close` and `fsync` publish the length and report errors. A process on another
-  mount that opens the file afterwards sees everything. A process on the same
-  mount sees it at once.
+  mount that opens the file afterwards sees everything, even if its kernel still
+  remembers an older length. A process on the same mount sees it at once.
 - Attributes and names can be out of date by a second on other mounts. The
   options of the mount change that.
 - The mount sets the kernel's readahead to 4 MiB. On a local cluster with a cold
@@ -118,9 +118,36 @@ Checked by hand on a local replicated cluster: `git clone` and `git fsck`, a
 `cargo build` into the mount, shared `mmap` writes, and all of it again after
 `kill -9` of the process and a new mount.
 
-Not implemented: mounting without root, extended attributes, `fallocate`,
-`O_TMPFILE`, locks between mounts, the trash and ioctl interface of the
-reference, and USRBIO. Locks work within one mount.
+Not implemented: mounting without root, `O_TMPFILE`, locks between mounts, the
+trash, and USRBIO. `flock` and `fcntl` locks work within one mount.
+
+### Commands and attributes of the reference
+
+These have the names, numbers and layouts of DeepSeek 3FS, so its tools find them:
+
+- The attribute `hf3fs.lock` of a directory. The values `try_lock`,
+  `preempt_lock`, `unlock` and `clear` set or remove a lock that keeps other
+  mounts from changing the entries. The value that is read names the client, but
+  not its host.
+- The attribute `hf3fs.blob_dir`, which tells a [directory of
+  blobs](METADATA.md#directories-of-blobs). No other attributes are stored.
+- `chattr` and `lsattr`, for the immutable flag.
+- `ioctl` calls to remove a whole tree, remove or move an entry, make a hard link,
+  sync a file, punch holes of whole chunks, make a directory of blobs, and to
+  recognize the file system. A move to the trash fails with `EOPNOTSUPP`, and so
+  do other values that are not supported.
+
+`fallocate` can punch holes of any place and size, which the reference does not
+offer. Whole chunks inside a hole take no space. It cannot reserve space, so
+`posix_fallocate` writes zeros instead.
+
+The test scripts of the reference in `tests/fuse` were run unchanged on two mounts
+of one cluster. The ones for flags, locks, holes, renames, special files, and
+reads of growing files pass. `test_timestamps.py` fails in two of nine cases: a
+write does not bring back a modification time from the future, and a `chmod` that
+changes nothing advances the change time. `test_ioctl.py` stops at once, because it
+needs the virtual directory `3fs-virt`, which does not exist here. Others were not
+run.
 
 ## Speed
 

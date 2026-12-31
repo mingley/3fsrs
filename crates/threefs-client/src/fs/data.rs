@@ -405,6 +405,21 @@ impl FileData {
         Ok(())
     }
 
+    /// Remove the chunks that start at these offsets, if they exist.
+    pub(super) async fn discard<S: FileStore>(
+        &self,
+        store: &S,
+        concurrency: usize,
+        starts: &[u64],
+    ) -> Result<()> {
+        let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(starts.len());
+        for &start in starts {
+            let chunk = self.layout.chunk_index(start)?;
+            tasks.push(Box::pin(store.discard(self.chain(chunk), self.id(chunk))));
+        }
+        join_all(concurrency, tasks).await.into_iter().collect()
+    }
+
     async fn remove_after<S: FileStore>(
         &self,
         store: &S,

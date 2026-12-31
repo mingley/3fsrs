@@ -12,7 +12,7 @@ description = "Unified async FS, KVCache, BlobKV, USRBIO, and FUSE client surfac
 [features]
 default = []
 # Mount a cluster through /dev/fuse. Has no effect off Linux.
-fuse = ["dep:rustix"]
+fuse = ["dep:rustix", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 bytes.workspace = true
@@ -27,11 +27,16 @@ threefs-storage.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "mount", "process"], optional = true }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "mount", "process"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 threefs-chunk.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [lints]
 workspace = true

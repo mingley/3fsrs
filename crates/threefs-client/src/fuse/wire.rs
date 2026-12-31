@@ -24,6 +24,10 @@ pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
 pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
+pub const SETXATTR: u32 = 21;
+pub const GETXATTR: u32 = 22;
+pub const LISTXATTR: u32 = 23;
+pub const REMOVEXATTR: u32 = 24;
 pub const FLUSH: u32 = 25;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
@@ -47,6 +51,7 @@ pub const MINOR: u32 = 39;
 pub const ASYNC_READ: u32 = 1 << 0;
 pub const ATOMIC_O_TRUNC: u32 = 1 << 3;
 pub const BIG_WRITES: u32 = 1 << 5;
+pub const IOCTL_DIR: u32 = 1 << 11;
 pub const AUTO_INVAL_DATA: u32 = 1 << 12;
 pub const DO_READDIRPLUS: u32 = 1 << 13;
 pub const READDIRPLUS_AUTO: u32 = 1 << 14;
@@ -68,6 +73,10 @@ pub const SET_MTIME: u32 = 1 << 5;
 pub const SET_FH: u32 = 1 << 6;
 pub const SET_ATIME_NOW: u32 = 1 << 7;
 pub const SET_MTIME_NOW: u32 = 1 << 8;
+
+/// Notifications carry these in the place of an error.
+pub const NOTIFY_INVAL_INODE: i32 = 2;
+pub const NOTIFY_INVAL_ENTRY: i32 = 3;
 
 pub const HEADER_OUT: usize = 16;
 /// Room for the headers of a write request in front of its data.

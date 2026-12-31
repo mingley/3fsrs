@@ -6,7 +6,9 @@ mod support;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{
+    FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -655,5 +657,114 @@ fn random_blob_files_match_local_ones() {
         fs::remove_file(mounts[1].path().join("b").join(name)).unwrap();
     }
     assert_eq!(cluster.data.len(), 0, "chunks were left behind");
+    mounts.into_iter().for_each(|mount| cluster.unmount(mount));
+}
+
+#[test]
+fn an_open_shows_what_another_mount_closed() {
+    let Some(cluster) = Cluster::new("reopen") else {
+        return;
+    };
+    // The kernel remembers lengths for a second, and has just learned one.
+    let mounts = ["a", "b"].map(|name| cluster.mount(name, MountOptions::default()));
+    let [a, b] = [&mounts[0], &mounts[1]].map(|mount| mount.path().join("f"));
+    fs::write(&a, "").unwrap();
+    for round in 0..20 {
+        let data = pattern(1 + round * 9000, round as u64);
+        fs::metadata(&b).unwrap();
+        fs::write(&a, &data).unwrap();
+        let mut found = Vec::new();
+        File::open(&b).unwrap().read_to_end(&mut found).unwrap();
+        assert!(found == data, "round {round}");
+    }
+    mounts.into_iter().for_each(|mount| cluster.unmount(mount));
+}
+
+#[test]
+fn flags_locks_and_holes_work() {
+    use rustix::fs::{
+        FallocateFlags, IFlags, OFlags, XattrFlags, fallocate, getxattr, ioctl_getflags,
+        ioctl_setflags, listxattr, removexattr, setxattr,
+    };
+    let Some(cluster) = Cluster::new("extras") else {
+        return;
+    };
+    cluster.blob_directory("blobs");
+    let mounts = ["a", "b"].map(|name| cluster.mount(name, strict()));
+    let [a, b] = [mounts[0].path(), mounts[1].path()];
+
+    let path = a.join("f");
+    let data = pattern(400_000, 3);
+    fs::write(&path, &data).unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    let old = file.metadata().unwrap().modified().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), data);
+    let hole = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+    fallocate(&file, hole, 1000, 300_000).unwrap();
+    fallocate(&file, hole, 399_000, 50_000).unwrap();
+    let mut expected = data.to_vec();
+    expected[1000..301_000].fill(0);
+    expected[399_000..].fill(0);
+    assert!(fs::read(&path).unwrap() == expected);
+    file.sync_all().unwrap();
+    assert!(fs::read(b.join("f")).unwrap() == expected);
+    assert!(file.metadata().unwrap().modified().unwrap() > old);
+    let reserve = fallocate(&file, FallocateFlags::empty(), 0, 1 << 20);
+    assert_eq!(reserve.unwrap_err(), rustix::io::Errno::OPNOTSUPP);
+
+    // Direct reads of a file that grows on another mount.
+    let direct = OFlags::DIRECT.bits() as i32;
+    let mut options = File::options();
+    let reader = options
+        .read(true)
+        .custom_flags(direct)
+        .open(b.join("f"))
+        .unwrap();
+    file.write_all_at(&data, 400_000).unwrap();
+    file.sync_all().unwrap();
+    let mut buffer = vec![9_u8; (1 << 20) + 4096];
+    let start = buffer.as_ptr().align_offset(4096);
+    let read = reader.read_at(&mut buffer[start..][..1 << 20], 0).unwrap();
+    assert_eq!(read, 800_000);
+    assert!(buffer[start..][400_000..800_000] == data[..]);
+
+    ioctl_setflags(&file, IFlags::IMMUTABLE).unwrap();
+    assert_eq!(ioctl_getflags(&file).unwrap(), IFlags::IMMUTABLE);
+    assert!(fs::remove_file(b.join("f")).is_err());
+    ioctl_setflags(&file, IFlags::empty()).unwrap();
+    drop((file, reader));
+    fs::remove_file(b.join("f")).unwrap();
+
+    // A lock keeps other mounts from changing the entries of a directory.
+    let (ours, theirs) = (a.join("d"), b.join("d"));
+    fs::create_dir(&ours).unwrap();
+    let lock = |path: &Path, value: &str| {
+        setxattr(path, "hf3fs.lock", value.as_bytes(), XattrFlags::empty())
+    };
+    let mut value = [0; 256];
+    let unlocked = getxattr(&ours, "hf3fs.lock", &mut value);
+    assert_eq!(unlocked.unwrap_err(), rustix::io::Errno::NODATA);
+    lock(&ours, "try_lock").unwrap();
+    let len = getxattr(&theirs, "hf3fs.lock", &mut value).unwrap();
+    assert!(value[..len].starts_with(br#"{"client":{"uuid":""#));
+    let mut list = [0; 256];
+    let len = listxattr(&theirs, &mut list).unwrap();
+    assert_eq!(&list[..len], b"hf3fs.lock\0");
+    assert!(lock(&theirs, "try_lock").is_err());
+    assert!(File::create(theirs.join("x")).is_err());
+    File::create(ours.join("x")).unwrap();
+    lock(&theirs, "preempt_lock").unwrap();
+    assert!(File::create(ours.join("y")).is_err());
+    removexattr(&ours, "hf3fs.lock").unwrap();
+    File::create(ours.join("y")).unwrap();
+    assert!(lock(&ours, "nonsense").is_err());
+    assert!(setxattr(&ours, "user.x", b"1", XattrFlags::empty()).is_err());
+
+    let blobs = a.join("blobs");
+    let len = getxattr(&blobs, "hf3fs.blob_dir", &mut value).unwrap();
+    assert_eq!(&value[..len], b"1");
+    assert!(removexattr(&blobs, "hf3fs.blob_dir").is_err());
+    fs::write(blobs.join("x"), "x").unwrap();
+    assert_eq!(listxattr(blobs.join("x"), &mut list).unwrap(), 0);
     mounts.into_iter().for_each(|mount| cluster.unmount(mount));
 }
