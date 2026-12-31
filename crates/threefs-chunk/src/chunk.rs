@@ -23,6 +23,8 @@ pub(crate) struct ExtentFile {
     // Holds the advisory lock and performs all writes.
     writer: File,
     readers: Box<[File]>,
+    #[cfg(test)]
+    pub(crate) disk: crate::power_tests::Disk,
 }
 
 impl ExtentFile {
@@ -40,7 +42,12 @@ impl ExtentFile {
                 Ok(file)
             })
             .collect::<io::Result<_>>()?;
-        Ok(Self { writer, readers })
+        Ok(Self {
+            writer,
+            readers,
+            #[cfg(test)]
+            disk: Default::default(),
+        })
     }
 
     fn reader(&self) -> &File {

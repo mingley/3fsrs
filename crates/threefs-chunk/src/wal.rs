@@ -7,12 +7,15 @@
 //! CRC protects the key length, operation and body CRC, so a damaged length
 //! cannot turn a complete record into an apparently incomplete final append.
 //!
-//! The recovery model is a prefix of the append stream. Complete corrupt
-//! records fail closed. Detecting the loss of an entire valid suffix would
-//! require an independent durable high-water mark.
+//! The recovery model is a prefix of the append stream, possibly followed by
+//! zeros. A filesystem may persist the new length before the appended bytes,
+//! notably when a sync of the extent file commits the same journal transaction.
+//! Other complete corrupt records fail closed. Detecting the loss of an entire
+//! valid suffix would require an independent durable high-water mark.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c};
@@ -22,7 +25,10 @@ use crate::{ChunkMeta, Position};
 const MAGIC: &[u8; 8] = b"3FSWAL\0\x01";
 pub(crate) const FILE_HEADER: usize = 20; // magic/version, slot size, group count, CRC
 const RECORD_HEADER: usize = 19; // offset, op, ID length, body CRC, header CRC
+const SECTOR: u64 = 512; // smallest unit that a power cut can lose
 const META_LEN: usize = 17; // chunk version, group, slot, length, data CRC
+
+const MAX_RECORD: u64 = (RECORD_HEADER + u16::MAX as usize + META_LEN) as u64;
 
 const PUT: u8 = 1;
 const STAGE: u8 = 2;
@@ -167,6 +173,36 @@ impl Record {
     }
 }
 
+/// Whether the bytes from `offset` are an append whose tail never reached the
+/// disk. They must be zero up to the end of the file, either from `offset` or
+/// from a sector boundary that cuts an otherwise plausible record short.
+fn unwritten(file: &File, offset: u64, len: u64) -> Result<bool> {
+    let mut end = offset; // of the nonzero bytes
+    let mut at = offset;
+    let mut buffer = vec![0; 64 * 1024];
+    while at < len {
+        let n = (len - at).min(buffer.len() as u64) as usize;
+        file.read_exact_at(&mut buffer[..n], at)?;
+        if let Some(last) = buffer[..n].iter().rposition(|&b| b != 0) {
+            end = at + last as u64 + 1;
+        }
+        at += n as u64;
+    }
+    if end == offset {
+        return Ok(true);
+    }
+    let cut = end.next_multiple_of(SECTOR);
+    if cut >= len {
+        return Ok(false);
+    }
+    let mut prefix = vec![0; (cut - offset).min(MAX_RECORD) as usize];
+    file.read_exact_at(&mut prefix, offset)?;
+    Ok(matches!(
+        Record::read(&mut prefix.as_slice(), offset, cut - offset),
+        Ok(None)
+    ))
+}
+
 #[derive(Debug)]
 pub(crate) struct Wal {
     file: File,
@@ -175,6 +211,8 @@ pub(crate) struct Wal {
     poisoned: bool,
     #[cfg(test)]
     fail_sync: bool,
+    #[cfg(test)]
+    pub(crate) trace: Option<std::sync::Arc<crate::power_tests::Trace>>,
 }
 
 impl Wal {
@@ -219,7 +257,16 @@ impl Wal {
         let mut offset = FILE_HEADER as u64;
         let mut reader = BufReader::new(&file);
         while offset < len {
-            let Some((record, size)) = Record::read(&mut reader, offset, len - offset)? else {
+            let next = match Record::read(&mut reader, offset, len - offset) {
+                Err(error)
+                    if error.code() == StatusCode::ChecksumMismatch
+                        && unwritten(&file, offset, len)? =>
+                {
+                    None
+                }
+                next => next?,
+            };
+            let Some((record, size)) = next else {
                 file.set_len(offset)?;
                 break;
             };
@@ -238,6 +285,8 @@ impl Wal {
             poisoned: false,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(test)]
+            trace: None,
         })
     }
 
@@ -268,6 +317,10 @@ impl Wal {
         #[cfg(not(test))]
         self.file.write_all(&self.frame)?;
         #[cfg(test)]
+        let end = self.offset + self.frame.len() as u64;
+        #[cfg(test)]
+        let started = self.trace.as_ref().map(|t| t.log_write(end));
+        #[cfg(test)]
         {
             self.file.write_all(&self.frame[..RECORD_HEADER])?;
             crate::crash_tests::cut("wal_partial");
@@ -282,6 +335,10 @@ impl Wal {
             ));
         }
         self.file.sync_data()?;
+        #[cfg(test)]
+        if let (Some(trace), Some(begin)) = (&self.trace, started) {
+            trace.push(begin, crate::power_tests::Op::LogSync(end));
+        }
         self.offset += self.frame.len() as u64;
         self.poisoned = false;
         Ok(())
@@ -417,6 +474,49 @@ mod tests {
             }
             drop(wal);
             assert_eq!(fs::read(log.path()).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_zero_filled_tail_is_an_unwritten_append() {
+        let log = LogDir::new();
+        let (mut wal, _) = log.open().unwrap();
+        let batch = vec![Record::Put(sample()); 40];
+        let mut ends = vec![FILE_HEADER];
+        for record in &batch {
+            wal.append([record]).unwrap();
+            ends.push(wal.offset as usize);
+        }
+        drop(wal);
+        let bytes = fs::read(log.path()).unwrap();
+        assert!(bytes.len() > 3 * SECTOR as usize);
+        for lost in FILE_HEADER..=bytes.len() {
+            let mut torn = bytes.clone();
+            torn[lost..].fill(0);
+            fs::write(log.path(), &torn).unwrap();
+            // Only a lost append starts at a record or loses whole sectors.
+            // Zeros from inside the sector before may be the record's own.
+            let complete = ends.iter().filter(|&&end| end <= lost).count() - 1;
+            let nonzero = torn.iter().rposition(|&b| b != 0).unwrap() + 1;
+            let sector = nonzero.next_multiple_of(SECTOR as usize);
+            let cut_short = ends.get(complete + 1).is_some_and(|&end| sector < end);
+            match log.open() {
+                Ok((mut wal, replayed)) => {
+                    assert!(lost == ends[complete] || cut_short, "lost from {lost}");
+                    assert_eq!(replayed, batch[..complete], "lost from {lost}");
+                    if complete < batch.len() {
+                        wal.append(&batch[complete..]).unwrap();
+                    }
+                    drop(wal);
+                    assert_eq!(fs::read(log.path()).unwrap(), bytes);
+                }
+                Err(error) => {
+                    let whole = lost % SECTOR as usize == 0;
+                    assert!(lost != ends[complete] && !whole, "lost from {lost}");
+                    assert_eq!(error.code(), StatusCode::ChecksumMismatch);
+                    assert_eq!(fs::read(log.path()).unwrap(), torn);
+                }
+            }
         }
     }
 

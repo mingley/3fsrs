@@ -1,0 +1,411 @@
+//! Power-loss model. Record every write and sync of a concurrent workload,
+//! then rebuild what a disk could hold at chosen instants. Only writes that
+//! finished before a successful sync began are certain. Any others may be
+//! missing, complete or torn, in any combination.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+
+use threefs_core::{ChunkId, ChunkVer, Result, StatusCode};
+
+use crate::allocator::Allocator;
+use crate::chunk::ExtentFile;
+use crate::{CHUNKS_PER_GROUP, ChunkEngine, EngineConfig};
+
+const CONFIG: EngineConfig = EngineConfig {
+    slot_size: 64,
+    groups: 3,
+};
+const BLOCK: usize = 512;
+
+pub(crate) enum Op {
+    Write(u64, Vec<u8>),
+    Len(u64),
+    Sync,
+    LogWrite(u64),
+    LogSync(u64),
+}
+
+struct Event {
+    begin: usize,
+    end: usize,
+    op: Op,
+}
+
+#[derive(Default)]
+pub(crate) struct Trace {
+    clock: AtomicUsize,
+    events: Mutex<Vec<Event>>,
+}
+
+impl std::fmt::Debug for Trace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Trace")
+    }
+}
+
+impl Trace {
+    fn tick(&self) -> usize {
+        self.clock.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub(crate) fn push(&self, begin: usize, op: Op) {
+        let end = self.tick();
+        self.events.lock().unwrap().push(Event { begin, end, op });
+    }
+
+    pub(crate) fn log_write(&self, len: u64) -> usize {
+        let begin = self.tick();
+        self.push(begin, Op::LogWrite(len));
+        self.tick()
+    }
+}
+
+/// Faults and tracing for one extent file.
+#[derive(Debug, Default)]
+pub(crate) struct Disk {
+    trace: OnceLock<Arc<Trace>>,
+    // Fail the nth sync from now. Linux reports a writeback error only once
+    // per descriptor, so later syncs succeed without the lost pages.
+    fail_sync: AtomicU32,
+}
+
+// These shadow the methods that `ExtentFile` derefs to.
+impl ExtentFile {
+    fn traced(&self, op: Op, run: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let Some(trace) = self.disk.trace.get() else {
+            return run();
+        };
+        let begin = trace.tick();
+        run()?;
+        trace.push(begin, op);
+        Ok(())
+    }
+
+    pub(crate) fn write_all_at(&self, data: &[u8], offset: u64) -> io::Result<()> {
+        self.traced(Op::Write(offset, data.to_vec()), || {
+            (**self).write_all_at(data, offset)
+        })
+    }
+
+    pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
+        self.traced(Op::Len(len), || (**self).set_len(len))
+    }
+
+    pub(crate) fn sync_data(&self) -> io::Result<()> {
+        self.traced(Op::Sync, || {
+            let due = self
+                .disk
+                .fail_sync
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if due == Ok(1) {
+                return Err(io::Error::other("injected writeback failure"));
+            }
+            (**self).sync_data()
+        })
+    }
+
+    #[allow(dead_code, reason = "catches syncs that bypass the shared group")]
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        // SplitMix64
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("3fsrs-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn id(n: usize) -> ChunkId {
+    ChunkId::new((n as u32).to_be_bytes())
+}
+
+fn value(key: usize, version: u32) -> Vec<u8> {
+    let word = ((key as u64) << 32 | u64::from(version)).to_be_bytes();
+    word.repeat(8)
+}
+
+/// Committed and pending versions of one key.
+type State = (Option<u32>, Option<u32>);
+
+#[derive(Default)]
+struct History(Vec<(usize, Option<usize>, State)>);
+
+/// Run one mutation, noting when it started and when it was acknowledged.
+fn step<T>(
+    trace: &Trace,
+    history: &mut History,
+    after: State,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let begin = trace.tick();
+    let result = run();
+    let end = result.is_ok().then(|| trace.tick());
+    history.0.push((begin, end, after));
+    result
+}
+
+fn mutate(
+    db: &ChunkEngine,
+    trace: &Trace,
+    history: &mut History,
+    key: usize,
+    rng: &mut Rng,
+) -> Result<()> {
+    let mut live = None;
+    for v in 1..=12 {
+        let version = ChunkVer(v);
+        let old = db.get(&id(key)).ok();
+        match rng.below(4) {
+            0 if live.is_some() => {
+                step(trace, history, (None, None), || db.remove(&id(key)))?;
+                live = None;
+            }
+            1 | 2 => {
+                step(trace, history, (live, Some(v)), || {
+                    db.stage(id(key), version, &value(key, v))
+                })?;
+                if rng.below(3) == 0 {
+                    step(trace, history, (live, None), || {
+                        db.discard(&id(key), version)
+                    })?;
+                } else {
+                    live = Some(v);
+                    step(trace, history, (live, None), || {
+                        db.commit(&id(key), version)
+                    })?;
+                }
+            }
+            _ => {
+                live = Some(v);
+                step(trace, history, (live, None), || {
+                    db.put(id(key), version, &value(key, v))
+                })?;
+            }
+        }
+        if let Some(old) = old {
+            assert_eq!(old.read().unwrap(), value(key, old.meta().version.get()));
+        }
+    }
+    Ok(())
+}
+
+/// Write the files that could remain if power failed at time `at`.
+fn lose_power(
+    root: &Path,
+    base: &[u8],
+    log: &[u8],
+    log_base: usize,
+    events: &[Event],
+    at: usize,
+    rng: &mut Rng,
+) {
+    let certain = |end: usize| {
+        events
+            .iter()
+            .any(|s| matches!(s.op, Op::Sync) && s.begin > end && s.end <= at)
+    };
+    let mut data = base.to_vec();
+    let (mut synced, mut written) = (log_base, log_base);
+    for event in events.iter().filter(|e| e.begin <= at) {
+        match &event.op {
+            Op::Write(offset, bytes) => {
+                let offset = *offset as usize;
+                let kept = match rng.below(3) {
+                    _ if certain(event.end) => 0..bytes.len(),
+                    0 => 0..0,
+                    1 => 0..bytes.len(),
+                    _ => rng.below(bytes.len())..bytes.len(),
+                };
+                if data.len() < offset + kept.end {
+                    data.resize(offset + kept.end, 0);
+                }
+                data[offset + kept.start..offset + kept.end].copy_from_slice(&bytes[kept]);
+            }
+            Op::Len(len) if certain(event.end) || rng.below(2) == 0 => {
+                data.resize(*len as usize, 0);
+            }
+            Op::LogWrite(len) => written = written.max(*len as usize),
+            Op::LogSync(len) if event.end <= at => synced = synced.max(*len as usize),
+            _ => {}
+        }
+    }
+    let mut log = log[..synced + rng.below(written - synced + 1)].to_vec();
+    // The new length can reach the disk before the bytes do, for example when
+    // another file's sync commits the same journal transaction.
+    if rng.below(2) == 0 {
+        let lost = match rng.below(2) {
+            0 => synced,
+            _ => synced.next_multiple_of(BLOCK),
+        };
+        if let Some(lost) = log.get_mut(lost..) {
+            lost.fill(0);
+        }
+    }
+    fs::create_dir(root).unwrap();
+    fs::write(root.join("extents.bin"), data).unwrap();
+    fs::write(root.join("metadata.wal"), log).unwrap();
+}
+
+fn check(root: &Path, histories: &BTreeMap<usize, History>, at: usize, context: &str) {
+    let db = ChunkEngine::open_with_config(root, CONFIG)
+        .unwrap_or_else(|e| panic!("{context}: recovery failed: {e}"));
+    for (&key, History(history)) in histories {
+        // An acknowledged state, or that of a later operation in progress.
+        let acked = history
+            .iter()
+            .rposition(|(_, end, _)| end.is_some_and(|end| end <= at))
+            .unwrap();
+        let allowed: Vec<_> = history[acked..]
+            .iter()
+            .filter(|(begin, ..)| *begin <= at)
+            .map(|(.., state)| *state)
+            .collect();
+        let (committed, pending) = (db.get(&id(key)).ok(), db.pending(&id(key)));
+        let state = [&committed, &pending].map(|c| c.as_ref().map(|c| c.meta().version.get()));
+        assert!(
+            allowed.contains(&(state[0], state[1])),
+            "{context}: key {key} recovered {state:?}, allowed {allowed:?}"
+        );
+        for chunk in [committed, pending].into_iter().flatten() {
+            let version = chunk.meta().version.get();
+            let bytes = chunk
+                .read()
+                .unwrap_or_else(|e| panic!("{context}: key {key} version {version}: {e}"));
+            assert_eq!(bytes, value(key, version), "{context}: key {key}");
+        }
+    }
+}
+
+#[test]
+fn acknowledged_state_survives_power_loss_at_any_instant() {
+    const WRITERS: usize = 8;
+    const FILLER: usize = 1000;
+    let runs: u64 = std::env::var("THREEFS_POWER_RUNS").map_or(8, |n| n.parse().unwrap());
+    let scratch = Scratch::new("power");
+    for seed in 0..runs {
+        let mut rng = Rng(seed);
+        let root = scratch.0.join(format!("live-{seed}"));
+        let db = ChunkEngine::open_with_config(&root, CONFIG).unwrap();
+        // Writers start above a full group whose holes later draw compaction.
+        let mut histories = BTreeMap::new();
+        thread::scope(|scope| {
+            let db = &db;
+            for part in 0..16 {
+                scope.spawn(move || {
+                    for n in (part..CHUNKS_PER_GROUP).step_by(16) {
+                        let key = FILLER + n;
+                        db.put(id(key), ChunkVer(1), &value(key, 1)).unwrap();
+                    }
+                });
+            }
+        });
+        for n in 0..CHUNKS_PER_GROUP {
+            histories.insert(FILLER + n, History(vec![(0, Some(0), (Some(1), None))]));
+        }
+        for key in 0..WRITERS {
+            histories.insert(key, History(vec![(0, Some(0), (None, None))]));
+        }
+        let base = fs::read(root.join("extents.bin")).unwrap();
+        let log_base = fs::metadata(root.join("metadata.wal")).unwrap().len() as usize;
+        let trace = Arc::new(Trace::default());
+        trace.tick();
+        db.storage.file.disk.trace.set(trace.clone()).unwrap();
+        db.writer.lock().unwrap().trace = Some(trace.clone());
+        if seed % 3 == 1 {
+            let nth = 1 + rng.below(60) as u32;
+            db.storage.file.disk.fail_sync.store(nth, Ordering::SeqCst);
+        }
+
+        let log_fault = (seed % 3 == 2).then(|| rng.below(12));
+        thread::scope(|scope| {
+            let (db, trace) = (&db, &*trace);
+            let mut keys = histories.iter_mut().map(|(&key, history)| (key, history));
+            for (key, history) in keys.by_ref().take(WRITERS) {
+                let mut rng = Rng(seed << 8 | key as u64);
+                scope.spawn(move || {
+                    // An injected failure ends the run early.
+                    let _ = mutate(db, trace, history, key, &mut rng);
+                });
+            }
+            scope.spawn(move || {
+                for (n, (key, history)) in keys.take(64).enumerate() {
+                    if log_fault == Some(n) {
+                        db.writer.lock().unwrap().fail_next_sync();
+                    }
+                    let removed = step(trace, history, (None, None), || db.remove(&id(key)));
+                    if removed.is_err() || (n % 2 == 0 && db.compact_once().is_err()) {
+                        break;
+                    }
+                }
+            });
+        });
+        drop(db);
+        let log = fs::read(root.join("metadata.wal")).unwrap();
+        let mut events = std::mem::take(&mut *trace.events.lock().unwrap());
+        events.sort_by_key(|e| e.begin);
+        let end = trace.tick();
+        for n in 0..48 {
+            let at = if n == 0 { end } else { rng.below(end) };
+            let root = scratch.0.join(format!("cut-{seed}-{n}"));
+            lose_power(&root, &base, &log, log_base, &events, at, &mut rng);
+            check(&root, &histories, at, &format!("seed {seed}, time {at}"));
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_truncation_sync_is_not_hidden_from_writers() {
+    let scratch = Scratch::new("truncate-sync");
+    let db = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap();
+    for n in 0..=CHUNKS_PER_GROUP {
+        db.put(id(n), ChunkVer(1), &value(n, 1)).unwrap();
+    }
+    db.remove(&id(CHUNKS_PER_GROUP)).unwrap();
+    // Another writer has dirtied its slot but not yet synced it.
+    db.remove(&id(0)).unwrap();
+    let lease = db.storage.claim(Allocator::allocate).unwrap();
+    let _dirty = db
+        .storage
+        .write(id(0), ChunkVer(2), &value(0, 2), lease)
+        .unwrap();
+    db.storage.file.disk.fail_sync.store(1, Ordering::SeqCst);
+    db.compact_once().unwrap_err();
+    // The kernel has already reported the loss of that slot's page. Its
+    // writer must not mistake the next clean sync for durability.
+    let error = db.sync_data().unwrap_err();
+    assert_eq!(error.code(), StatusCode::Unavailable);
+}

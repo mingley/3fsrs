@@ -12,11 +12,14 @@ mod chunk;
 #[cfg(test)]
 mod crash_tests;
 mod group;
+#[cfg(test)]
+mod power_tests;
 mod scan;
 mod wal;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, TryLockError};
+#[cfg_attr(test, allow(unused_imports, reason = "tests shadow its methods"))]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -689,7 +692,9 @@ impl ChunkEngine {
             self.storage.file.set_len(end)?;
             #[cfg(test)]
             crash_tests::cut("truncated");
-            self.storage.file.sync_all()?;
+            // The kernel reports a writeback error to one sync only. Were this
+            // one separate, it could consume the loss of a concurrent write.
+            self.sync_data()?;
             #[cfg(test)]
             crash_tests::cut("truncate_synced");
         }
