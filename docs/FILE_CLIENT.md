@@ -86,6 +86,9 @@ that write the same bytes at the same time.
   unlinked file.
 - An expired session is opened with a new permission check. If the mode of the
   file changed to deny it, the next sync fails.
+- A write that makes a file longer and crosses chunks can arrive in any order. Reads
+  through the same client end in front of it until it is complete. Reads of another
+  client can meet its end first and see zeros in the gap.
 - If a client cuts a file to a length that hides another client's writes, and
   those were never synced, the file can keep that length with zeros.
 - The metadata service trusts the user ID that the client sends.
@@ -144,8 +147,9 @@ offer. Whole chunks inside a hole take no space. It cannot reserve space, so
 The test scripts of the reference in `tests/fuse` were run unchanged on two mounts
 of one cluster. The ones for flags, locks, holes, renames, special files, and
 reads of growing files pass. `test_timestamps.py` fails in two of nine cases: a
-write does not bring back a modification time from the future, and a `chmod` that
-changes nothing advances the change time. `test_ioctl.py` stops at once, because it
+write leaves a modification time that is a little earlier than the change time,
+because one comes from the client and the other from the service, and a `chmod`
+that changes nothing advances the change time. `test_ioctl.py` stops at once, because it
 needs the virtual directory `3fs-virt`, which does not exist here. Others were not
 run.
 

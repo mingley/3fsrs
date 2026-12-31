@@ -245,7 +245,25 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
         loop {
             let data = self.data();
             let known = self.state().known_length();
-            let read = |length| data.read(&shared.store, limit, offset, len, length);
+            let id = self.state().inode.id;
+            // Storage can hold bytes of a write that is not complete, with
+            // gaps between them.
+            let reading = shared.growth.read(id);
+            let certain = {
+                let state = self.state();
+                state.pending.end().max(state.reported.end())
+            };
+            let read = async |length| {
+                let read = data.read(&shared.store, limit, offset, len, length);
+                let mut outcome = read.await?;
+                if outcome.sparse {
+                    let reported = self.state().known_length();
+                    let end = reading.limit(certain, reported).saturating_sub(offset);
+                    let end = usize::try_from(end).unwrap_or(usize::MAX);
+                    outcome.data.truncate(end);
+                }
+                Ok::<_, ThreeFsError>(outcome)
+            };
             let outcome = read(known).await?;
             if !outcome.sparse {
                 return Ok(outcome.data);
@@ -299,6 +317,11 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             done: false,
         };
         let shared = &self.fs.0;
+        let (inode, known) = {
+            let state = self.state();
+            (state.inode.id, state.known_length())
+        };
+        let grows = (end > known).then(|| shared.growth.write(inode, offset.max(known), end));
         self.data()
             .write_combined(
                 &shared.store,
@@ -310,6 +333,9 @@ impl<M: MetaService + Send, S: FileStore + 'static> File<M, S> {
             )
             .await?;
         attempt.done = true;
+        if let Some(grows) = grows {
+            grows.finish();
+        }
         self.state().pending.merge(Pending {
             written: Some(VersionedLength {
                 length: end,

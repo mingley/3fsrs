@@ -9,6 +9,7 @@ mod blobdir;
 mod combine;
 mod data;
 mod file;
+mod growth;
 mod migrate;
 mod remote;
 mod spread;
@@ -181,6 +182,7 @@ struct Shared<M, S> {
     orphans: Mutex<Vec<SessionRef>>,
     /// Number of [`File`]s per inode.
     opened: Mutex<HashMap<InodeId, usize>>,
+    growth: growth::Growth,
 }
 
 /// Clones share one client identity.
@@ -238,6 +240,7 @@ impl<M: MetaService + Send, S: FileStore + 'static> FsClient<M, S> {
             client: ClientId(random()),
             orphans: Mutex::default(),
             opened: Mutex::default(),
+            growth: growth::Growth::default(),
         }))
     }
 

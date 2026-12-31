@@ -1205,3 +1205,42 @@ fn a_blob_is_written_in_any_order() {
         assert_ne!(number, view.inode_number(b"y"));
     });
 }
+
+/// Each write crosses chunks, which arrive in any order.
+#[test]
+fn a_reader_of_a_growing_file_sees_no_gap() {
+    for seed in 0..60 {
+        run(async {
+            let cluster = Cluster::new(seed).await;
+            let fs = cluster.client();
+            let both = OpenOptions::new(Access::ReadWrite).create(0o644);
+            let writer = fs.open(&root(), at("f"), both).await.unwrap();
+            let only = OpenOptions::new(Access::Read);
+            let reader = fs.open(&root(), at("f"), only).await.unwrap();
+            let done = std::cell::Cell::new(false);
+            let write = async {
+                for n in 0..20 {
+                    let data = Bytes::from(vec![b'a' + n as u8; 2700]);
+                    writer.write_at(n * 2700, data).await.unwrap();
+                    if n % 5 == 4 {
+                        writer.sync_lazy().await.unwrap();
+                    }
+                }
+                done.set(true);
+            };
+            let read = async |file: &File<Meta, Flaky>| {
+                let mut last = 0;
+                while !done.get() {
+                    let data = file.read_at(0, 1 << 20).await.unwrap();
+                    let gap = data.iter().position(|&byte| byte == 0);
+                    assert_eq!(gap, None, "seed {seed}, {} bytes", data.len());
+                    assert!(data.len() >= last, "seed {seed}");
+                    last = data.len();
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(write, read(&reader), read(&writer));
+            assert_eq!(reader.read_at(0, 1 << 20).await.unwrap().len(), 20 * 2700);
+        });
+    }
+}

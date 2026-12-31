@@ -768,3 +768,40 @@ fn flags_locks_and_holes_work() {
     assert_eq!(listxattr(blobs.join("x"), &mut list).unwrap(), 0);
     mounts.into_iter().for_each(|mount| cluster.unmount(mount));
 }
+
+#[test]
+fn direct_reads_of_a_growing_file_never_end_in_zeros() {
+    const PIECE: usize = 100_000;
+    let Some(cluster) = Cluster::new("growing") else {
+        return;
+    };
+    let mount = cluster.mount("m", MountOptions::default());
+    for round in 0..5 {
+        let path = mount.path().join(format!("f{round}"));
+        let mut writer = File::create(&path).unwrap();
+        let mut options = File::options();
+        let direct = rustix::fs::OFlags::DIRECT.bits() as i32;
+        let reader = options.read(true).custom_flags(direct).open(&path).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 0..40 {
+                    writer.write_all(&vec![b'a' + n % 26; PIECE]).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let mut buffer = vec![0_u8; (5 << 20) + 4096];
+            let start = buffer.as_ptr().align_offset(4096);
+            let buffer = &mut buffer[start..][..5 << 20];
+            let mut last = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let len = reader.read_at(buffer, 0).unwrap();
+                let zero = buffer[..len].iter().position(|&byte| byte == 0);
+                assert_eq!(zero, None, "in {len} bytes of round {round}");
+                assert!(len >= last, "{len} bytes after {last}");
+                last = len;
+            }
+        });
+    }
+    cluster.unmount(mount);
+}
