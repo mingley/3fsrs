@@ -1,5 +1,48 @@
 # How much read time goes to checksums?
 
+## Update: folding with wide carry-less multiplication
+
+CPUs with both CRC and carry-less multiply instructions now use
+[`crc-fast`](https://github.com/awesomized/crc-fast-rust) 1.10, the crate
+the upstream engine uses. It folds up to 384 bytes per step with AVX-512.
+CPUs with only CRC instructions keep the three-lane `crc32c` crate, and
+all others keep the Rust tables. The sections below describe that earlier
+change and its measurements, which this update leaves as recorded.
+
+Medians in nanoseconds on an AVX-512 Xeon at 2.1 GHz, from eight
+alternating process pairs of `crc_bench`, at offset zero. "Before" is
+`a6c7374`. The machine was shared with other builds.
+
+| Input bytes | Fresh, before | Fresh, after | Extend, before | Extend, after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 3.29 | 3.24 | 3.03 | 3.96 |
+| 15 | 7.59 | 7.77 | 7.54 | 7.95 |
+| 16 | 5.29 | 5.32 | 5.44 | 5.58 |
+| 32 | 10.07 | 7.56 | 12.38 | 8.92 |
+| 60 | 9.44 | 8.00 | 9.16 | 9.69 |
+| 64 | 8.25 | 5.96 | 7.76 | 7.88 |
+| 256 | 13.69 | 9.93 | 13.53 | 12.39 |
+| 4,096 | 185.52 | 54.86 | 185.18 | 56.37 |
+| 131,072 | 4,942.23 | 1,331.69 | 4,994.70 | 1,344.34 |
+| 524,288 | 19,229.06 | 5,317.31 | 19,754.25 | 5,409.88 |
+| 1,048,576 | 39,974.88 | 11,103.12 | 39,817.50 | 10,962.62 |
+
+Below 32 bytes nothing improved, and extending a stream by 4, 15 or 60
+bytes was up to 1 ns slower. Calling `crc-fast` for every length made
+4-byte inputs take 6.1 ns instead of 3.3, so tables still handle fresh
+inputs up to 16 bytes and extensions up to 23. Resuming a stream goes
+through the crate's `Digest`, whose setup cost puts its crossover near 256
+bytes. Lanes cover the extensions in between.
+
+The dispatch in [core][core] requires every instruction a path executes
+before entering it. This matters on AArch64, where `crc-fast` 1.10 checks
+only `aes` before using CRC instructions as well. The tests compare each
+available path with the tables at every length to 1,200 bytes and all 64
+alignments. The AArch64 path is compiled in our checks but has not been
+run or timed. Neither has x86-64 without AVX-512.
+
+## The earlier change: three lanes instead of tables
+
 On this Xeon, checksumming the same 4 KiB buffer repeatedly took a median
 of **203 ns** with CPU dispatch and **5,411 ns** with the previous Rust
 implementation, both at offset zero. The effect on storage depended on
