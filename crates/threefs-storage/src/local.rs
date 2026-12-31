@@ -8,8 +8,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use threefs_chunk::{ChunkEngine, EngineConfig};
-use threefs_core::{ChainVersion, NodeId, Result, StatusCode, ThreeFsError};
+use threefs_chunk::{ChunkEngine, ChunkMeta, EngineConfig};
+use threefs_core::{ChainVersion, ChunkVer, NodeId, Result, StatusCode, ThreeFsError};
 use threefs_net::TcpMesh;
 use threefs_proto::services::ChainSpace;
 
@@ -169,6 +169,10 @@ impl LocalChain {
         replay(&self.disks, self.route, &recovery.chain).await?;
         recovery.chain.verify().await?;
         recovery.retire().await?;
+        // The new tail must not find anything pending after a crash.
+        for disk in self.disks.values() {
+            disk.flush()?;
+        }
         // Keep the root lock and all extent locks through the durable
         // decision. If binding the new session fails, reopen from that record.
         self.route = self.route.rotate(&self.root, expected)?;
@@ -208,15 +212,14 @@ impl LocalChain {
         let mut disks = Disks::new();
         for node in PEERS.into_iter().filter(|node| repair != Some(*node)) {
             let disk = ChunkEngine::open_with_config(&root.join(node.get().to_string()), GEOMETRY)?;
-            if repair.is_some() && !disk.handle_uncommitted_chunks(&[]).is_empty() {
-                return Err(ThreeFsError::new(
-                    StatusCode::TransactionConflict,
-                    "recover pending updates before resync",
-                ));
-            }
             disks.insert(node, Arc::new(disk));
         }
         if let Some(node) = repair {
+            let tail = &disks[&LocalRoute::tail(root)?];
+            for disk in disks.values() {
+                finish_published(disk, tail)?;
+                require_clean(disk)?;
+            }
             let dir = root.join(node.get().to_string());
             let marker = root.join(format!("repair-{}", node.get()));
             let missing = !dir.try_exists()? || fs::read_dir(&dir)?.next().is_none();
@@ -225,12 +228,8 @@ impl LocalChain {
                 File::open(root)?.sync_all()?;
             }
             let disk = ChunkEngine::open_with_config(&dir, GEOMETRY)?;
-            if !disk.handle_uncommitted_chunks(&[]).is_empty() {
-                return Err(ThreeFsError::new(
-                    StatusCode::TransactionConflict,
-                    "recover pending updates before resync",
-                ));
-            }
+            finish_published(&disk, tail)?;
+            require_clean(&disk)?;
             if !marker.try_exists()? {
                 File::create_new(&marker)?.sync_all()?;
             }
@@ -241,6 +240,9 @@ impl LocalChain {
         }
 
         let route = LocalRoute::load(root, repair)?;
+        for node in &route.peers[..2] {
+            finish_published(&disks[node], &disks[&route.peers[2]])?;
+        }
         let session = Session::start(&disks, route).await?;
         if repair.is_none() {
             replay(&disks, route, &session.chain).await?;
@@ -255,6 +257,35 @@ impl LocalChain {
     }
 }
 
+type Signature = (ChunkVer, u32, u32);
+
+fn signature(meta: &ChunkMeta) -> Signature {
+    (meta.version, meta.len, meta.checksum)
+}
+
+/// Commit pending records that the tail has published. An acknowledged write
+/// can be pending after a crash, because its commit was not durable yet. The
+/// replicas in front of this one may have moved on since.
+fn finish_published(disk: &ChunkEngine, tail: &ChunkEngine) -> Result<()> {
+    for entry in disk.handle_uncommitted_chunks(&[]) {
+        let published = tail.get(&entry.id);
+        if published.is_ok_and(|chunk| signature(chunk.meta()) == signature(&entry)) {
+            disk.commit(&entry.id, entry.version)?;
+        }
+    }
+    Ok(())
+}
+
+fn require_clean(disk: &ChunkEngine) -> Result<()> {
+    if disk.handle_uncommitted_chunks(&[]).is_empty() {
+        return Ok(());
+    }
+    Err(ThreeFsError::new(
+        StatusCode::TransactionConflict,
+        "recover pending updates before resync",
+    ))
+}
+
 /// Check the prefix before changing anything. A dirty middle can only be
 /// explained by a matching head intent, regardless of numeric node order.
 /// At most 4,096 slots exist per store. Only metadata is materialized here.
@@ -262,7 +293,7 @@ async fn replay(disks: &Disks, route: LocalRoute, chain: &Chain<TcpMesh>) -> Res
     let mut intents = std::collections::BTreeMap::new();
     for node in route.peers {
         for entry in disks[&node].handle_uncommitted_chunks(&[]) {
-            let signature = (entry.version, entry.len, entry.checksum);
+            let signature = signature(&entry);
             if node == route.peers[0] {
                 intents.insert(entry.id, signature);
             } else if node == route.peers[2] || intents.get(&entry.id) != Some(&signature) {

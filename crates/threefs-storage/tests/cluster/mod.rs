@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use threefs_chunk::EngineConfig;
+use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ClientId, LocalTargetState, NodeId,
     PublicTargetState, Result, RoutingInfoVersion, StatusCode, TargetId, ThreeFsError,
@@ -268,6 +268,50 @@ pub fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// Offset, end and operation of each record in a chunk store's log.
+fn records(log: &[u8]) -> Vec<(usize, usize, u8)> {
+    let mut at = if log[7] == 1 { 20 } else { 28 };
+    let mut found = Vec::new();
+    while let Some(header) = log.get(at..at + 19) {
+        let op = header[8];
+        if op == 0 {
+            break;
+        }
+        let id = usize::from(u16::from_le_bytes([header[9], header[10]]));
+        let extra = if matches!(op, 1 | 2 | 6) { 17 } else { 0 };
+        let end = at + 19 + id + extra;
+        found.push((at, end, op));
+        at = end;
+    }
+    found
+}
+
+/// The log of a store that may be in use.
+fn log_end(dir: &Path) -> usize {
+    let log = fs::read(dir.join("metadata.wal")).unwrap();
+    records(&log).last().map_or(0, |(_, end, _)| *end)
+}
+
+/// Closing a store writes its deferred commits, which a real crash does not.
+/// Take back the commits at the end of the log, but none before `keep`.
+/// Returns how many there were.
+pub fn lose_commits(dir: &Path, keep: usize) -> usize {
+    let path = dir.join("metadata.wal");
+    let log = fs::read(&path).unwrap();
+    let records = records(&log);
+    let lost = records
+        .iter()
+        .rev()
+        .take_while(|(at, _, op)| *at >= keep && *op == 3)
+        .count();
+    if lost > 0 {
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        let end = records[records.len() - lost].0;
+        file.set_len(end as u64).unwrap();
+    }
+    lost
+}
+
 pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
     StorageConfig {
         cluster: CLUSTER,
@@ -310,6 +354,11 @@ impl Cluster {
         Ok(cluster)
     }
 
+    /// Notes how long the log was when the server was killed.
+    fn killed(&self, node: u32) -> PathBuf {
+        self.root.join(format!("killed-{node}"))
+    }
+
     pub fn path(&self, node: u32) -> PathBuf {
         self.root.join(node.to_string())
     }
@@ -333,6 +382,17 @@ impl Cluster {
     }
 
     pub async fn start_with(&mut self, config: StorageConfig) -> Result<()> {
+        let node = config.node.get();
+        if let Ok(keep) = fs::read_to_string(self.killed(node)) {
+            fs::remove_file(self.killed(node))?;
+            while let Err(error) = ChunkEngine::open_with_config(&self.path(node), LAYOUT) {
+                if error.message() != "engine already open" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            lose_commits(&self.path(node), keep.parse().unwrap());
+        }
         for attempt in 0.. {
             let started = StorageServer::start(
                 config.clone(),
@@ -354,7 +414,10 @@ impl Cluster {
         Ok(())
     }
 
+    /// Commits that were not durable yet are lost.
     pub fn kill(&mut self, node: u32) {
+        let end = log_end(&self.path(node));
+        fs::write(self.killed(node), end.to_string()).unwrap();
         drop(self.servers.remove(&node).expect("running server"));
     }
 

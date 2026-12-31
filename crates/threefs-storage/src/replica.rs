@@ -81,6 +81,13 @@ enum ReadState<T = Image> {
 
 /// An internal storage endpoint. The tail publishes a write in one durable
 /// step. Other replicas retain pending data until a matching acknowledgement.
+///
+/// Their commit follows a decision that the tail has already made durable, so
+/// it becomes durable itself only with a later write. A crash can therefore
+/// leave an acknowledged version pending here while other replicas hold it as
+/// committed. Whoever returns such a disk to service must finish or commit
+/// what is pending first. [`crate::StorageServer`] asks the head and
+/// [`crate::LocalChain`] asks the tail.
 pub struct Replica {
     engine: Arc<ChunkEngine>,
     chain: ChainId,
@@ -205,6 +212,10 @@ impl Replica {
         }
         let reply = match request {
             Request::Scrub { start } => {
+                // The caller concludes that this disk holds these versions. A
+                // replica that caught up records that, and after a crash it
+                // drops whatever is pending.
+                self.engine.flush()?;
                 let page = self.clean_page(start.as_ref(), MAX_PAGE)?;
                 // Each physical image is dropped before reading the next
                 // one. Only summaries live for the duration of the page.
@@ -867,7 +878,14 @@ impl Replica {
         {
             return Err(mismatch("commit does not match a staged version"));
         }
-        self.engine.commit(id, version)?;
+        if self.settles() {
+            // This commit is what makes the write visible. One from before
+            // `settle` may be deferred. If a crash revives it, no read of the
+            // key is answered here until the head has finished it again.
+            self.engine.commit(id, version)?;
+        } else {
+            self.engine.commit_deferred(id, version)?;
+        }
         Ok(Reply::Ack)
     }
 }
@@ -931,6 +949,37 @@ mod tests {
             unreachable!()
         };
         image
+    }
+
+    /// Only a commit that nothing else decided has to be durable by itself.
+    #[test]
+    fn a_commit_is_deferred_unless_it_makes_the_write_visible() -> Result<()> {
+        for settles in [false, true] {
+            let disk = Disk::new();
+            let log = disk.0.join("metadata.wal");
+            let replica = disk.open(false);
+            if settles {
+                replica.settle();
+            }
+            run(&replica, Request::Stage(image(1, b"new")))?;
+            assert_eq!(run(&replica, Request::Commit(ChunkVer(1)))?, Reply::Ack);
+            let visible = Reply::Visible(Some(image(1, b"new")));
+            assert_eq!(run(&replica, Request::Read)?, visible);
+            let crashed = fs::read(&log)?;
+            // A scrub vouches for what it reports.
+            run(&replica, Request::Scrub { start: None })?;
+            let scrubbed = fs::read(&log)?;
+            assert_eq!(crashed == scrubbed, settles);
+            drop(replica);
+            for (bytes, durable) in [(crashed, settles), (scrubbed, true)] {
+                fs::write(&log, bytes)?;
+                let replica = disk.open(false);
+                let id = ChunkId::new([1]);
+                assert_eq!(replica.engine.get(&id).is_ok(), durable);
+                assert_eq!(replica.engine.pending(&id).is_none(), durable);
+            }
+        }
+        Ok(())
     }
 
     fn image(version: u32, bytes: &'static [u8]) -> Image {

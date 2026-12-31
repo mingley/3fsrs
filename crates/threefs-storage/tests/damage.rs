@@ -380,6 +380,9 @@ async fn rot_offline(c: &mut Cluster, node: u32) -> Result<bool> {
 async fn a_client_finds_and_replaces_a_damaged_chunk() -> Result<()> {
     let mut c = Cluster::new("damage-client", 3).await?;
     c.write(1, "key", 1, "old").await?;
+    // Makes the commit of the first one durable. A head that finds damage in
+    // a write it still has to finish cannot serve.
+    c.write(1, "other", 1, "old").await?;
     assert!(!rot_offline(&mut c, 1).await?);
     c.start(1).await?;
     c.settle().await;

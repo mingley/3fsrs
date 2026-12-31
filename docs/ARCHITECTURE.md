@@ -192,8 +192,10 @@ including retired slots still pinned by readers. Memory for unused groups
 is allocated lazily. File growth reserves logical space only. Space exhaustion
 can still surface when writing or syncing a new extent.
 
-The local implementation serializes writers. It holds a short index lock
-to publish each change, and readers release their index guard before I/O.
+Writers of different keys run in parallel. Each sync of the extents or the log
+covers every write that waits for it. A mutation owns its key throughout. It
+holds a short index lock to publish each change, and readers release their
+index guard before I/O.
 An owned read handle carries its lease and the locked file descriptor.
 A second engine cannot start reusing slots while a handle from an earlier
 engine still exists. CRC32C covers exactly the logical bytes returned.
@@ -216,6 +218,16 @@ append. A failed rewrite leaves the old log in use and shows in `log_stats`.
    index. Only an explicit commit promotes a staged version. Discard leaves
    the previous committed value unchanged. Recovery reports unresolved
    writes by prefix. The storage service must supply the chain decision.
+
+`commit_deferred` makes a staged version visible without waiting for the log.
+Its record goes in front of the next batch, whichever key causes that batch, so
+everything that builds on the commit follows it in the log. A crash before then
+leaves the version pending over the intact previous one. The engine therefore
+keeps the replaced extent until the record is durable. At most 64 commits wait.
+One more is written at once with all others. `flush`, compaction and closing
+write them too, as does an allocation that finds no free slot. Nothing writes
+them on an idle engine. A failed log write fences the engine as always and
+leaves both extents in place.
 
 Both indexes use the same raw byte order. The repair page merge seeks each
 index once and bounds the combined row count and logical metadata bytes.
@@ -277,7 +289,8 @@ private RPCs assume trusted peers. Between networked servers, only a
 
 ### Commit and recovery
 
-1. Serialize writers by chunk ID using 256 bounded stripes. Read the head.
+1. Serialize writers by chunk ID. Different keys never wait for each other.
+   Read the head.
    If a prior intent survived, complete its propagation before evaluating
    another mutation. For writes starting at offset zero, the query includes
    the new length. If the head is clean and the write covers every prior
@@ -290,6 +303,8 @@ private RPCs assume trusted peers. Between networked servers, only a
    and its wire CRC between staging and forwarding. C's atomic durable put
    is the visibility point. B checks C's acknowledgement, commits locally
    and replies to A. A does the same before replying to the coordinator.
+   A write waits for three durable steps, because these two commits are
+   deferred as in section 6. The staged images are durable already.
    Recovery repeats A's stage to check any existing intent for equality.
 3. A clean read linearizes at the selected replica. That replica cannot be
    clean and behind a completed tail write because staging precedes tail
@@ -305,6 +320,24 @@ private RPCs assume trusted peers. Between networked servers, only a
    original version. Older requests and conflicting reuse fail. Skipping
    deduplication gives up this guarantee. There are 256 receipts per key,
    with no eviction, and 1,032,192 bytes available for logical data.
+
+A crash can thus leave an acknowledged write pending at the head or the middle
+while others hold it as committed. Nothing is lost, since every replica still
+has the image. A returning server compares its pending writes with the head, and
+the head finishes its own. `LocalChain` commits what the tail has published
+before it checks the remaining intents. Three commits stay durable at once or
+are written before anyone relies on them:
+
+- The last serving replica stages too while a returning one catches up behind
+  it. Its commit makes the write visible, so it is not deferred once that
+  replica answers for keys with a write in progress. Before that it refuses such
+  reads, and after a crash it waits for the head to finish what is pending.
+- A replica that is catching up drops pending writes when it starts. A page of
+  its index, which the copy always requests, therefore writes its deferred
+  commits first. Otherwise a crash could undo one after the replica recorded
+  that it is complete.
+- Rotation of a `LocalChain` writes them before it records the new order. A
+  tail must never hold an intent.
 
 ### Range reads
 
@@ -365,7 +398,9 @@ images enter the hot cache.
   own bytes have to be intact. Recovery and the next write finish it. If the
   intent itself is damaged, the key stays blocked, because successors may
   already have published it. A networked head then refuses all writes. Take
-  that disk out of the chain and let it catch up from its peers.
+  that disk out of the chain and let it catch up from its peers. After a
+  crash, this can concern any of the last 64 acknowledged writes whose
+  commit was still deferred, not only a write in progress.
 - **Successor.** It checks the next version against its metadata alone, so any
   ordinary write replaces the damaged image and keeps the receipts. A replayed
   write that it already holds is compared by length and CRC32C if its bytes are
@@ -427,7 +462,8 @@ its own store lock. Each store uses sixteen groups of 256 one-MiB slots.
 Keep space for copy-on-write replacement and tombstones.
 
 Startup examines only pending entries after taking all three store locks.
-An intent may exist on the head alone or on both the head and middle.
+First commit each intent that matches what the tail holds. Any other
+intent may exist on the head alone or on both the head and middle.
 The middle must agree with the head, and the tail may never have an intent.
 Replay each valid head intent through the ordinary replication path before
 returning a usable handle. A fresh interruption during replay leaves the
