@@ -69,8 +69,8 @@ quarter of each other.
 The default lease is 1.5 s, so a failover takes about 2 to 3 s.
 
 `Arbiter` has only an in-process implementation so far. Until the cluster
-manager provides one, a real deployment cannot use replicas, and `threefs meta
-serve` runs a single copy.
+manager provides one, a real deployment cannot use replicas, and `threefs meta`
+runs a single copy.
 
 ## Tests
 
@@ -216,7 +216,11 @@ many real drives. A slower sync favours neither variant at low concurrency.
 - One primary serves all metadata. More servers add safety, not speed.
 - All metadata has to fit in memory. A file with a short name takes
   about 550 bytes, so 64 GiB hold roughly 120 million files.
-- `threefs meta serve` has no storage client yet. Removed files keep their data,
+- `threefs meta run` places new files by the cluster's current chain table and
+  keeps the last known one while no manager answers. The managers remember only
+  the newest version of a table. Until they keep all of them, changing a table
+  makes the chunks of older files unreachable for clients that start later.
+- The commands have no storage client yet. Removed files keep their data,
   and lengths that must come from storage fail with `Unavailable`. The library
   takes any `FileStorage`.
 - The server trusts the identity in each request.
