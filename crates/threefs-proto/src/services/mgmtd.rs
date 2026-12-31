@@ -31,7 +31,11 @@ impl Body for LocalTargetState {
     }
 }
 
-message! { GetRoutingInfo { known_version: RoutingInfoVersion } }
+message! {
+    /// Refused by the managers of any cluster but the one named. Zero accepts
+    /// any, for a client that does not know its cluster yet.
+    GetRoutingInfo { cluster: u64, known_version: RoutingInfoVersion }
+}
 message! {
     /// An empty snapshot indicates that the caller already has this version.
     RoutingInfo { version: RoutingInfoVersion, snapshot: Bytes }

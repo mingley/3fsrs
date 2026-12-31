@@ -799,8 +799,13 @@ impl RoutingInfo {
                 t.public = Public::Offline;
             }
         }
+        let mut nodes = BTreeSet::new();
         for member in &targets {
             let target = self.targets.get_mut(member).ok_or_else(missing)?;
+            // Replicas on one node would be lost together.
+            if !nodes.insert(target.node) {
+                return Err(invalid("two targets of a chain are on one node"));
+            }
             if target.chain.is_some_and(|other| other != id) {
                 return Err(invalid("target already assigned to another chain"));
             }
@@ -1364,6 +1369,15 @@ mod tests {
         report(&mut r, B, Local::Online)?;
         assert_eq!(r.targets[&B].public, Public::Syncing);
 
+        r.apply(AddTarget {
+            id: TargetId(9),
+            node: NodeId(3),
+        })?;
+        let together = SetChain {
+            id: ChainId(3),
+            targets: vec![C, TargetId(9)],
+        };
+        assert!(r.apply(together).is_err());
         // A chain can go only if no file can refer to it.
         let other = SetChain {
             id: ChainId(2),

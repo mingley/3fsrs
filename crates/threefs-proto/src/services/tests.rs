@@ -40,6 +40,7 @@ where
 fn all_methods_round_trip_and_reject_each_truncation() {
     round_trip(
         GetRoutingInfo {
+            cluster: 8,
             known_version: RoutingInfoVersion(3),
         },
         RoutingInfo {

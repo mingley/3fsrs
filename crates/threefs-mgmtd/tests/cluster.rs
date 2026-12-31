@@ -357,6 +357,10 @@ async fn requests_are_checked_before_they_reach_the_log() -> Result<()> {
     };
     let wrong = client.call(&register(1, 5, "a:1"), BUDGET).await;
     assert_eq!(code(wrong.map(|_| ())), StatusCode::InvalidArgument);
+    let seeds = cluster.addrs.values().map(SocketAddr::to_string).collect();
+    let stranger = ManagerClient::new(NodeId(900), 1, seeds)?;
+    let wrong = stranger.routing(Default::default(), BUDGET).await;
+    assert_eq!(code(wrong.map(|_| ())), StatusCode::InvalidArgument);
     let first = client.call(&register(CLUSTER, 5, "a:1"), BUDGET).await?;
     let second = client.call(&register(CLUSTER, 5, "a:1"), BUDGET).await?;
     assert!(second.incarnation > first.incarnation);

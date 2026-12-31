@@ -228,6 +228,7 @@ impl ManagerClient {
         budget: Duration,
     ) -> Result<Option<RoutingInfo>> {
         let request = GetRoutingInfo {
+            cluster: self.cluster,
             known_version: known,
         };
         let reply = self.call(&request, budget).await?;

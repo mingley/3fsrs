@@ -15,7 +15,11 @@ const CLIENT: NodeId = NodeId(3);
 const REFRESH: RoutingInfoVersion = RoutingInfoVersion(0);
 
 fn request(id: u64, known_version: RoutingInfoVersion) -> Result<MessagePacket> {
-    GetRoutingInfo { known_version }.encode_request(id)
+    GetRoutingInfo {
+        cluster: 0,
+        known_version,
+    }
+    .encode_request(id)
 }
 
 fn snapshot(id: u64, reply: &MessagePacket) -> Result<RoutingInfo> {

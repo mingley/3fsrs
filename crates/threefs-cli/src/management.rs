@@ -143,6 +143,7 @@ async fn routing(addr: SocketAddr, stdout: &mut impl Write) -> Result<()> {
     }
     let client = TcpTransport::connect(NodeId(0), PRIMARY, addr).await?;
     let request = GetRoutingInfo {
+        cluster: 0,
         known_version: RoutingInfoVersion(0),
     }
     .encode_request(1)?;

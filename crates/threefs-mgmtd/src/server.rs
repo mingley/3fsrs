@@ -263,6 +263,10 @@ struct Service(Arc<Shared>);
 impl Service {
     async fn serve(self, packet: MessagePacket) -> Result<MessagePacket> {
         if packet.header.method_id == GetRoutingInfo::METHOD_ID {
+            let cluster = GetRoutingInfo::decode_request(&packet)?.cluster;
+            if cluster != 0 {
+                self.0.check_cluster(cluster)?;
+            }
             // Share one serialized snapshot among all callers.
             return self.0.routing.handle(packet);
         }

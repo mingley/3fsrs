@@ -354,6 +354,7 @@ async fn run(seed: u64) -> Result<(Vec<Arc<RoutingInfo>>, Vec<SimEvent>)> {
             // Refresh through a real follower relay. A dropped refresh must
             // leave the client at its previous version until another succeeds.
             let request = GetRoutingInfo {
+                cluster: 0,
                 known_version: observed,
             }
             .encode_request(serial)?;
