@@ -1,7 +1,10 @@
 use std::fmt::Debug;
 use std::task::{Context, Poll, Waker};
 
-use threefs_core::StatusCode;
+use bytes::Bytes;
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, NodeId, RoutingInfoVersion, StatusCode,
+};
 
 use super::*;
 
@@ -171,4 +174,53 @@ fn dispatch_returns_correlated_service_error() {
     let error = Stat::decode_response(4, &reply).unwrap_err();
     assert_eq!(error.code(), StatusCode::NotFound);
     assert_eq!(error.message(), "InodeId(123)");
+}
+
+mod many {
+    use super::*;
+    use bytes::BytesMut;
+
+    message! { Ping {} }
+    message! { Add { left: u64, right: u64 } }
+    message! { Sum { total: u64 } }
+    service!(Several, Meta {
+        ping = 100: Ping -> Ping,
+        add = 101: Add -> Sum,
+    });
+
+    struct Local;
+    impl Several for Local {
+        async fn ping(&self, request: Ping) -> Result<Ping> {
+            Ok(request)
+        }
+
+        async fn add(&self, request: Add) -> Result<Sum> {
+            Ok(Sum {
+                total: request.left + request.right,
+            })
+        }
+    }
+
+    fn call(packet: &MessagePacket) -> Result<MessagePacket> {
+        let mut task = std::pin::pin!(Local.dispatch(packet));
+        let Poll::Ready(reply) = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("unexpectedly suspended")
+        };
+        reply
+    }
+
+    #[test]
+    fn one_service_routes_several_methods() {
+        let ping = Ping {}.encode_request(1).unwrap();
+        assert_eq!(Ping::decode_response(1, &call(&ping).unwrap()), Ok(Ping {}));
+        let mut add = Add { left: 2, right: 3 }.encode_request(2).unwrap();
+        let sum = Add::decode_response(2, &call(&add).unwrap()).unwrap();
+        assert_eq!(sum.total, 5);
+
+        add.header.method_id = 102;
+        assert_eq!(call(&add).unwrap_err().code(), StatusCode::Unimplemented);
+        add.header.method_id = 101;
+        add.header.service = ServiceId::Storage;
+        assert_eq!(call(&add).unwrap_err().code(), StatusCode::Unimplemented);
+    }
 }

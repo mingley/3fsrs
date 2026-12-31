@@ -1,5 +1,6 @@
-//! Typed, read-only RPCs for the five service families. These are contracts,
-//! independent of both the transport runtime and the eventual daemon state.
+//! Typed RPCs for the five service families. These are contracts, independent
+//! of both the transport runtime and the eventual daemon state. Each family
+//! owns one submodule. Add its messages and methods there.
 //!
 //! Each successful body starts with its method's schema version (one byte).
 //! Fields follow in declaration order, big endian, with no alignment padding.
@@ -7,11 +8,7 @@
 //! a body requires a new schema version. Errors use the envelope status and
 //! diagnostic format instead of a success body.
 
-use bytes::{Bytes, BytesMut};
-use threefs_core::{
-    ChainId, ChainVersion, ChunkId, ChunkVer, InodeId, NodeId, Result, RoutingInfoVersion,
-    ThreeFsError,
-};
+use threefs_core::{Result, ThreeFsError};
 
 use crate::{MessagePacket, ServiceId, invalid};
 
@@ -76,81 +73,73 @@ fn check_route<R: RpcRequest>(packet: &MessagePacket, response: bool) -> Result<
 
 // Keep the Rust types and the field order on the wire in one place.
 macro_rules! message {
-    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq, Eq)]
-        pub struct $name { $(pub $field: $ty),+ }
+        pub struct $name { $(pub $field: $ty),* }
 
         impl Body for $name {
+            #[allow(unused_variables)] // for a message without fields
             fn write(&self, out: &mut BytesMut) -> Result<()> {
-                $(self.$field.write(out)?;)+
+                $(self.$field.write(out)?;)*
                 Ok(())
             }
 
+            #[allow(unused_variables)]
             fn read(input: &mut Bytes) -> Result<Self> {
-                Ok(Self { $($field: Body::read(input)?),+ })
+                Ok(Self { $($field: Body::read(input)?),* })
             }
         }
     };
 }
 
-// Each Phase 1 service exposes one read-only query. Check the route and
-// decode the entire request before invoking the service implementation.
+// Check the route and decode the entire request before invoking the service
+// implementation. An unknown method is an explicit unimplemented error.
 macro_rules! service {
-    ($name:ident, $id:ident, $method:ident = $number:literal, $req:ident -> $rsp:ident) => {
-        impl RpcRequest for $req {
+    ($name:ident, $id:ident {
+        $($(#[$doc:meta])* $method:ident = $number:literal: $req:ident -> $rsp:ident),+ $(,)?
+    }) => {
+        $(impl RpcRequest for $req {
             type Response = $rsp;
             const SERVICE: ServiceId = ServiceId::$id;
             const METHOD_ID: u16 = $number;
-        }
+        })+
 
         pub trait $name: Sync {
-            fn $method(&self, request: $req) -> impl Future<Output = Result<$rsp>> + Send;
+            $($(#[$doc])*
+            fn $method(&self, request: $req) -> impl Future<Output = Result<$rsp>> + Send;)+
 
             fn dispatch(
                 &self,
                 packet: &MessagePacket,
             ) -> impl Future<Output = Result<MessagePacket>> + Send {
                 async move {
-                    let request = $req::decode_request(packet)?;
-                    $req::encode_response(packet, self.$method(request).await)
+                    // Two methods with the same number fail to compile.
+                    #[deny(unreachable_patterns)]
+                    match packet.header.method_id {
+                        $($number => {
+                            let request = $req::decode_request(packet)?;
+                            $req::encode_response(packet, self.$method(request).await)
+                        })+
+                        _ => Err(ThreeFsError::unimplemented("RPC route")),
+                    }
                 }
             }
         }
     };
 }
 
-message! { GetRoutingInfo { known_version: RoutingInfoVersion } }
-message! {
-    /// An empty snapshot indicates that the caller already has this version.
-    RoutingInfo { version: RoutingInfoVersion, snapshot: Bytes }
-}
-service!(MgmtdService, Mgmtd, get_routing_info = 5, GetRoutingInfo -> RoutingInfo);
+mod ec_worker;
+mod gc_worker;
+mod meta;
+mod mgmtd;
+mod storage;
 
-message! { QueryChunk { chain: ChainId, chunk: ChunkId } }
-message! {
-    /// A replica may have staged a newer update than its committed version.
-    ChunkMetadata {
-        chain_version: ChainVersion,
-        committed: ChunkVer,
-        updated: ChunkVer,
-        size: u32,
-        crc32c: u32,
-    }
-}
-service!(StorageService, Storage, query_chunk = 12, QueryChunk -> ChunkMetadata);
-
-message! { Stat { inode: InodeId } }
-message! { InodeStat { size: u64, mode: u32, version: u64 } }
-service!(MetaService, Meta, stat = 2, Stat -> InodeStat);
-
-message! { EcEcho { message: Bytes } }
-message! { EcEchoResponse { message: Bytes } }
-service!(EcWorkerService, EcWorker, echo = 1, EcEcho -> EcEchoResponse);
-
-message! { GetDiskStatus { node: NodeId, disk_index: u32 } }
-message! { DiskStatus { capacity_bytes: u64, free_bytes: u64, local_head_chains: u32 } }
-service!(GcWorkerService, GcWorker, get_disk_status = 3, GetDiskStatus -> DiskStatus);
+pub use ec_worker::*;
+pub use gc_worker::*;
+pub use meta::*;
+pub use mgmtd::*;
+pub use storage::*;
 
 #[cfg(test)]
 mod tests;

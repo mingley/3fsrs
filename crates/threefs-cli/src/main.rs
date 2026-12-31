@@ -4,15 +4,22 @@
 //! and explicitly rejects unimplemented daemon or client operations with a
 //! non-zero exit code.
 
+mod blobkv;
 mod chunk;
+mod ec_worker;
+mod fs;
+mod fuse;
+mod gc_worker;
+mod kvcache;
 mod management;
+mod meta;
 mod storage;
 
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use threefs_core::{SubsystemInfo, ThreeFsError, UPSTREAM_BRANCH, UPSTREAM_COMMIT};
+use threefs_core::{SubsystemInfo, UPSTREAM_BRANCH, UPSTREAM_COMMIT};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -69,11 +76,22 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
             );
             0
         }
-        Some(cmd @ ("chunk" | "mgmtd" | "storage")) => {
+        Some(
+            cmd @ ("chunk" | "mgmtd" | "storage" | "meta" | "ec-worker" | "gc-worker" | "fuse"
+            | "fs" | "kvcache" | "blobkv"),
+        ) => {
+            let args = &args[1..];
             let result = match cmd {
-                "chunk" => chunk::run(&args[1..], stdout),
-                "mgmtd" => management::run(&args[1..], stdout),
-                _ => storage::run(&args[1..], stdout),
+                "chunk" => chunk::run(args, stdout),
+                "mgmtd" => management::run(args, stdout),
+                "storage" => storage::run(args, stdout),
+                "meta" => meta::run(args, stdout),
+                "ec-worker" => ec_worker::run(args, stdout),
+                "gc-worker" => gc_worker::run(args, stdout),
+                "fuse" => fuse::run(args, stdout),
+                "fs" => fs::run(args, stdout),
+                "kvcache" => kvcache::run(args, stdout),
+                _ => blobkv::run(args, stdout),
             };
             match result {
                 Ok(()) => 0,
@@ -106,19 +124,6 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
                 );
             }
             0
-        }
-        Some(cmd @ ("meta" | "ec-worker" | "gc-worker" | "fuse" | "fs" | "kvcache" | "blobkv")) => {
-            let err = match cmd {
-                "meta" => threefs_meta::MetaServer::start().unwrap_err(),
-                "ec-worker" => threefs_ec::EcWorker::start().unwrap_err(),
-                "gc-worker" => threefs_gc::GcWorker::start().unwrap_err(),
-                "fs" => threefs_client::FsClient::connect("local").unwrap_err(),
-                "kvcache" => threefs_client::KvCacheClient::connect("local").unwrap_err(),
-                "blobkv" => threefs_client::BlobKvClient::connect("local").unwrap_err(),
-                _ => ThreeFsError::unimplemented(format!("threefs {cmd}")),
-            };
-            let _ = writeln!(stderr, "error: {err}");
-            2
         }
         Some(unknown) => {
             let _ = writeln!(
@@ -184,26 +189,14 @@ mod tests {
         }
     }
 
+    // Each module tests its own command. These two need a subcommand.
     #[test]
-    fn unimplemented_commands_fail_explicitly() {
-        for cmd in [
-            "mgmtd",
-            "storage",
-            "meta",
-            "ec-worker",
-            "gc-worker",
-            "fuse",
-            "fs",
-            "kvcache",
-            "blobkv",
-        ] {
+    fn a_missing_subcommand_fails_explicitly() {
+        for cmd in ["mgmtd", "storage"] {
             let (code, out, err) = run(&[cmd]);
             assert_ne!(code, 0, "command {cmd} should fail");
             assert!(out.is_empty());
-            assert!(
-                err.contains("UNIMPLEMENTED"),
-                "command {cmd} stderr was: {err}"
-            );
+            assert!(err.contains("UNIMPLEMENTED"), "command {cmd}: {err}");
         }
     }
 
