@@ -1,34 +1,98 @@
-//! Three-phase chain garbage-collection worker (`gc_worker`) for `3fsrs`.
+//! Background reclamation on chunk chains.
 //!
-//! Planned Phase 7 responsibilities (referencing `src/gc_worker` in upstream `vnext`):
-//! - per-chain `LISTING` -> `MERGING` -> `EVICTING` scan state machine;
-//! - cross-replica access-timestamp merging so recently read blobs are retained;
-//! - per-table LRU/TTL eviction rules, reuse-age distributions, and top-K hotspots.
+//! - [`CacheCollector`]: evicts cached blobs by age, idle time and size, and
+//!   reports how a table is used.
+//! - [`FileCollector`]: removes file chunks whose inode no longer exists.
+//! - [`BlobCollector`]: compacts BlobKV chunks and forgets old deletions.
+//! - [`GcWorker`]: runs any of them periodically.
+//!
+//! Every removal is conditional on the version that was examined, and every
+//! pass can stop anywhere and start over. Several workers may cover the same
+//! chains. They only repeat each other's reads.
+//!
+//! Only keys of these three kinds are ever listed. The fragments of striped
+//! values belong to the erasure-coding worker.
 
-use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
+mod access;
+mod blobkv;
+mod cache;
+mod files;
+mod stats;
+mod worker;
 
-/// Per-chain GC cycle phase matching upstream `GcChainState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GcChainPhase {
-    /// Waiting for the next scheduled scan cycle.
-    Idle,
-    /// Phase 1: listing candidate blobs from the chain head target.
-    Listing,
-    /// Phase 2: merging access timestamps across all serving targets.
-    Merging,
-    /// Phase 3: evicting expired or LRU blobs according to table rules.
-    Evicting,
+pub use access::{AccessTimes, NotTracked, Read, Reads};
+pub use blobkv::{BlobCollector, BlobReport, BlobRules};
+pub use cache::{CacheCollector, CacheReport, CacheRules, Recency};
+pub use files::{FileCollector, FileReport, FileRules, Inodes};
+pub use stats::{Ages, HotRoot, TableStats};
+pub use worker::{GcWorker, Job, JobStatus, Summary};
+
+use std::fmt;
+use std::pin::Pin;
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use threefs_core::{ChainId, ImplementationState, Result, StatusCode, SubsystemInfo, ThreeFsError};
+
+/// Keys per page. The most that one storage listing returns.
+const PAGE: usize = threefs_storage::MAX_LIST_ROWS as usize;
+
+/// What went wrong in a pass that carried on with the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Failures {
+    pub count: usize,
+    /// The first one, and the chain where it happened.
+    pub first: Option<(ChainId, ThreeFsError)>,
 }
 
-/// Placeholder GC worker handle.
-#[derive(Debug)]
-pub struct GcWorker;
-
-impl GcWorker {
-    /// Starts a GC worker (explicitly unimplemented until Phase 7).
-    pub fn start() -> Result<Self> {
-        Err(ThreeFsError::unimplemented("threefs_gc::GcWorker::start"))
+impl Failures {
+    fn add(&mut self, chain: ChainId, error: ThreeFsError) {
+        self.count += 1;
+        self.first.get_or_insert((chain, error));
     }
+
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        if self.first.is_none() {
+            self.first = other.first;
+        }
+    }
+}
+
+impl fmt::Display for Failures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failures", self.count)?;
+        if let Some((chain, error)) = &self.first {
+            write!(f, ", first on chain {}: {error}", chain.get())?;
+        }
+        Ok(())
+    }
+}
+
+fn invalid(reason: &'static str) -> ThreeFsError {
+    ThreeFsError::new(StatusCode::InvalidArgument, reason)
+}
+
+/// Erased, so that callers' futures stay `Send` for every borrow lifetime.
+type Task<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Await every task, at most `limit` at a time. Outputs arrive in any order.
+async fn join_all<T: Send>(limit: usize, tasks: Vec<Task<'_, T>>) -> Vec<T> {
+    let mut done = Vec::with_capacity(tasks.len());
+    let mut waiting = tasks.into_iter();
+    let mut running: FuturesUnordered<_> = waiting.by_ref().take(limit.max(1)).collect();
+    while let Some(output) = running.next().await {
+        done.push(output);
+        running.extend(waiting.next());
+    }
+    done
+}
+
+fn check_chains(chains: &[ChainId], concurrency: usize) -> Result<()> {
+    let distinct: std::collections::BTreeSet<_> = chains.iter().collect();
+    if chains.is_empty() || distinct.len() != chains.len() || concurrency == 0 {
+        return Err(invalid("expected distinct chains and nonzero concurrency"));
+    }
+    Ok(())
 }
 
 /// Returns subsystem metadata for `threefs-gc`.
@@ -38,18 +102,6 @@ pub const fn subsystem_info() -> SubsystemInfo {
         crate_name: "threefs-gc",
         upstream_path: "src/gc_worker",
         target_phase: "Phase 7",
-        state: ImplementationState::BootstrapStub,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use threefs_core::StatusCode;
-
-    #[test]
-    fn start_is_explicitly_unimplemented() {
-        let err = GcWorker::start().unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
+        state: ImplementationState::Partial,
     }
 }
