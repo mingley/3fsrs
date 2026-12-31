@@ -267,3 +267,29 @@ async fn lanes_are_exclusive_and_reused_with_increasing_sequences() -> Result<()
     assert!(again.sequence > b.sequence);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_to_one_replica_goes_nowhere_else() -> Result<()> {
+    use StatusCode::{Unavailable, VersionMismatch};
+    let mut setup = Setup::new(3).await?;
+    let route = setup.routes.snapshot().await?.chains[&CHAIN].clone();
+    let mut request = read();
+    request.at.version = route.version;
+    for member in route.serving() {
+        setup.client.ask(member, &request, BUDGET).await?;
+        assert_eq!(setup.seen(), [(member.node.get(), 1)]);
+        for failure in [Unavailable, VersionMismatch] {
+            setup.fail([failure]);
+            let refused = setup.client.ask(member, &request, BUDGET).await;
+            assert_eq!(code(refused), Some(failure));
+            assert_eq!(setup.seen(), [(member.node.get(), 1)]);
+        }
+        setup.fail([]);
+    }
+    drop(setup.servers.remove(1));
+    let gone = route.serving().nth(1).expect("three members");
+    let refused = setup.client.ask(gone, &request, BUDGET).await;
+    assert_eq!(code(refused), Some(Unavailable));
+    assert!(setup.seen().is_empty());
+    Ok(())
+}
