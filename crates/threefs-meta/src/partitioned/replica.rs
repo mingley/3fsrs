@@ -240,7 +240,7 @@ struct Inner<A, N> {
     term: Mutex<Term>,
     leading: watch::Sender<Option<PartitionedKv>>,
     incarnation: u64,
-    failure: Mutex<Option<ThreeFsError>>,
+    failure: watch::Sender<Option<ThreeFsError>>,
 }
 
 /// One member of a replicated store. Dropping it is like a crash.
@@ -287,7 +287,7 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
             incarnation: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |time| time.as_nanos() as u64),
-            failure: Mutex::default(),
+            failure: watch::Sender::new(None),
             options,
         });
         let task = tokio::spawn(Arc::clone(&inner).run());
@@ -303,8 +303,8 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
 
     /// Set once this replica stopped for good, after an error on its disk.
     #[must_use]
-    pub fn failure(&self) -> Option<ThreeFsError> {
-        self.inner.failure.lock().expect("failure lock").clone()
+    pub fn failure(&self) -> watch::Receiver<Option<ThreeFsError>> {
+        self.inner.failure.subscribe()
     }
 
     /// Answer another replica. Only pass on requests from such.
@@ -480,14 +480,15 @@ impl<A, N> Inner<A, N> {
     }
 
     fn fail(&self, error: &ThreeFsError) {
-        self.failure
-            .lock()
-            .expect("failure lock")
-            .get_or_insert_with(|| error.clone());
+        self.failure.send_if_modified(|failure| {
+            let first = failure.is_none();
+            failure.get_or_insert_with(|| error.clone());
+            first
+        });
     }
 
     fn failed(&self) -> bool {
-        self.failure.lock().expect("failure lock").is_some()
+        self.failure.borrow().is_some()
     }
 }
 
@@ -561,6 +562,18 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
                 StatusCode::NotFound,
                 "this replica should have the metadata, but its directory is empty",
             ));
+            return None;
+        }
+        if end.1 > view.epoch {
+            // The view may just be older than the log. If not, the arbiter
+            // forgot epochs, and their numbers must not be used again.
+            let view = self.arbiter.view().await.ok()?;
+            if end.1 > view.epoch {
+                self.fail(&ThreeFsError::new(
+                    StatusCode::VersionMismatch,
+                    "the recorded metadata view is older than this copy",
+                ));
+            }
             return None;
         }
         let mut members = view.members;

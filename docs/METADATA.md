@@ -68,9 +68,13 @@ quarter of each other.
 
 The default lease is 1.5 s, so a failover takes about 2 to 3 s.
 
-`Arbiter` has only an in-process implementation so far. Until the cluster
-manager provides one, a real deployment cannot use replicas, and `threefs meta`
-runs a single copy.
+The [replicated managers](MANAGEMENT.md) keep the view of a cluster's metadata
+servers. `threefs meta format` records the first primary, once, and `threefs meta
+run` starts each server. A change of the view takes a majority of the managers.
+Without one, the current primary goes on, but nobody can take over from it, and
+it cannot drop a failed backup. If the managers are set up anew, their record
+starts at epoch 1 again. Copies from before then refuse to start, because reused
+epochs could make different histories look the same.
 
 ## Tests
 
@@ -83,6 +87,8 @@ runs a single copy.
 | The same across failovers | Three replicas and six clients that also use replaced primaries. Random crashes, one-way partitions, lost and late messages, late or unanswered view changes, and torn log writes. At the end all copies must be equal. In 144 more fault schedules none of these checks failed |
 | An isolated primary stops in time | It fails reads before another replica serves |
 | A lost disk is noticed | A backup that returns empty never becomes primary |
+| A forgotten view is noticed | Copies refuse a record that is older than their own log |
+| Servers with real managers | Three servers over TCP replace a stopped primary, take it back as a backup, and record every change of the view |
 | Damage is detected | Corruption before the last batch must fail the open |
 | POSIX behaviour | Path and link resolution, permissions, sticky and set-ID bits, immutable files, rename rules, open-unlinked files, listings in pages |
 | Several servers on one store | Random directory moves never make a cycle or lose a directory. Exclusive creation has one winner |
@@ -211,15 +217,16 @@ many real drives. A slower sync favours neither variant at low concurrency.
 
 ## Limits
 
-- Replicas need an `Arbiter`, and only one for tests exists. The command runs one
-  copy, without failover.
+- All servers have run on one machine only. Nothing here is tested across hosts.
+- The set of servers is fixed when they start. Changing it means restarting each
+  of them with the new list.
+- A server takes at most 4096 connections. More clients than that could also keep
+  the other servers from reaching it.
 - One primary serves all metadata. More servers add safety, not speed.
 - All metadata has to fit in memory. A file with a short name takes
   about 550 bytes, so 64 GiB hold roughly 120 million files.
-- `threefs meta run` places new files by the cluster's current chain table and
-  keeps the last known one while no manager answers. The managers remember only
-  the newest version of a table. Until they keep all of them, changing a table
-  makes the chunks of older files unreachable for clients that start later.
+- `threefs meta run` places new files by the cluster's current chain table. It
+  keeps the last known one while no manager answers.
 - The commands have no storage client yet. Removed files keep their data,
   and lengths that must come from storage fail with `Unavailable`. The library
   takes any `FileStorage`.

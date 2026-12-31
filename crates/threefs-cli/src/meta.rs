@@ -1,6 +1,6 @@
 //! Metadata server command.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -12,15 +12,17 @@ use threefs_core::{
     ChainTableId, ChainTableVersion, NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError,
 };
 use threefs_meta::{
-    ChainTables, FixedChains, LogOptions, MetaServer, MetaStore, NoStorage, PartitionedKv,
-    StoreOptions, SystemClock,
+    Arbiter, ChainTables, FixedChains, LogOptions, MetaServer, MetaStore, NoStorage, PartitionedKv,
+    Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View,
 };
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
-use threefs_proto::services::{DEFAULT_CHUNK, Layout};
+use threefs_proto::services::{DEFAULT_CHUNK, GroupMember, GroupView, Layout};
 use tokio::runtime::Builder;
 
 const USAGE: &str = "\
-Usage: threefs meta run DIR ADDR MANAGERS TABLE [STRIPE [CHUNK]]
+Usage: threefs meta format MANAGERS ID=ADDR
+       threefs meta run ID DIR SERVERS MANAGERS TABLE [STRIPE [CHUNK]]
+       threefs meta show MANAGERS
        threefs meta serve DIR ADDR CHAINS [STRIPE [CHUNK]]
 
 Serve file system metadata from DIR on ADDR, such as 127.0.0.1:7000. New files
@@ -28,9 +30,19 @@ use up to STRIPE chains of a chain table, and chunks of CHUNK bytes. An existing
 DIR keeps its default table, stripe and chunk size. One process serves a DIR,
 and holds all of its metadata in memory.
 
-Run follows the chain tables of a cluster. MANAGERS is a comma-separated list of
-manager addresses. TABLE must exist before the first start. Serve is for local
-development and assumes a table 1 of CHAINS chains that never changes.
+Run is one of several servers that hold the same metadata. SERVERS lists all of
+them as ID=ADDR, separated by commas, the same for each. A change counts once
+every active copy has it on disk. With two or more servers it needs two copies.
+If the primary fails, another one takes over within seconds. Clients have to try
+the servers in turn, as only the primary answers them.
+
+MANAGERS is a comma-separated list of manager addresses. They record who is
+primary. Format makes that record, once in the life of a cluster, and names the
+server that starts first. Its TABLE must exist by then. Show prints the primary
+and the active copies.
+
+Serve is a single copy for local development, and assumes a table 1 of CHAINS
+chains that never changes.
 
 The service trusts the user in each request and has no encryption. Only expose
 ADDR to trusted clients.
@@ -44,6 +56,10 @@ const PARTITIONS: usize = 256;
 const MAINTENANCE: Duration = Duration::from_secs(10);
 const REFRESH: Duration = Duration::from_secs(2);
 const BUDGET: Duration = Duration::from_secs(30);
+/// The managers can keep views for several groups. This is the only one.
+const GROUP: u64 = 1;
+/// Limits one call about the view. The replica repeats it as needed.
+const VIEW_BUDGET: Duration = Duration::from_secs(5);
 
 fn invalid(message: &str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
@@ -79,9 +95,7 @@ impl RoutedChains {
 
     /// Returns with the first routing, and then follows it in the background
     /// for as long as the runtime runs.
-    async fn follow(managers: &str) -> Result<Self> {
-        let managers = managers.split(',').map(str::to_owned).collect();
-        let client = ManagerClient::discover(NodeId(0), managers, BUDGET).await?;
+    async fn follow(client: Arc<ManagerClient>) -> Result<Self> {
         let chains = Self::default();
         let mut version = RoutingInfoVersion(0);
         if let Some(routing) = client.routing(version, BUDGET).await? {
@@ -115,43 +129,156 @@ impl RoutedChains {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum Source<'a> {
-    Fixed(u32),
-    Managers(&'a str, ChainTableId),
+async fn connect(managers: &str) -> Result<Arc<ManagerClient>> {
+    let managers = managers.split(',').map(str::to_owned).collect();
+    let client = ManagerClient::discover(NodeId(0), managers, BUDGET).await?;
+    Ok(Arc::new(client))
 }
 
+/// The view of the metadata servers, as the managers keep it.
+struct ManagedView {
+    client: Arc<ManagerClient>,
+    servers: HashMap<NodeId, SocketAddr>,
+}
+
+fn no_view() -> ThreeFsError {
+    ThreeFsError::new(
+        StatusCode::NotFound,
+        "the managers have no record of a metadata primary, see threefs meta format",
+    )
+}
+
+impl Arbiter for ManagedView {
+    async fn view(&self) -> Result<View> {
+        let view = self.client.group(GROUP, VIEW_BUDGET).await?;
+        let view = view.ok_or_else(no_view)?;
+        Ok(View {
+            epoch: view.epoch,
+            primary: view.primary,
+            members: view.members.into_iter().map(|m| m.node).collect(),
+        })
+    }
+
+    async fn replace(&self, next: View) -> Result<bool> {
+        let members = next.members.into_iter().map(|node| {
+            let addr = self.servers.get(&node).ok_or_else(|| {
+                invalid(&format!("SERVERS does not list active server {}", node.0))
+            })?;
+            let addr = addr.to_string();
+            Ok(GroupMember { node, addr })
+        });
+        let view = GroupView {
+            epoch: next.epoch,
+            primary: next.primary,
+            members: members.collect::<Result<_>>()?,
+        };
+        self.client.replace_group(GROUP, view, VIEW_BUDGET).await
+    }
+}
+
+/// Parse `ID=ADDR`.
+fn server(value: &str) -> Result<(NodeId, SocketAddr)> {
+    let (id, addr) = value
+        .split_once('=')
+        .ok_or_else(|| invalid("expected a metadata server as ID=ADDR"))?;
+    match number(id, "ID")? {
+        0 => Err(invalid("ID must not be zero")),
+        id => Ok((NodeId(id), number(addr, "ADDR")?)),
+    }
+}
+
+async fn format(managers: &str, first: &str, out: &mut impl Write) -> Result<()> {
+    let (node, addr) = server(first)?;
+    let view = GroupView {
+        epoch: 1,
+        primary: node,
+        members: vec![GroupMember {
+            node,
+            addr: addr.to_string(),
+        }],
+    };
+    let client = connect(managers).await?;
+    if !client.replace_group(GROUP, view, BUDGET).await? {
+        return Err(ThreeFsError::new(
+            StatusCode::AlreadyExists,
+            "the managers already have a record of the metadata servers",
+        ));
+    }
+    writeln!(out, "metadata server {} starts as primary", node.0)?;
+    Ok(())
+}
+
+async fn show(managers: &str, out: &mut impl Write) -> Result<()> {
+    let client = connect(managers).await?;
+    let view = client.group(GROUP, BUDGET).await?.ok_or_else(no_view)?;
+    writeln!(out, "epoch={}", view.epoch)?;
+    for member in view.members {
+        let role = if member.node == view.primary {
+            "primary"
+        } else {
+            "backup"
+        };
+        writeln!(out, "{}={} {role}", member.node.0, member.addr)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Source<'a> {
+    Fixed(SocketAddr, u32),
+    Cluster {
+        node: NodeId,
+        servers: HashMap<NodeId, SocketAddr>,
+        managers: &'a str,
+        table: ChainTableId,
+    },
+}
+
+#[derive(Debug)]
 struct Serve<'a> {
     dir: &'a str,
-    addr: SocketAddr,
     source: Source<'a>,
     stripe: Option<u32>,
     chunk: u32,
 }
 
+fn cluster<'a>(node: &str, servers: &str, managers: &'a str, table: &str) -> Result<Source<'a>> {
+    let node = NodeId(number(node, "ID")?);
+    let list: Vec<_> = servers.split(',').map(server).collect::<Result<_>>()?;
+    let count = list.len();
+    let servers: HashMap<_, _> = list.into_iter().collect();
+    if servers.len() != count || !servers.contains_key(&node) {
+        return Err(invalid("SERVERS must list ID, and every server only once"));
+    }
+    if managers.split(',').any(str::is_empty) {
+        return Err(invalid(USAGE));
+    }
+    Ok(Source::Cluster {
+        node,
+        servers,
+        managers,
+        table: ChainTableId(number(table, "TABLE")?),
+    })
+}
+
 fn parse(args: &[String]) -> Result<Serve<'_>> {
-    let (dir, addr, source, rest) = match args {
+    let (dir, source, rest) = match args {
         [op, dir, addr, chains, rest @ ..] if op == "serve" => {
-            (dir, addr, Source::Fixed(number(chains, "CHAINS")?), rest)
+            let source = Source::Fixed(number(addr, "ADDR")?, number(chains, "CHAINS")?);
+            (dir, source, rest)
         }
-        [op, dir, addr, managers, table, rest @ ..] if op == "run" => {
-            let table = ChainTableId(number(table, "TABLE")?);
-            (dir, addr, Source::Managers(managers, table), rest)
+        [op, node, dir, servers, managers, table, rest @ ..] if op == "run" => {
+            (dir, cluster(node, servers, managers, table)?, rest)
         }
         _ => return Err(invalid(USAGE)),
     };
-    let unusable = match source {
-        Source::Fixed(chains) => chains == 0,
-        Source::Managers(managers, _) => managers.split(',').any(str::is_empty),
-    };
-    if dir.is_empty() || unusable || rest.len() > 2 {
+    if dir.is_empty() || matches!(source, Source::Fixed(_, 0)) || rest.len() > 2 {
         return Err(invalid(USAGE));
     }
     let stripe = rest.first().map(|value| number(value, "STRIPE"));
     let chunk = rest.get(1).map(|value| number(value, "CHUNK"));
     let serve = Serve {
         dir,
-        addr: number(addr, "ADDR")?,
         source,
         stripe: stripe.transpose()?,
         chunk: chunk.transpose()?.unwrap_or(DEFAULT_CHUNK),
@@ -170,35 +297,53 @@ impl Serve<'_> {
 }
 
 async fn start(serve: Serve<'_>) -> Result<MetaServer> {
-    match serve.source {
-        Source::Fixed(chains) => {
-            let layout = serve.layout(TABLE, chains)?;
+    let options = StoreOptions::default();
+    match &serve.source {
+        Source::Fixed(addr, chains) => {
+            let layout = serve.layout(TABLE, *chains)?;
             let chains = FixedChains {
                 table: TABLE,
                 version: ChainTableVersion(1),
-                chains,
+                chains: *chains,
             };
-            open(&serve, chains, layout).await
+            let kv = PartitionedKv::open(Path::new(serve.dir), PARTITIONS, LogOptions::default())?;
+            let store = MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options);
+            MetaServer::start(*addr, store.await?, MAINTENANCE).await
         }
-        Source::Managers(managers, table) => {
-            let chains = RoutedChains::follow(managers).await?;
-            let Some((_, count @ 1..)) = chains.table(table) else {
+        Source::Cluster {
+            node,
+            servers,
+            managers,
+            table,
+        } => {
+            let client = connect(managers).await?;
+            let chains = RoutedChains::follow(Arc::clone(&client)).await?;
+            let Some((_, count @ 1..)) = chains.table(*table) else {
                 return Err(ThreeFsError::new(
                     StatusCode::NotFound,
                     format!("the cluster has no chains in table {}", table.0),
                 ));
             };
-            let layout = serve.layout(table, count)?;
-            open(&serve, chains, layout).await
+            let layout = serve.layout(*table, count)?;
+            let mut nodes: Vec<_> = servers.keys().copied().collect();
+            nodes.sort_unstable();
+            // Refuses the directory of a server that belongs elsewhere.
+            let replica = ReplicaOptions::new(*node, nodes, client.cluster());
+            let view = ManagedView {
+                client,
+                servers: servers.clone(),
+            };
+            view.view().await?;
+            let peers = TcpPeers::new(*node, servers.clone());
+            let replica = Replica::start(Path::new(serve.dir), view, peers, replica).await?;
+            let open = move |kv| {
+                let (chains, layout) = (chains.clone(), layout.clone());
+                let options = options.clone();
+                MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options)
+            };
+            MetaServer::start_replica(servers[node], replica, open, MAINTENANCE).await
         }
     }
-}
-
-async fn open(serve: &Serve<'_>, chains: impl ChainTables, layout: Layout) -> Result<MetaServer> {
-    let kv = PartitionedKv::open(Path::new(serve.dir), PARTITIONS, LogOptions::default())?;
-    let options = StoreOptions::default();
-    let store = MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options).await?;
-    MetaServer::start(serve.addr, store, MAINTENANCE).await
 }
 
 pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
@@ -206,16 +351,27 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
         writeln!(out, "{USAGE}")?;
         return Ok(());
     }
+    let runtime = || Builder::new_multi_thread().enable_all().build();
+    match args {
+        [op, managers, first] if op == "format" => {
+            server(first)?;
+            return runtime()?.block_on(format(managers, first, out));
+        }
+        [op, managers] if op == "show" => return runtime()?.block_on(show(managers, out)),
+        _ => {}
+    }
     let serve = parse(args)?;
-    let runtime = Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(async {
+    runtime()?.block_on(async {
         let server = start(serve).await?;
         writeln!(out, "serving metadata on {}", server.local_addr())?;
         out.flush()?;
         // Committed changes are durable, so a signal can end this at any time.
         let mut known = None;
         loop {
-            tokio::time::sleep(MAINTENANCE).await;
+            tokio::select! {
+                () = tokio::time::sleep(MAINTENANCE) => {}
+                error = server.failed() => return Err(error),
+            }
             let error = match server.take_report() {
                 Some(Ok(done)) => done.error,
                 Some(Err(error)) => Some(error),
@@ -234,13 +390,15 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use threefs_core::{ChainId, TargetId};
+    use threefs_core::{ChainId, ClientId, Gid, TargetId, Uid};
+    use threefs_meta::ReplicaNetwork;
     use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
     use threefs_mgmtd::{
-        Command, ManagerServer, Replica, ReplicaConfig, ServerOptions, SteadyClock,
-        initial_snapshot,
+        Command, ManagerServer, ReplicaConfig, ServerOptions, SteadyClock, initial_snapshot,
     };
-    use threefs_proto::services::{RegisterNode, RegisterTarget};
+    use threefs_proto::services::{
+        Caller, MakeDirectory, PathAt, RegisterNode, RegisterTarget, RpcRequest,
+    };
 
     use super::*;
 
@@ -259,11 +417,18 @@ mod tests {
             "serve dir 127.0.0.1:0 4 0",
             "serve dir 127.0.0.1:0 4 1 99999999",
             "serve dir 127.0.0.1:0 4 1 4096 more",
-            "run dir 127.0.0.1:0 127.0.0.1:1",
-            "run dir 127.0.0.1:0 127.0.0.1:1 table",
-            "run dir 127.0.0.1:0 127.0.0.1:1, 1",
-            "run dir 127.0.0.1:0 127.0.0.1:1 1 0",
-            "run dir 127.0.0.1:0 127.0.0.1:1 1 1 4096 more",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 table",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9, 1",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 0",
+            "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 1 4096 more",
+            "run 2 dir 1=127.0.0.1:1 127.0.0.1:9 1",
+            "run 0 dir 0=127.0.0.1:1 127.0.0.1:9 1",
+            "run 1 dir 1=127.0.0.1:1,1=127.0.0.1:2 127.0.0.1:9 1",
+            "run 1 dir 127.0.0.1:1 127.0.0.1:9 1",
+            "format 127.0.0.1:9",
+            "format 127.0.0.1:9 127.0.0.1:1",
+            "show",
         ] {
             let error = run(&args(line), &mut Vec::new()).unwrap_err();
             assert_eq!(error.code(), StatusCode::InvalidArgument, "{line}");
@@ -271,9 +436,16 @@ mod tests {
         let line = args("serve dir 127.0.0.1:0 40");
         let layout = parse(&line).unwrap().layout(TABLE, 40).unwrap();
         assert_eq!((layout.stripe_size, layout.chunk_size), (16, DEFAULT_CHUNK));
-        let line = args("run dir 127.0.0.1:0 a:1,b:2 7 3 4096");
+        let line = args("run 2 dir 1=127.0.0.1:1,2=127.0.0.1:2 a:1,b:2 7 3 4096");
         let serve = parse(&line).unwrap();
-        assert_eq!(serve.source, Source::Managers("a:1,b:2", ChainTableId(7)));
+        let address = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let expected = Source::Cluster {
+            node: NodeId(2),
+            servers: [(NodeId(1), address(1)), (NodeId(2), address(2))].into(),
+            managers: "a:1,b:2",
+            table: ChainTableId(7),
+        };
+        assert_eq!(serve.source, expected);
         assert_eq!((serve.stripe, serve.chunk), (Some(3), 4096));
         let mut out = Vec::new();
         run(&args("--help"), &mut out).unwrap();
@@ -303,23 +475,67 @@ mod tests {
         let state = initial_snapshot([(node, member)].into()).unwrap();
         FileDisk::format(dir, Identity { cluster, node }, state).unwrap();
         let clock = SteadyClock::default();
-        let replica = Replica::open(dir, ReplicaConfig::default(), clock).unwrap();
+        let replica = threefs_mgmtd::Replica::open(dir, ReplicaConfig::default(), clock).unwrap();
         let server = ManagerServer::start(replica, addr, ServerOptions::default())
             .await
             .unwrap();
         (server, addr.to_string())
     }
 
+    /// Create a directory on whichever server is primary, and return that.
+    async fn mkdir(peers: &TcpPeers, servers: u32, number: u32) -> u32 {
+        let caller = Caller {
+            uid: Uid(0),
+            gid: Gid(0),
+            groups: vec![],
+            client: ClientId(1),
+            request: number.into(),
+        };
+        let request = MakeDirectory {
+            caller,
+            path: PathAt::root(format!("/{number}")),
+            mode: 0o755,
+            recursive: false,
+            layout: None,
+        };
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        while tokio::time::Instant::now() < deadline {
+            for node in 1..=servers {
+                let packet = request.encode_request(1).unwrap();
+                let call = peers.call(NodeId(node), packet);
+                if let Ok(Ok(reply)) = tokio::time::timeout(BUDGET / 6, call).await
+                    && MakeDirectory::decode_response(1, &reply).is_ok()
+                {
+                    return node;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no server made directory {number}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn new_files_follow_the_chain_table_of_the_cluster() {
+    async fn servers_replace_a_lost_primary_and_follow_the_chain_table() {
         let dir = std::env::temp_dir().join(format!("3fsrs-cli-routed-{}", std::process::id()));
         let (server, addr) = manager(&dir.join("manager")).await;
-        let client = ManagerClient::discover(NodeId(0), vec![addr.clone()], BUDGET);
-        let client = client.await.unwrap();
-        let line = args(&format!("run {} 127.0.0.1:0 {addr} 3", dir.display()));
-        let serve = || parse(&line).unwrap();
-        let error = start(serve()).await.err().unwrap();
-        assert_eq!(error.code(), StatusCode::NotFound);
+        let client = connect(&addr).await.unwrap();
+        // Hold all ports at once, so that they differ.
+        let held: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<_> = held.iter().map(|l| l.local_addr().unwrap()).collect();
+        drop(held);
+        let servers: Vec<_> = (1..=3)
+            .map(|id| format!("{id}={}", ports[id - 1]))
+            .collect();
+        let list = servers.join(",");
+        let lines: Vec<_> = (1..=3)
+            .map(|id| {
+                let dir = dir.join(id.to_string());
+                args(&format!("run {id} {} {list} {addr} 3", dir.display()))
+            })
+            .collect();
+        let launch = async |id: u32| start(parse(&lines[id as usize - 1]).unwrap()).await;
 
         let table = ChainTableId(3);
         let join = RegisterNode {
@@ -336,6 +552,9 @@ mod tests {
                 .to_vec(),
         };
         client.call(&join, BUDGET).await.unwrap();
+        // Neither the table nor the record of the primary exists yet.
+        let error = launch(1).await.err().unwrap();
+        assert_eq!(error.code(), StatusCode::NotFound);
         let grow = async |chains: u32| {
             let chain = Command::SetChain {
                 id: ChainId(chains),
@@ -347,9 +566,58 @@ mod tests {
             client.apply(&change, BUDGET).await.unwrap();
         };
         grow(1).await;
-        let chains = RoutedChains::follow(&addr).await.unwrap();
+        let error = launch(1).await.err().unwrap();
+        assert_eq!(error.code(), StatusCode::NotFound);
+        let mut out = Vec::new();
+        assert!(show(&addr, &mut out).await.is_err());
+        format(&addr, &servers[0], &mut out).await.unwrap();
+        let error = format(&addr, &servers[1], &mut out).await.unwrap_err();
+        assert_eq!(error.code(), StatusCode::AlreadyExists);
+
+        let chains = RoutedChains::follow(Arc::clone(&client)).await.unwrap();
         assert_eq!(chains.table(table), Some((ChainTableVersion(1), 1)));
-        let metadata = start(serve()).await.unwrap();
+        let mut running = HashMap::new();
+        for id in 1..=3 {
+            running.insert(id, launch(id).await.unwrap());
+        }
+        let addresses = (1..=3).map(NodeId).zip(ports.iter().copied()).collect();
+        let peers = TcpPeers::new(NodeId(9), addresses);
+        assert_eq!(mkdir(&peers, 3, 1).await, 1);
+        let complete = async || {
+            let wait = async {
+                loop {
+                    let view = client.group(GROUP, BUDGET).await.unwrap().unwrap();
+                    if view.members.len() == 3 {
+                        return view;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(BUDGET, wait).await.unwrap()
+        };
+        complete().await;
+        drop(running.remove(&1));
+        let second = mkdir(&peers, 3, 2).await;
+        assert_ne!(second, 1);
+        // The old one comes back as a backup, on the same address.
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(server) = launch(1).await {
+                running.insert(1, server);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let view = complete().await;
+        assert_ne!(view.primary, NodeId(1));
+        assert!(view.members.iter().all(|m| {
+            let addr = ports[m.node.0 as usize - 1];
+            m.addr == addr.to_string()
+        }));
+        let mut out = Vec::new();
+        show(&addr, &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches("backup").count(), 2, "{out}");
 
         grow(2).await;
         let changed = async {
@@ -362,7 +630,8 @@ mod tests {
         drop(server);
         tokio::time::sleep(REFRESH + REFRESH / 2).await;
         assert_eq!(chains.table(table), Some((ChainTableVersion(2), 2)));
-        drop(metadata);
+        drop(running);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

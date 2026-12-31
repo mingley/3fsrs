@@ -263,7 +263,7 @@ impl<A, N> Replica<A, N> {
         };
         format!(
             "epoch {epoch}, ended {ended}, {role}, {:?}",
-            self.inner.failure.lock().unwrap()
+            self.inner.failure.borrow()
         )
     }
 
@@ -375,6 +375,31 @@ async fn a_backup_with_an_empty_disk_does_not_count() {
     );
     group.start(primary).await;
     assert_eq!(group.settle().await.len(), 1);
+}
+
+/// The managers were set up anew, but the copies come from before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forgotten_view_stops_the_copies() {
+    let group = Group::new(2, 4, 1 << 30);
+    for node in group.nodes.clone() {
+        group.start(node).await;
+    }
+    group.settle().await;
+    let (_, kv) = group.primary().await;
+    put(&kv, b"key", b"1").await.unwrap();
+    drop(kv);
+    for node in group.nodes.clone() {
+        group.crash(node);
+    }
+    *group.register.0.lock().unwrap() = View {
+        epoch: 1,
+        primary: NodeId(1),
+        members: vec![NodeId(1)],
+    };
+    group.start(NodeId(1)).await;
+    let mut failure = group.members.lock().unwrap()[&NodeId(1)].failure();
+    let error = failure.wait_for(Option::is_some).await.unwrap().clone();
+    assert_eq!(error.unwrap().code(), StatusCode::VersionMismatch);
 }
 
 /// Append to lists through whatever claims to be primary.

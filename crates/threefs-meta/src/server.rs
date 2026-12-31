@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{Result, StatusCode, ThreeFsError};
-use threefs_net::TcpServer;
+use threefs_net::{ServerLimits, TcpServer};
 use threefs_proto::services::MetaService;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -20,7 +20,14 @@ pub struct MetaServer {
     server: TcpServer,
     maintenance: JoinHandle<()>,
     last: Report,
+    failure: Option<watch::Receiver<Option<ThreeFsError>>>,
 }
+
+/// Clients keep a connection open while they do nothing.
+const LIMITS: ServerLimits = ServerLimits {
+    connections: 4096,
+    slots: 4 * 4096,
+};
 
 type Report = Arc<Mutex<Option<Result<Collected>>>>;
 
@@ -48,7 +55,7 @@ impl MetaServer {
         interval: Duration,
     ) -> Result<Self> {
         let service = store.clone();
-        let server = TcpServer::bind(addr, move |packet| {
+        let server = TcpServer::bind_with(addr, LIMITS, move |packet| {
             let service = service.clone();
             async move { service.dispatch(&packet).await }
         })
@@ -60,6 +67,7 @@ impl MetaServer {
             server,
             maintenance,
             last,
+            failure: None,
         })
     }
 
@@ -82,7 +90,8 @@ impl MetaServer {
     {
         let mut leading = replica.leading();
         let (current, serving) = watch::channel(None::<MetaStore<PartitionedKv, S>>);
-        let server = TcpServer::bind(addr, move |packet| {
+        let failure = Some(replica.failure());
+        let server = TcpServer::bind_with(addr, LIMITS, move |packet| {
             let internal = <Replica<A, N>>::METHODS.contains(&packet.header.method_id);
             let answer = internal.then(|| replica.handle(packet.clone()));
             let store = serving.borrow().clone();
@@ -134,12 +143,24 @@ impl MetaServer {
             server,
             maintenance,
             last,
+            failure,
         })
     }
 
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.server.local_addr()
+    }
+
+    /// Returns once a replica stopped for good, for instance after an error on
+    /// its disk. The process should then end.
+    pub async fn failed(&self) -> ThreeFsError {
+        if let Some(mut failure) = self.failure.clone()
+            && let Ok(error) = failure.wait_for(Option::is_some).await
+        {
+            return error.clone().expect("checked");
+        }
+        std::future::pending().await
     }
 
     /// Result of the latest background round, once per round.

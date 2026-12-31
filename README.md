@@ -13,7 +13,7 @@ serving member, durable retries, checksums and offline repair. The CLI
 also exposes a local chunk store and a routing service. Run
 `cargo test --locked -p threefs-storage` to exercise lost replies, directed
 partitions and replica restarts. The protocol is specific to this Rust
-project. The POSIX metadata server runs on one node. Distributed file I/O remains
+project. The POSIX metadata server can run as replicas with failover. Distributed file I/O remains
 unimplemented.
 Run `threefs status` for per-crate progress and see the
 [evidence log](docs/EVIDENCE.md) for test coverage.

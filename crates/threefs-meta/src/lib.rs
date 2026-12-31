@@ -3,7 +3,9 @@
 //! - [`TransactionalKv`] is the store that the service needs: ordered keys and
 //!   serializable transactions.
 //! - [`PartitionedKv`] implements it in this process, with an optional durable
-//!   log. It is not replicated, and all metadata has to fit in memory.
+//!   log. All metadata has to fit in memory.
+//! - [`Replica`] keeps copies of it on other servers, one of which takes over
+//!   after a failure.
 //! - [`MetaStore`] implements inodes, directory entries, file sessions and
 //!   garbage collection as transactions. It keeps no state of its own.
 //! - [`MetaServer`] serves a store over TCP.
