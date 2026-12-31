@@ -31,7 +31,7 @@ pub use networked::{NetworkStore, Servers};
 pub use placement::{MAX_WIDTH, Placement, Spread};
 pub use replicated::{ChainStore, Coordinators, Failed, InProcess, Replicas, ReplicatedStore};
 pub use stamp::{Stamp, WallClock, system_clock};
-pub use store::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Versioned};
+pub use store::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Surveyed, Versioned};
 pub use stripes::StripeLayouts;
 
 use threefs_core::{ImplementationState, SubsystemInfo};

@@ -4,7 +4,9 @@
 //!
 //! BINARY is a release build of `threefs`. This starts one manager and three
 //! storage servers from it, each a process of its own, with four chains over
-//! all three servers. It fills a table and then compares windows of the same
+//! all three servers. It fills a table, times a few passes, restarts the storage
+//! servers and times a pass again, because they then know nothing about the data
+//! any more. It is still in the page cache, though. After that it compares windows of the same
 //! client load, READS and WRITES per second, with and without `threefs
 //! gc-worker cache` running. The load is paced and each latency counts from
 //! the time at which the call was due, so a stall delays all calls behind it.
@@ -57,6 +59,7 @@ impl Site<'_> {
     fn call(&self, args: &[&str], input: &str) -> String {
         let start = Instant::now();
         loop {
+            let attempt = Instant::now();
             let mut child = Command::new(self.binary)
                 .args(args)
                 .stdin(Stdio::piped())
@@ -67,12 +70,20 @@ impl Site<'_> {
             let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
             let output = child.wait_with_output().unwrap();
             if output.status.success() {
+                if !input.is_empty() || args[0] != "gc-worker" {
+                    return String::from_utf8(output.stdout).unwrap();
+                }
+                eprint!("{:.2?} for the last attempt, ", attempt.elapsed());
                 return String::from_utf8(output.stdout).unwrap();
             }
             let late = start.elapsed() > Duration::from_secs(30);
             assert!(!late, "{args:?}: {output:?}");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn serve_owned(&self, args: &[String]) -> Process {
+        self.serve(&args.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     fn serve(&self, args: &[&str]) -> Process {
@@ -88,7 +99,8 @@ impl Site<'_> {
     }
 }
 
-fn start(site: &Site, slot_kib: &str) -> (String, Vec<Process>) {
+/// The address of the manager, its process, and the servers with their commands.
+fn start(site: &Site, slot_kib: &str) -> (String, Process, Vec<Vec<String>>, Vec<Process>) {
     let probes: Vec<_> = (0..=2 * SERVERS)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -101,7 +113,8 @@ fn start(site: &Site, slot_kib: &str) -> (String, Vec<Process>) {
         &["mgmtd", "format", &dir, "77", "1", &format!("1={managers}")],
         "",
     );
-    let mut servers = vec![site.serve(&["mgmtd", "run", &dir, &managers])];
+    let manager = site.serve(&["mgmtd", "run", &dir, &managers]);
+    let mut commands: Vec<Vec<String>> = Vec::new();
     for server in 1..=SERVERS {
         let targets: Vec<_> = (1..=CHAINS)
             .map(|chain| {
@@ -120,8 +133,9 @@ fn start(site: &Site, slot_kib: &str) -> (String, Vec<Process>) {
         args.extend(targets.iter().map(String::as_str));
         let at = server as usize * 2;
         args.extend(["--client", &addresses[at - 1], "--peer", &addresses[at]]);
-        servers.push(site.serve(&args));
+        commands.push(args.into_iter().map(str::to_owned).collect());
     }
+    let servers = commands.iter().map(|args| site.serve_owned(args)).collect();
     for chain in 1..=CHAINS {
         // Another server leads each chain.
         let targets: Vec<_> = (0..SERVERS)
@@ -135,7 +149,7 @@ fn start(site: &Site, slot_kib: &str) -> (String, Vec<Process>) {
     }
     let table = r#"{"SetTable":{"id":1,"chains":[1,2,3,4]}}"#;
     site.call(&["mgmtd", "send", &managers], table);
-    (managers, servers)
+    (managers, manager, commands, servers)
 }
 
 fn cache(cluster: &Cluster, table: &str) -> Result<Arc<Cache>> {
@@ -259,7 +273,7 @@ fn main() -> Result<()> {
         binary,
         dir: Path::new(dir),
     };
-    let (managers, _servers) = start(&site, slot_kib);
+    let (managers, _manager, commands, mut servers) = start(&site, slot_kib);
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let config = ClusterConfig::default();
@@ -311,6 +325,12 @@ fn main() -> Result<()> {
         for _ in 0..3 {
             gc("--max-age=100000000");
         }
+        servers.clear();
+        servers.extend(commands.iter().map(|args| site.serve_owned(args)));
+        // Until they serve all chains again.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        eprint!("after a restart: ");
+        gc("--max-age=100000000");
         println!("window,turn,kind,calls,p50_ms,p99_ms,max_ms");
         load.window("warmup", 0).await;
         for pair in 0..pairs {

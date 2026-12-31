@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use threefs_client::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Versioned, WallClock};
+use threefs_client::{
+    ChunkStore, Decision, Expect, FileStore, MemoryStore, Surveyed, Versioned, WallClock,
+};
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_proto::services::FilesystemStats;
 use threefs_storage::ReadRange;
@@ -226,6 +228,28 @@ impl ChunkStore for Flaky {
     ) -> Result<Vec<ChunkId>> {
         self.pause().await;
         self.0.memory.list(chain, prefix, after, limit).await
+    }
+
+    async fn survey(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+        len: u32,
+    ) -> Result<Vec<Surveyed>> {
+        self.pause().await;
+        let memory = &self.0.memory;
+        let mut rows = memory.survey(chain, prefix, after, limit, len).await?;
+        let damaged = self.0.damaged.lock().unwrap().clone();
+        for row in &mut rows {
+            // Storage does not notice.
+            if Some(&row.id) == damaged.as_ref() {
+                let len = row.unverified.as_ref().map_or(0, Bytes::len);
+                row.unverified = Some(vec![0x33; len].into());
+            }
+        }
+        Ok(rows)
     }
 }
 

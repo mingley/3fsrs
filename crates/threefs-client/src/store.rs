@@ -10,13 +10,23 @@ use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
 use threefs_proto::services::FilesystemStats;
-use threefs_storage::{MAX_BATCH_READS, MAX_VALUE, ReadRange, validate_read_batch};
+use threefs_storage::{MAX_BATCH_READS, MAX_PEEK, MAX_VALUE, ReadRange, validate_read_batch};
 
 /// Bytes read at one committed version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Versioned {
     pub version: ChunkVer,
     pub data: Bytes,
+}
+
+/// A key found by [`ChunkStore::survey`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Surveyed {
+    pub id: ChunkId,
+    pub version: ChunkVer,
+    /// The first bytes of the value, not checked for damage. `None` if only an
+    /// ordinary read can tell, for example because the value is in stripes.
+    pub unverified: Option<Bytes>,
 }
 
 /// The state a key must be in for an update to apply.
@@ -75,6 +85,17 @@ pub trait ChunkStore: Send + Sync {
         after: Option<ChunkId>,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<ChunkId>>> + Send;
+
+    /// [`Self::list`] with versions and the first `len` bytes of each value, at
+    /// most [`MAX_PEEK`]. Storage reads no more than that of a large value.
+    fn survey(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+        len: u32,
+    ) -> impl Future<Output = Result<Vec<Surveyed>>> + Send;
 }
 
 /// Unguarded updates for file data, where the last writer of a byte wins.
@@ -160,6 +181,17 @@ impl<S: ChunkStore> ChunkStore for Arc<S> {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<ChunkId>>> + Send {
         (**self).list(chain, prefix, after, limit)
+    }
+
+    fn survey(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+        len: u32,
+    ) -> impl Future<Output = Result<Vec<Surveyed>>> + Send {
+        (**self).survey(chain, prefix, after, limit, len)
     }
 }
 
@@ -394,6 +426,29 @@ impl ChunkStore for MemoryStore {
             .map(|((_, id), _)| id.clone())
             .collect())
     }
+
+    async fn survey(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+        len: u32,
+    ) -> Result<Vec<Surveyed>> {
+        check_peek(len)?;
+        let ids = self.list(chain, prefix, after, limit).await?;
+        let map = self.0.lock().unwrap();
+        let rows = ids.into_iter().filter_map(|id| {
+            let slot = map.get(&(chain, id.clone()))?;
+            let data = slot.data.as_ref()?;
+            Some(Surveyed {
+                id,
+                version: ChunkVer(slot.version),
+                unverified: Some(data.slice(..data.len().min(len as usize))),
+            })
+        });
+        Ok(rows.collect())
+    }
 }
 
 impl MemoryStore {
@@ -406,6 +461,16 @@ impl MemoryStore {
         slot.data = Some(data.into());
         Ok(())
     }
+}
+
+fn check_peek(len: u32) -> Result<()> {
+    if len > MAX_PEEK {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            "a survey cannot return that much of a value",
+        ));
+    }
+    Ok(())
 }
 
 fn check_end(end: usize) -> Result<()> {

@@ -342,51 +342,86 @@ fn a_damaged_blob_does_not_stop_the_rest() {
     });
 }
 
+type Use = (u64, u64);
+const IDLE: u64 = 40;
+
+/// What the clients did, and which removals that permits.
+#[derive(Default)]
+struct Record {
+    /// Start and end of each use since the blob was written.
+    uses: BTreeMap<u64, Vec<Use>>,
+    /// Passes that asked for the read times of a blob while it was idle for
+    /// long enough. Only they may remove it, even if it was used since.
+    may_remove: BTreeSet<(u64, u64)>,
+    ended: BTreeSet<u64>,
+}
+
+/// The read times as one pass sees them.
+struct Pass {
+    id: u64,
+    times: Times,
+    record: Arc<Mutex<Record>>,
+    clock: WallClock,
+}
+
+impl AccessTimes for Pass {
+    async fn reads(&self, chain: ChainId, blobs: &[Listed]) -> Result<Vec<Vec<Read>>> {
+        // Before the answer, which can then only know of more uses.
+        {
+            let now = (self.clock)();
+            let record = &mut *self.record.lock().unwrap();
+            for blob in blobs {
+                let i = std::str::from_utf8(&blob.key.key).unwrap().parse().unwrap();
+                let last = record.uses.get(&i).and_then(|uses| uses.last());
+                // The outcome of its write may be unknown.
+                if last.is_none_or(|(start, _)| now - start >= IDLE * SECOND) {
+                    record.may_remove.insert((self.id, i));
+                }
+            }
+        }
+        self.times.reads(chain, blobs).await
+    }
+}
+
 /// Readers, writers and two collectors race on a store that loses replies. No
 /// blob goes before its time, and afterwards the table fits its limit.
 #[test]
 fn racing_collectors_never_evict_early_or_leak() {
     static EVICTED: AtomicU64 = AtomicU64::new(0);
     const NAMES: u64 = 24;
-    const IDLE: u64 = 40;
-    type Use = (u64, u64);
-    /// Whether some collector could have seen the blob unused for long enough.
-    /// Uses that came between its decision and the removal do not save a blob.
-    fn may_be_gone(uses: &[Use], now: u64) -> bool {
-        let next = uses.iter().skip(1).map(|(_, end)| *end).chain([now]);
-        let mut gaps: Vec<_> = uses
-            .iter()
-            .zip(next)
-            .map(|((start, _), end)| end - start)
-            .collect();
-        gaps.reverse();
-        gaps.is_empty() || gaps.iter().take(3).any(|gap| *gap >= IDLE * SECOND)
-    }
     let race = |seed: u64| {
         run(async {
             let store = Flaky::seeded(seed, 60);
             let (time, clock) = manual_clock();
             let times = Times::new(clock());
-            let used: Arc<Mutex<BTreeMap<u64, Vec<Use>>>> = Arc::default();
+            let record: Arc<Mutex<Record>> = Arc::default();
             let mut tasks = tokio::task::JoinSet::new();
             for id in 0..2_u64 {
                 let rules = idle(IDLE);
                 let client = client(&store, u128::from(id) + 10, &clock);
                 let (times, clock) = (times.clone(), clock.clone());
+                let record = record.clone();
                 tasks.spawn(async move {
-                    for _ in 0..8 {
-                        let times = times.clone();
+                    // Enough passes to last as long as the clients below.
+                    for n in 0..24 {
                         let (client, clock) = (client.clone(), clock.clone());
+                        let times = Pass {
+                            id: n * 2 + id,
+                            times: times.clone(),
+                            record: record.clone(),
+                            clock: clock.clone(),
+                        };
                         let all = chains(CHAINS);
                         let it = CacheCollector::new(client, times, all, rules, 3, clock).unwrap();
                         let report = it.run().await;
+                        record.lock().unwrap().ended.insert(n * 2 + id);
                         EVICTED.fetch_add(report.expired, Ordering::Relaxed);
                     }
                 });
             }
             for id in 0..3_u64 {
                 let client = client(&store, u128::from(id) + 1, &clock);
-                let (times, used, time) = (times.clone(), used.clone(), time.clone());
+                let (times, record, time) = (times.clone(), record.clone(), time.clone());
                 tasks.spawn(async move {
                     let mut rng = Rng(seed << 8 | id);
                     for _ in 0..60 {
@@ -395,6 +430,7 @@ fn racing_collectors_never_evict_early_or_leak() {
                         let i = rng.below(NAMES / 3) * 3 + id;
                         let key = BlobKey::root(name(i));
                         let before = time.load(Ordering::Relaxed);
+                        let ended = record.lock().unwrap().ended.clone();
                         let Ok(found) = client.stat(std::slice::from_ref(&key)).await.remove(0)
                         else {
                             continue;
@@ -402,20 +438,28 @@ fn racing_collectors_never_evict_early_or_leak() {
                         let now = time.load(Ordering::Relaxed);
                         if found.is_some() {
                             times.read(REPLICAS[rng.below(3) as usize], &key.key, now);
-                            used.lock()
-                                .unwrap()
-                                .entry(i)
-                                .or_default()
-                                .push((before, now));
+                            let record = &mut *record.lock().unwrap();
+                            record.uses.entry(i).or_default().push((before, now));
+                            // It outlived these passes.
+                            let over = |&(pass, j): &(u64, u64)| j == i && ended.contains(&pass);
+                            record.may_remove.retain(|mark| !over(mark));
                             continue;
                         }
-                        let uses = used.lock().unwrap().remove(&i).unwrap_or_default();
-                        assert!(may_be_gone(&uses, now), "seed {seed} blob {i}: {uses:?}");
+                        {
+                            let record = &mut *record.lock().unwrap();
+                            let uses = record.uses.remove(&i).unwrap_or_default();
+                            let expected = record.may_remove.iter().any(|(_, j)| *j == i);
+                            assert!(
+                                uses.is_empty() || expected,
+                                "seed {seed} blob {i}: {uses:?}"
+                            );
+                            record.may_remove.retain(|(_, j)| *j != i);
+                        }
                         let len = [50, (1 << 20) + 5][rng.below(2) as usize];
                         let write = WriteBlob::new(key, pattern(len, i));
                         if client.write(&[write]).await[0].is_ok() {
                             let end = time.load(Ordering::Relaxed);
-                            used.lock().unwrap().insert(i, vec![(now, end)]);
+                            record.lock().unwrap().uses.insert(i, vec![(now, end)]);
                         }
                     }
                 });

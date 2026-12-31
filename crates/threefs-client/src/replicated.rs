@@ -15,12 +15,12 @@ use threefs_ec::{Chains, Change, Descriptor, EcStore, Row, RowState, Sealed, Sta
 use threefs_net::{TcpMesh, Transport};
 use threefs_proto::services::{ChainSpace, FilesystemStats};
 use threefs_storage::{
-    Chain, Content, EntryState, Guard, ListPage, ListQuery, LocalChain, MAX_LIST_ROWS, MAX_VALUE,
-    Mutation, ReadRange, RequestId, Versioned as Stored,
+    Chain, Content, EntryState, Guard, ListEntry, ListPage, ListQuery, LocalChain, MAX_LIST_ROWS,
+    MAX_VALUE, Mutation, ReadRange, RequestId, Versioned as Stored,
 };
 use tokio::time::Instant;
 
-use crate::store::{ChunkStore, Decision, Expect, FileStore, Task, Versioned, join_all};
+use crate::store::{ChunkStore, Decision, Expect, FileStore, Surveyed, Task, Versioned, join_all};
 use crate::stripes::StripeLayouts;
 
 /// Why an update has no result.
@@ -738,6 +738,7 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
         self.guarded(chain, id, expect, op).await
     }
 
+    // Only the IDs matter here, not whether the values are intact.
     async fn list(
         &self,
         chain: ChainId,
@@ -745,25 +746,56 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
         after: Option<ChunkId>,
         limit: usize,
     ) -> Result<Vec<ChunkId>> {
+        let rows = self.rows(chain, prefix, after, limit, 0).await?;
+        Ok(rows.into_iter().map(|entry| entry.id).collect())
+    }
+
+    async fn survey(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+        len: u32,
+    ) -> Result<Vec<Surveyed>> {
+        let rows = self.rows(chain, prefix, after, limit, len).await?;
+        let rows = rows.into_iter().map(|entry| Surveyed {
+            id: entry.id,
+            version: entry.version,
+            unverified: matches!(entry.state, EntryState::Live(_)).then_some(entry.unverified),
+        });
+        Ok(rows.collect())
+    }
+}
+
+impl<B: Coordinators> ChainStore<B> {
+    async fn rows(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+        after: Option<ChunkId>,
+        limit: usize,
+        peek: u32,
+    ) -> Result<Vec<ListEntry>> {
         let mut query = ListQuery {
             prefix: prefix.into(),
             after,
             limit: 0,
             tombstones: false,
             reverse: false,
-            peek: None,
+            peek: Some(peek),
         };
-        let mut ids = Vec::new();
-        while ids.len() < limit {
-            query.limit = (limit - ids.len()).min(usize::from(MAX_LIST_ROWS)) as u16;
+        let mut rows = Vec::new();
+        while rows.len() < limit {
+            query.limit = (limit - rows.len()).min(usize::from(MAX_LIST_ROWS)) as u16;
             let page = self.group().page(chain, &query).await?;
-            ids.extend(page.entries.into_iter().map(|entry| entry.id));
+            rows.extend(page.entries);
             if page.next.is_none() {
                 break;
             }
             query.after = page.next;
         }
-        Ok(ids)
+        Ok(rows)
     }
 }
 

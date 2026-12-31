@@ -72,8 +72,9 @@ recently used than it is, never less. The record survives changes of the chain
 and is lost in a restart.
 
 Only versioned reads count, which is how cached blobs are read, and only without
-the `BACKGROUND` flag. Looking up a blob or listing a table through an ordinary
-client counts as use, because both read the head of the blob. `threefs kvcache ls`,
+the `BACKGROUND` flag. Looking up a blob through an ordinary client
+counts as use, because it reads the head of the blob. Listing a table does not,
+except for blobs in stripes, whose heads take an ordinary read. `threefs kvcache ls`,
 `stat` and `collect` read in the background and do not count. The collector asks
 every serving replica with `list_accesses`, at the chain version of one routing
 snapshot. If the chain changed meanwhile, the page fails and the next pass
@@ -127,6 +128,33 @@ cores and one disk, and the blobs were in the page cache. Client delays count fr
 the moment a call was due.
 
 A pass over 100,000 blobs of 1000 bytes that removes nothing took 1.3 to 1.7 s.
+
+**Large blobs.** A listing used to load every value whole to find out whether it
+was live. Now a collector asks for a *survey*: storage returns the first bytes of
+each value and leaves the rest of a large one alone. Four passes over 8,000 blobs
+of 256 KiB, two before the change and two after, alternating:
+
+| Pass | Whole values | Survey |
+| --- | --- | --- |
+| First after a restart of the storage servers | 1.19 and 0.83 s | 0.21 and 0.09 s |
+| Later ones, median of three | 0.16 and 0.14 s | 0.24 and 0.13 s |
+
+Later passes gain nothing here, because a server remembers
+[block checksums](READ_DESIGN.md#parts-of-large-values) for about 120 GB of large
+values per replica. By design, replicas with more data than that forget and would
+load whole values on every pass. No replica that large was tried. Neither was one
+whose data had left the page cache, where a survey should save the most.
+
+- **What a survey does not check:** the checksum of the whole value. Metadata of
+  a blob has a checksum of its own, and whatever fails that is read again in the
+  ordinary, verified way. A removal still names the version, which comes from the
+  index and not from the value.
+- **Consequence:** a pass no longer reports damage in the data of a large blob or
+  chunk. Reads and scrubbing find it.
+
+With passes back to back, which is far more than any real schedule, the median
+delay of reads rose by 0.6 to 1.8 ms and that of writes by 4 to 7 ms, with either
+way of listing. Two runs cannot tell the two apart.
 
 Every removal is a durable write, so eviction takes longer than a scan. Evicting
 30,000 of 60,000 blobs of 1000 bytes, one run each, by removals at once per chain

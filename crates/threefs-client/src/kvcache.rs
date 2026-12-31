@@ -575,25 +575,41 @@ impl<S: ChunkStore> KvCacheClient<S> {
         after: Option<ChunkId>,
         limit: usize,
     ) -> Result<Page<Listed>> {
-        let ids = self
-            .page(chain, self.table.head_prefix(), after, limit)
+        if limit == 0 {
+            return Err(invalid("expected a nonzero page size"));
+        }
+        let prefix = self.table.head_prefix();
+        let rows = self
+            .store
+            .survey(chain, prefix, after, limit, HEAD_BYTES as u32)
             .await?;
-        let reads: Vec<_> = ids
-            .iter()
-            .map(|id| Fetch {
-                chain,
-                range: ReadRange {
-                    id: id.clone(),
-                    offset: 0,
-                    len: HEAD_BYTES as u32,
-                },
-            })
-            .collect();
-        let mut items = Vec::with_capacity(ids.len());
-        let mut failures = Vec::new();
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut found = Vec::with_capacity(rows.len());
+        let mut reads = Vec::new();
+        for row in rows {
+            let head = row.unverified.map(|data| Versioned {
+                version: row.version,
+                data,
+            });
+            // The metadata has its own checksum. If that does not hold, only a
+            // verified read, maybe of another replica, can say why.
+            let blob = head.and_then(|head| self.listed(chain, &row.id, Some(head)).ok());
+            if blob.is_none() {
+                reads.push(Fetch {
+                    chain,
+                    range: ReadRange {
+                        id: row.id.clone(),
+                        offset: 0,
+                        len: HEAD_BYTES as u32,
+                    },
+                });
+            }
+            found.push(blob);
+            ids.push(row.id);
+        }
         let answers = fetch(&self.store, self.config.concurrency, &reads).await;
         // One bad chunk fails every read that shared its call.
-        let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(ids.len());
+        let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(reads.len());
         for (read, answer) in reads.into_iter().zip(answers) {
             tasks.push(Box::pin(async move {
                 match answer {
@@ -602,9 +618,18 @@ impl<S: ChunkStore> KvCacheClient<S> {
                 }
             }));
         }
-        let answers = join_all(self.config.concurrency, tasks).await;
-        for (id, answer) in ids.iter().zip(answers) {
-            match answer.and_then(|answer| self.listed(chain, id, answer)) {
+        let mut answers = join_all(self.config.concurrency, tasks).await.into_iter();
+        let mut items = Vec::with_capacity(ids.len());
+        let mut failures = Vec::new();
+        for (id, blob) in ids.iter().zip(found) {
+            let blob = match blob {
+                Some(blob) => Ok(blob),
+                None => answers
+                    .next()
+                    .expect("one answer per read")
+                    .and_then(|answer| self.listed(chain, id, answer)),
+            };
+            match blob {
                 Ok(blob) => items.extend(blob),
                 Err(error) => failures.push((id.clone(), error)),
             }
