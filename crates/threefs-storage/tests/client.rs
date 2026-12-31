@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{
-    ChainId, ChainVersion, ChunkId, ChunkVer, NodeId, PublicTargetState, Result,
+    ChainId, ChainVersion, ChunkId, ChunkVer, FeatureFlags, NodeId, PublicTargetState, Result,
     RoutingInfoVersion, StatusCode, TargetId, ThreeFsError,
 };
 use threefs_net::TcpServer;
@@ -200,6 +200,25 @@ async fn mutations_keep_their_tag_and_follow_the_head() -> Result<()> {
     let absent = setup.client.call(setup.write(ChainId(9))?, BUDGET).await;
     assert_eq!(code(absent), Some(StatusCode::NotFound));
     assert!(setup.seen().is_empty());
+    Ok(())
+}
+
+/// Without a receipt, a repetition could apply twice or fail its own guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mutations_without_a_receipt_stop_once_their_outcome_is_unknown() -> Result<()> {
+    let setup = Setup::new(1).await?;
+    let mut write = setup.write(CHAIN)?;
+    write.flags = FeatureFlags::SKIP_DEDUPLICATION.bits();
+    for lost in [StatusCode::Unavailable, StatusCode::TimedOut] {
+        setup.fail([lost]);
+        let result = setup.client.call(write.clone(), BUDGET).await;
+        assert_eq!(code(result), Some(StatusCode::TimedOut));
+        assert_eq!(setup.script.seen.lock().unwrap().len(), 1);
+    }
+    // A refused chain version certainly had no effect.
+    setup.fail([StatusCode::VersionMismatch]);
+    setup.client.call(write, BUDGET).await?;
+    assert_eq!(setup.script.seen.lock().unwrap().len(), 2);
     Ok(())
 }
 

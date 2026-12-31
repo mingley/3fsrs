@@ -11,7 +11,7 @@ use threefs_ec::{
     RemoteChains, Report, State,
 };
 use threefs_mgmtd::Command;
-use threefs_storage::{Membership, Snapshot, format_target};
+use threefs_storage::{RouteSource, Snapshot, format_target};
 
 #[path = "../../threefs-storage/tests/cluster/mod.rs"]
 mod cluster;
@@ -24,7 +24,7 @@ struct Managed(Arc<Manager>);
 
 impl Directory for Managed {
     async fn snapshot(&self) -> Result<Arc<Snapshot>> {
-        Membership::snapshot(&*self.0).await
+        RouteSource::snapshot(&*self.0).await
     }
 }
 

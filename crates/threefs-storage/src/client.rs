@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{
-    ChannelId, ChannelSeqNum, ClientId, NodeId, Result, RoutingInfoVersion, StatusCode,
-    ThreeFsError,
+    ChannelId, ChannelSeqNum, ClientId, FeatureFlags, NodeId, Result, RoutingInfoVersion,
+    StatusCode, ThreeFsError,
 };
 use threefs_net::{Clock, TcpTransport, Transport};
 use threefs_proto::services::{
-    ChainEpoch, ExtendChunk, ReadChunks, RemoveChunk, RpcRequest, TruncateChunk, UpdateTag,
-    WriteChunk,
+    ChainEpoch, ExtendChunk, ListChunks, ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk,
+    RpcRequest, TruncateChunk, UpdateTag, WriteChunk,
 };
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -37,22 +37,44 @@ pub trait Routed: RpcRequest + Send + Sync {
     const MUTATES: bool;
 
     fn at(&mut self) -> &mut ChainEpoch;
+
+    /// Whether servers recognize a repetition of this mutation. Without a
+    /// receipt it is not repeated once it may have taken effect.
+    fn has_receipt(&self) -> bool;
 }
 
+/// Mutations carry feature flags, reads do not repeat any effect.
 macro_rules! routed {
-    ($mutates:literal: $($request:ident),+) => {$(
+    (mutations: $($request:ident),+) => {$(
         impl Routed for $request {
-            const MUTATES: bool = $mutates;
+            const MUTATES: bool = true;
 
             fn at(&mut self) -> &mut ChainEpoch {
                 &mut self.at
+            }
+
+            fn has_receipt(&self) -> bool {
+                self.flags & FeatureFlags::SKIP_DEDUPLICATION.bits() == 0
+            }
+        }
+    )+};
+    (reads: $($request:ident),+) => {$(
+        impl Routed for $request {
+            const MUTATES: bool = false;
+
+            fn at(&mut self) -> &mut ChainEpoch {
+                &mut self.at
+            }
+
+            fn has_receipt(&self) -> bool {
+                false
             }
         }
     )+};
 }
 
-routed!(true: WriteChunk, TruncateChunk, ExtendChunk, RemoveChunk);
-routed!(false: ReadChunks);
+routed!(mutations: WriteChunk, TruncateChunk, ExtendChunk, RemoveChunk, ReplaceChunk);
+routed!(reads: ReadChunks, ReadVersions, ListChunks);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClientConfig {
@@ -201,6 +223,10 @@ impl<S: RouteSource> StorageClient<S> {
     /// `TimedOut` from a mutation means that it may or may not take effect,
     /// even later. Call again with the same request to find out. Any other
     /// error means that it had no effect, unless an earlier call timed out.
+    ///
+    /// A mutation that skips deduplication returns `TimedOut` as soon as its
+    /// outcome is unknown. Give it a guard on the version it replaces, and
+    /// read the chunk to find out. A guard also stops a late duplicate.
     pub async fn call<R: Routed>(&self, mut request: R, budget: Duration) -> Result<R::Response> {
         let deadline = Instant::now() + budget;
         let turn = self.turn.fetch_add(1, Ordering::Relaxed);
@@ -230,7 +256,8 @@ impl<S: RouteSource> StorageClient<S> {
             damaged += usize::from(copy);
             let pause = self.pause(turn, failures);
             failures += 1;
-            if !(transient(&error) || copy) || Instant::now() + pause >= deadline {
+            let repeatable = !uncertain || request.has_receipt();
+            if !(transient(&error) || copy) || !repeatable || Instant::now() + pause >= deadline {
                 // A lost attempt could still arrive after this answer.
                 return Err(if uncertain {
                     ThreeFsError::new(
