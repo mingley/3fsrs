@@ -5,7 +5,7 @@
 //! that their own replication needs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -33,8 +33,9 @@ use crate::epoch::{Epoch, not_admitted, unavailable};
 use crate::health::Health;
 use crate::links::Links;
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
+use crate::reach::Reach;
 use crate::target::{Target, space};
-use crate::wire::Request;
+use crate::wire::{Reply, Request};
 use crate::{
     Content, EntryState, Guard, ListQuery, MAX_LIST_ROWS, Mutation, ReadRange, RequestId, value,
 };
@@ -70,13 +71,14 @@ pub struct StorageConfig {
     /// Client and peer address to announce, if they differ from the above.
     pub advertise: Option<(SocketAddr, SocketAddr)>,
     /// Clients and peers use separate slots. Other storage servers open up to
-    /// two connections each.
+    /// two connections each, and this one opens one to itself.
     pub client_limits: ServerLimits,
     pub peer_limits: ServerLimits,
     pub targets: Vec<TargetPath>,
     /// Limits each call to another storage server.
     pub peer_timeout: Duration,
-    /// A disk operation that takes longer means that the disk is lost.
+    /// A disk operation that takes longer means that the disk is lost. The
+    /// same limit applies to a target that does not answer its peers.
     pub disk_timeout: Duration,
     /// Send heartbeats and follow routing changes in the background. Without
     /// it the caller drives [`StorageServer::heartbeat`] and
@@ -104,6 +106,10 @@ struct Host {
     target: Mutex<Option<Arc<Target>>>,
     current: Mutex<Option<Arc<Epoch>>>,
     trouble: Mutex<Option<ThreeFsError>>,
+    reach: Reach,
+    /// A chain version that this target must not take part in, because it is
+    /// about to report that it left. Changed only with the routing locked.
+    left: Mutex<Option<(ChainId, ChainVersion)>>,
     /// Held while changing or advancing the chain version.
     transition: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -114,6 +120,8 @@ struct Node<M> {
     membership: Arc<M>,
     /// Announced client and peer address.
     addresses: OnceLock<(SocketAddr, SocketAddr)>,
+    /// Where this process finds its own peer port, whatever it announced.
+    own_peer: OnceLock<SocketAddr>,
     lease: Arc<Lease>,
     links: Arc<Links>,
     hosts: Vec<Arc<Host>>,
@@ -209,8 +217,9 @@ impl<M: Membership> Node<M> {
 
     fn install(&self, next: Arc<Snapshot>) {
         let members = next.chains.values().flat_map(|route| &route.members);
-        self.links
-            .update(members.map(|m| (m.node, m.peer)).collect());
+        let mut peers: BTreeMap<_, _> = members.map(|m| (m.node, m.peer)).collect();
+        peers.extend(self.own_peer.get().map(|&own| (self.config.node, own)));
+        self.links.update(peers);
         let mut routing = self.routing.lock().unwrap();
         for (chain, epoch) in self.active.read().unwrap().iter() {
             if next.chains.get(chain).map(|route| route.version) != Some(epoch.version()) {
@@ -288,6 +297,9 @@ impl<M: Membership> Node<M> {
                     || self.closing.load(Ordering::SeqCst)
                 {
                     return Err(unavailable("routing changed again"));
+                }
+                if *host.left.lock().unwrap() == Some((chain, epoch.version())) {
+                    return Err(unavailable("leaving this chain version"));
                 }
                 // Isolating a target takes the same lock.
                 if let Some(error) = epoch.core.target.health.failure() {
@@ -405,6 +417,91 @@ impl<M: Membership> Node<M> {
             }
         }
         result
+    }
+
+    /// Test whether a target answers its peers, and give it up after a while
+    /// if it does not. See `reach.rs`.
+    async fn check_replication(&self, host: &Host) -> Result<()> {
+        let target = host.target.lock().unwrap().clone();
+        let healthy = target.filter(|target| target.health.failure().is_none());
+        let routing = self.routing.lock().unwrap().clone();
+        let place = routing.as_ref().and_then(|s| s.find(host.id));
+        let (Some(target), Some((chain, route, member))) = (healthy, place) else {
+            host.reach.reset();
+            return Ok(());
+        };
+        let expected = matches!(
+            member.state,
+            PublicTargetState::Serving | PublicTargetState::Syncing
+        );
+        // The last serving member has nobody to hold up.
+        let others = route.serving().any(|other| other.target != host.id);
+        if !expected
+            || !others
+            || member.disabled
+            || route.validate().is_err()
+            || self.lease.check().is_err()
+            || self.closing.load(Ordering::SeqCst)
+        {
+            host.reach.reset();
+            return Ok(());
+        }
+        let at = ChainEpoch {
+            chain,
+            version: route.version,
+        };
+        let patience = Reach::interval(self.config.disk_timeout).min(self.config.peer_timeout);
+        let Err(error) = timeout(patience, self.ask_itself(at))
+            .await
+            .unwrap_or_else(|_| Err(unavailable("no answer")))
+        else {
+            host.reach.reset();
+            return Ok(());
+        };
+        if !host.reach.failed(self.lease.now(), (chain, route.version)) {
+            return Ok(());
+        }
+        {
+            // Stop first. Nothing may start again under this version.
+            let _routing = self.routing.lock().unwrap();
+            *host.left.lock().unwrap() = Some((chain, route.version));
+            if let Some(epoch) = host.current.lock().unwrap().as_ref() {
+                epoch.close();
+            }
+        }
+        // Only under this very version. If several members fail together, the
+        // others then find out whether they are the last one.
+        let offline = LocalTargetState::Offline;
+        let report = self
+            .membership
+            .report(host.id, chain, route.version, offline);
+        match report.await {
+            Ok(()) => {
+                target.health.fail(&format!("replication hangs: {error}"));
+                self.isolate(host);
+                self.wake.notify_one();
+                Ok(())
+            }
+            // The chain changed first. Follow it.
+            Err(error) if error.code() == StatusCode::VersionMismatch => {
+                host.reach.reset();
+                self.wake.notify_one();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What a neighbour needs from a target of this server, by the same way.
+    async fn ask_itself(&self, at: ChainEpoch) -> Result<()> {
+        let node = self.config.node;
+        let adopted = self.links.ask(node, &QueryEpoch { at: at.clone() }).await?;
+        if adopted.version != at.version {
+            return Err(unavailable(format!("still at {}", adopted.version)));
+        }
+        let request = Request::Inspect.packet(at.chain, at.version, &ChunkId::new(b"_"), 1)?;
+        let reply = self.links.send(node, request).await?;
+        Reply::decode(&reply).map(drop)
     }
 
     /// Its disk work may still go on, but nobody will hear of it. That is as
@@ -734,6 +831,17 @@ impl<M: Membership> StorageService for Client<M> {
     }
 }
 
+/// An address for connections within this host.
+fn local(mut address: SocketAddr) -> SocketAddr {
+    if address.ip().is_unspecified() {
+        address.set_ip(match address.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    address
+}
+
 struct Peer<M>(Arc<Node<M>>);
 
 impl<M: Membership> StoragePeerService for Peer<M> {
@@ -812,6 +920,8 @@ impl<M: Membership> StorageServer<M> {
                     target: Mutex::new(Some(Arc::new(target))),
                     current: Mutex::default(),
                     trouble: Mutex::default(),
+                    reach: Reach::new(limit),
+                    left: Mutex::default(),
                     transition: tokio::sync::Mutex::default(),
                     wake: Notify::new(),
                 })
@@ -820,6 +930,7 @@ impl<M: Membership> StorageServer<M> {
         let node = Arc::new(Node {
             membership,
             addresses: OnceLock::new(),
+            own_peer: OnceLock::new(),
             lease: Arc::new(Lease::new(clock)),
             links: Arc::new(Links::new(
                 config.security.clone(),
@@ -864,6 +975,7 @@ impl<M: Membership> StorageServer<M> {
             .advertise
             .unwrap_or((client.local_addr(), peer.local_addr()));
         node.addresses.get_or_init(|| addresses);
+        node.own_peer.get_or_init(|| local(peer.local_addr()));
         node.membership.register(node.registration()?).await?;
         let mut server = Self {
             node,
@@ -879,6 +991,9 @@ impl<M: Membership> StorageServer<M> {
             for host in &server.node.hosts {
                 let node = Arc::clone(&server.node);
                 let task = follow_routing(node, Arc::clone(host));
+                server.loops.push(tokio::spawn(task));
+                let node = Arc::clone(&server.node);
+                let task = watch_replication(node, Arc::clone(host));
                 server.loops.push(tokio::spawn(task));
             }
         }
@@ -920,6 +1035,17 @@ impl<M: Membership> StorageServer<M> {
     /// this by themselves.
     pub async fn check_disks(&self) -> Result<()> {
         self.node.check_disks().await
+    }
+
+    /// Test whether all targets answer their peers. One that has not done so
+    /// for [`StorageConfig::disk_timeout`] is given up, unless it is the last
+    /// serving member of its chain. The background tasks do this by themselves.
+    pub async fn check_replication(&self) -> Result<()> {
+        let mut result = Ok(());
+        for host in &self.node.hosts {
+            result = result.and(self.node.check_replication(host).await);
+        }
+        result
     }
 
     /// Give up a target as if its disk had failed, for instance to replace a
@@ -1059,6 +1185,15 @@ async fn watch_disks<M: Membership>(node: Arc<Node<M>>) {
     loop {
         // An error repeats until the managers know.
         let _ = node.check_disks().await;
+        sleep(interval).await;
+    }
+}
+
+async fn watch_replication<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
+    let interval = Reach::interval(node.config.disk_timeout);
+    loop {
+        // An error repeats until the managers know.
+        let _ = node.check_replication(&host).await;
         sleep(interval).await;
     }
 }

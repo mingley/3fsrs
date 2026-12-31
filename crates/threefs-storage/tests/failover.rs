@@ -238,6 +238,8 @@ async fn reader(shared: Arc<Shared>, mut rng: Rng) {
 }
 
 async fn run(seed: u64) -> Result<()> {
+    PEER_TIMEOUT.store(100, Ordering::SeqCst);
+    DISK_TIMEOUT.store(400, Ordering::SeqCst);
     let mut c = Cluster::new(&format!("random{seed}"), 3).await?;
     let mut rng = Rng(seed);
     let shared = Arc::new(Shared {
@@ -260,6 +262,8 @@ async fn run(seed: u64) -> Result<()> {
     }
 
     let mut versions = std::collections::BTreeSet::new();
+    let mut hung = 0;
+    let mut held = BTreeMap::new();
     for _ in 0..60 {
         let node = 1 + rng.below(3) as u32;
         let up = c.servers.contains_key(&node);
@@ -270,7 +274,11 @@ async fn run(seed: u64) -> Result<()> {
                 // An isolated server cannot hand over. Its lease runs out.
                 let _ = server.shutdown().await;
             }
-            0..=4 if !up => {
+            0 if !up => {
+                // It renews its lease but does not answer other servers.
+                held.extend(c.start_hung(node).await.map(|stream| (node, stream)));
+            }
+            1..=4 if !up => {
                 // Refused while isolated.
                 let _ = c.start(node).await;
             }
@@ -292,6 +300,8 @@ async fn run(seed: u64) -> Result<()> {
                     let _ = server.heartbeat().await;
                 }
                 let _ = server.check_disks().await;
+                // Those that fell behind for long enough give up as well.
+                let _ = server.check_replication().await;
                 if rng.below(4) > 0 {
                     let _ = server.advance().await;
                 }
@@ -299,6 +309,9 @@ async fn run(seed: u64) -> Result<()> {
             c.manager.expire();
         }
         versions.insert(c.route().version);
+        let status = c.servers.values().flat_map(StorageServer::status);
+        let trouble = status.filter_map(|status| status.trouble);
+        hung += trouble.filter(|e| e.message().contains("hangs")).count();
     }
 
     // Repair everything. Then the remaining writes have to complete.
@@ -312,7 +325,8 @@ async fn run(seed: u64) -> Result<()> {
             let trouble = server.status().remove(0).trouble;
             trouble.is_some_and(|error| error.message().starts_with("target failed"))
         };
-        if c.servers.get(&node).is_some_and(failed) {
+        let hangs = held.remove(&node).is_some();
+        if c.servers.get(&node).is_some_and(|s| hangs || failed(s)) {
             c.kill(node);
         }
         if !c.servers.contains_key(&node) {
@@ -337,7 +351,7 @@ async fn run(seed: u64) -> Result<()> {
     let reads = std::mem::take(&mut *shared.reads.lock().unwrap());
     let known = std::mem::take(&mut *shared.versions.lock().unwrap());
     println!(
-        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads",
+        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}",
         versions.len(),
         writes.iter().map(Vec::len).sum::<usize>(),
         shared.abandoned.load(Ordering::SeqCst),

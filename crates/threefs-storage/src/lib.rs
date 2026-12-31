@@ -18,6 +18,7 @@ mod local;
 mod managed;
 mod membership;
 mod qos;
+mod reach;
 mod reconfigure;
 mod replica;
 mod route;

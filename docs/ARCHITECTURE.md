@@ -518,8 +518,19 @@ that takes longer than 10 s, ends the service of that target only. Its callers
 get an error at once and the managers hear that it is offline. A hung thread
 may still finish later, but nothing it does is acknowledged. A restart reads
 the disk back. Until the limit passes, a stuck disk blocks writes to its chain.
-Read errors and failed data writes only fail the request so far. A server that
-stops replicating for another reason, but renews its lease, blocks its chains.
+Read errors and failed data writes only fail the request so far.
+
+**Hung replication.** A server that renews its lease but answers no peer would
+block its chains for good. Neighbours cannot tell which server is at fault, so
+[each server tests itself](../crates/threefs-storage/src/reach.rs). It asks its
+own peer port for the adopted version and one key of each target. A target that
+fails this for 10 s in one chain version stops, reports itself offline under
+that version, and stays out until a restart. The last serving member stays. If
+several fail together, the managers accept one report per chain version, so one
+remains. This does not notice a broken network between two servers that both
+reach the managers. That takes a decision by the managers: a member reports the
+peer it cannot reach, the leader stops renewing the lease of that peer's node,
+and takes it offline once the lease has run out.
 
 **Clients.** The [`StorageClient`](../crates/threefs-storage/src/client.rs)
 sends mutations to the head and spreads reads over the serving replicas. After

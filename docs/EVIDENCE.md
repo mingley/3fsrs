@@ -164,6 +164,11 @@ that keep their connections, and power loss were not tested.
 `tests/managed.rs` registers the servers with a real manager over TCP. It also
 refuses a replaced and a rolled back disk, and disables and enables a target.
 `tests/client.rs` scripts the servers to check every attempt of the client.
+`tests/layout.rs` mixes slot sizes within a chain and within a server.
+`tests/hung.rs` starts servers whose peer port accepts connections but never
+answers. The randomized test includes such servers. It also gives up writes that
+were only ever refused, and checks that they left no trace. No test hangs a
+request inside a server that had answered before.
 Unit tests of the disk watch block a thread for real. No test makes a disk
 hang or fail a sync underneath a running server. They fail the target by hand
 instead. `cargo test --locked -p threefs-cli --test cluster` starts three

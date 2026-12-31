@@ -56,8 +56,9 @@ first address only. With 0.0.0.0, advertise addresses that others can use.
 All addresses are numeric.
 
 A disk that fails a sync, or takes more than 10 s for any operation, leaves
-its chain at once. The other targets keep serving. Restart the server to use
-that disk again.";
+its chain at once. So does a target that gives other servers no answer for that
+long, unless it is the last one of its chain. The other targets keep serving.
+Restart the server to use that target again.";
 
 struct Options {
     managers: Vec<String>,

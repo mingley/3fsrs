@@ -26,6 +26,7 @@ use threefs_storage::{
     ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
     StorageConfig, StorageServer, TargetPath, format_target,
 };
+use tokio::net::TcpStream;
 
 pub const CLUSTER: u64 = 7;
 pub const CHAIN: ChainId = ChainId(1);
@@ -36,6 +37,11 @@ pub const LAYOUT: EngineConfig = EngineConfig {
     slot_size: 4096,
     groups: 8,
 };
+
+/// Milliseconds of real time. Tests in which servers hang wait less.
+pub static PEER_TIMEOUT: AtomicU64 = AtomicU64::new(10_000);
+/// Milliseconds of simulated time.
+pub static DISK_TIMEOUT: AtomicU64 = AtomicU64::new(20_000);
 
 #[derive(Clone, Default)]
 pub struct ManualClock(Arc<AtomicU64>);
@@ -275,8 +281,8 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
             id: TargetId(node.into()),
             path: root.join(node.to_string()),
         }],
-        peer_timeout: Duration::from_secs(10),
-        disk_timeout: Duration::from_secs(20),
+        peer_timeout: Duration::from_millis(PEER_TIMEOUT.load(Ordering::SeqCst)),
+        disk_timeout: Duration::from_millis(DISK_TIMEOUT.load(Ordering::SeqCst)),
         background,
         security: Default::default(),
     }
@@ -310,9 +316,26 @@ impl Cluster {
 
     /// A crashed server can briefly hold its disk until running I/O ends.
     pub async fn start(&mut self, node: u32) -> Result<()> {
+        let config = config(&self.root, node, false);
+        self.start_with(config).await
+    }
+
+    /// Start a server whose peer port accepts only the returned connection.
+    /// Others can connect, but never get an answer.
+    pub async fn start_hung(&mut self, node: u32) -> Result<TcpStream> {
+        let mut config = config(&self.root, node, false);
+        config.peer_limits = ServerLimits {
+            connections: 1,
+            slots: 2,
+        };
+        self.start_with(config).await?;
+        Ok(TcpStream::connect(self.servers[&node].addresses().1).await?)
+    }
+
+    pub async fn start_with(&mut self, config: StorageConfig) -> Result<()> {
         for attempt in 0.. {
             let started = StorageServer::start(
-                config(&self.root, node, false),
+                config.clone(),
                 Arc::clone(&self.manager),
                 Arc::new(self.clock.clone()),
             )
@@ -323,7 +346,7 @@ impl Cluster {
                 }
                 Err(error) => return Err(error),
                 Ok(server) => {
-                    self.servers.insert(node, server);
+                    self.servers.insert(config.node.get(), server);
                     break;
                 }
             }
