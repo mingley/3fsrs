@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cluster::Cluster;
+use cluster::{Cluster, call, update};
 use threefs_chunk::{CHUNKS_PER_GROUP, Chunk, ChunkEngine, EngineConfig};
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, FeatureFlags,
     NodeId, Result, StatusCode, ThreeFsError,
 };
 use threefs_net::{SimNetwork, SimTransport};
+use threefs_proto::services::{ChunkChange, ChunkGuard, ChunkSummary, ListChunks};
 use threefs_storage::{
     Chain, Content, EntryState, Guard, ListEntry, ListQuery, Mutation, Replica, RequestId,
 };
@@ -360,6 +361,57 @@ async fn bytes_that_are_no_image_count_as_damage() -> Result<()> {
     Ok(())
 }
 
+/// Stop a server and damage its committed image. Whether it had an intent.
+async fn rot_offline(c: &mut Cluster, node: u32) -> Result<bool> {
+    c.kill(node);
+    // Running I/O may hold the disk for another moment.
+    let engine = loop {
+        match ChunkEngine::open_with_config(&c.path(node), CONFIG) {
+            Err(e) if e.message() == "engine already open" => tokio::task::yield_now().await,
+            engine => break engine?,
+        }
+    };
+    rot(&c.path(node), &*engine.get(&key())?);
+    Ok(engine.pending(&key()).is_some())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_finds_and_replaces_a_damaged_chunk() -> Result<()> {
+    let mut c = Cluster::new("damage-client", 3).await?;
+    c.write(1, "key", 1, "old").await?;
+    assert!(!rot_offline(&mut c, 1).await?);
+    c.start(1).await?;
+    c.settle().await;
+    let address = |c: &Cluster, node| c.servers[&node].addresses().0;
+    let list = ListChunks {
+        at: c.at(),
+        prefix: Bytes::new(),
+        after: None,
+        limit: 9,
+        tombstones: false,
+        reverse: false,
+    };
+    assert_eq!(code(c.read(1, "key").await), StatusCode::ChecksumMismatch);
+    assert_eq!(c.read(2, "key").await?.as_deref(), Some("old"));
+    let found = call(address(&c, 1), &list).await?.rows.remove(0);
+    assert_eq!(found.summary, ChunkSummary::Damaged);
+    let intact = call(address(&c, 2), &list).await?.rows.remove(0);
+    assert_eq!(intact.summary, ChunkSummary::Data(3));
+    let put = || ChunkChange::Put("new".into());
+    let version = found.version;
+    for guard in [ChunkGuard::Any, ChunkGuard::Version(version)] {
+        let exact = guard != ChunkGuard::Any;
+        let result = update(address(&c, 1), c.at(), "key", 2, guard, put()).await;
+        if exact {
+            assert_eq!(result?, 2);
+        } else {
+            assert_eq!(code(result), StatusCode::ChecksumMismatch);
+        }
+    }
+    c.check("key", Some("new")).await;
+    Ok(())
+}
+
 /// The same with networked servers, where a new head has to finish the intent
 /// before the chain accepts any write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -369,16 +421,7 @@ async fn a_failover_finishes_writes_on_top_of_damaged_images() -> Result<()> {
     c.kill(3);
     assert!(c.write(1, "key", 2, "new").await.is_err());
     for node in [1, 2] {
-        c.kill(node);
-        // Running I/O may hold the disk for another moment.
-        let engine = loop {
-            match ChunkEngine::open_with_config(&c.path(node), CONFIG) {
-                Err(e) if e.message() == "engine already open" => tokio::task::yield_now().await,
-                engine => break engine?,
-            }
-        };
-        assert!(engine.pending(&key()).is_some());
-        rot(&c.path(node), &*engine.get(&key())?);
+        assert!(rot_offline(&mut c, node).await?, "an intent remains");
     }
     for node in [1, 2] {
         c.start(node).await?;

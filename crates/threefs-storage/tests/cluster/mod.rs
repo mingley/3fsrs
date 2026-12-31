@@ -19,7 +19,8 @@ use threefs_core::{
 use threefs_mgmtd::{Authority, Command, MemoryStore};
 use threefs_net::{Clock, ServerLimits, TcpTransport, Transport};
 use threefs_proto::services::{
-    ChainEpoch, ChunkRange, ReadChunks, RpcRequest, UpdateTag, WriteChunk,
+    ChainEpoch, ChunkChange, ChunkGuard, ChunkRange, ReadChunks, ReplaceChunk, RpcRequest,
+    UpdateTag, WriteChunk,
 };
 use threefs_storage::{
     ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
@@ -464,4 +465,25 @@ pub async fn read(address: SocketAddr, at: ChainEpoch, key: &str) -> Result<Opti
     Ok(values
         .remove(0)
         .map(|data| String::from_utf8(data.to_vec()).unwrap()))
+}
+
+/// Test files that share this module use different parts of it.
+#[allow(dead_code)]
+pub async fn update(
+    address: SocketAddr,
+    at: ChainEpoch,
+    key: &str,
+    sequence: u64,
+    guard: ChunkGuard,
+    change: ChunkChange,
+) -> Result<u32> {
+    let request = ReplaceChunk {
+        at,
+        chunk: ChunkId::new(key),
+        tag: tag(1, sequence),
+        flags: 0,
+        guard,
+        change,
+    };
+    Ok(call(address, &request).await?.version.get())
 }

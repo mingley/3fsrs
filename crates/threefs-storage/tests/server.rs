@@ -214,6 +214,7 @@ async fn guarded_replacements_are_listed_with_their_versions() -> Result<()> {
         after: None,
         limit: 10,
         tombstones: true,
+        reverse: false,
     };
     for (flags, client) in [0, ReadVersions::BACKGROUND, 0].into_iter().zip(clients) {
         read.flags = flags;

@@ -576,7 +576,10 @@ impl<M: Membership> StorageService for Client<M> {
             .ok_or_else(|| ThreeFsError::new(StatusCode::NotFound, "chunk not found"))?
             .version;
         let data = match &view.committed {
-            Some(image) => value::open(image)?.into_data()?.unwrap_or_default(),
+            Some(image) => match value::open(image)?.content {
+                Content::Absent => Default::default(),
+                Content::Data(bytes) | Content::Sealed(bytes) => bytes,
+            },
             None => Default::default(),
         };
         Ok(ChunkMetadata {
@@ -635,6 +638,9 @@ impl<M: Membership> StorageService for Client<M> {
             ChunkChange::Put(data) => Mutation::Put(data),
             ChunkChange::Seal(descriptor) => Mutation::Seal(descriptor),
             ChunkChange::Remove => Mutation::Remove,
+            ChunkChange::Write(offset, data) => Mutation::Write { offset, data },
+            ChunkChange::Truncate(len) => Mutation::Truncate(len),
+            ChunkChange::Resize(len) => Mutation::Resize(len),
         };
         self.0
             .update(r.at, r.chunk, r.tag, r.flags, guard, op)
@@ -670,6 +676,7 @@ impl<M: Membership> StorageService for Client<M> {
             after: request.after,
             limit: request.limit,
             tombstones: request.tombstones,
+            reverse: request.reverse,
         };
         let page = epoch.list(&query).await?;
         let rows = page.entries.into_iter().map(|entry| ChunkRow {
@@ -679,6 +686,7 @@ impl<M: Membership> StorageService for Client<M> {
                 EntryState::Removed => ChunkSummary::Removed,
                 EntryState::Live(len) => ChunkSummary::Data(len),
                 EntryState::Sealed(descriptor) => ChunkSummary::Sealed(descriptor),
+                EntryState::Damaged => ChunkSummary::Damaged,
             },
         });
         Ok(ChunksListed {

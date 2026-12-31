@@ -465,6 +465,12 @@ one address. Other storage servers use the replication RPCs of section 8 and
 its version. The head runs the coordinator of section 8 for client writes.
 Any serving replica answers reads and asks the tail about dirty keys.
 
+**Client methods.** `replace_chunk` carries one change and its guard.
+`read_versions` returns the version of each chunk with its data or descriptor.
+`list_chunks` pages in either direction. A cursor is only a key, so a listing
+can continue at another replica or chain version. `PreconditionFailed` and
+`ChecksumMismatch` reach the client as they are.
+
 **Authority.** The [`Membership`](../crates/threefs-storage/src/membership.rs)
 trait is all a server knows of the management service. It states the promises
 that safety depends on. The important one is that a replica is removed from

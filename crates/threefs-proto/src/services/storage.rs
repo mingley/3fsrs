@@ -15,18 +15,18 @@ use crate::{MessagePacket, ServiceId, invalid};
 // A tag byte, then the fields of that variant.
 macro_rules! choice {
     ($(#[$doc:meta])* $name:ident {
-        $($(#[$note:meta])* $variant:ident $(($field:ident: $ty:ty))? = $tag:literal),+ $(,)?
+        $($(#[$note:meta])* $variant:ident $(($($field:ident: $ty:ty),+))? = $tag:literal),+ $(,)?
     }) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq, Eq)]
-        pub enum $name { $($(#[$note])* $variant $(($ty))?),+ }
+        pub enum $name { $($(#[$note])* $variant $(($($ty),+))?),+ }
 
         impl Body for $name {
             fn write(&self, out: &mut BytesMut) -> Result<()> {
                 match self {
-                    $(Self::$variant $(($field))? => {
+                    $(Self::$variant $(($($field),+))? => {
                         <u8 as Body>::write(&$tag, out)?;
-                        $($field.write(out)?;)?
+                        $($($field.write(out)?;)+)?
                     })+
                 }
                 Ok(())
@@ -34,7 +34,7 @@ macro_rules! choice {
 
             fn read(input: &mut Bytes) -> Result<Self> {
                 Ok(match u8::read(input)? {
-                    $($tag => Self::$variant $((<$ty as Body>::read(input)?))?,)+
+                    $($tag => Self::$variant $(($(<$ty as Body>::read(input)?),+))?,)+
                     _ => return Err(invalid("unknown RPC variant")),
                 })
             }
@@ -113,13 +113,20 @@ choice! {
     }
 }
 choice! {
-    /// Replaces the whole chunk.
     ChunkChange {
+        /// Replaces the whole chunk.
         Put(data: Bytes) = 0,
         /// Stores an opaque descriptor in place of data. Only versioned reads
         /// and listings return it.
         Seal(descriptor: Bytes) = 1,
         Remove = 2,
+        /// As [`WriteChunk`] does.
+        Write(offset: u32, data: Bytes) = 3,
+        /// Sets the exact length of an existing chunk.
+        Truncate(len: u32) = 4,
+        /// Sets the exact length. Creates the chunk if absent, filled with
+        /// zeros.
+        Resize(len: u32) = 5,
     }
 }
 message! {
@@ -159,14 +166,16 @@ message! {
     VersionsRead { values: Vec<ChunkVersion> }
 }
 message! {
-    /// Chunks with this prefix that follow `after`, in order. Each row is
-    /// current when read. A listing is not a snapshot.
+    /// Chunks with this prefix that follow `after`, in ascending order, or
+    /// those before it in descending order if `reverse`. Each row is current
+    /// when read. A listing is not a snapshot.
     ListChunks {
         at: ChainEpoch,
         prefix: Bytes,
         after: Option<ChunkId>,
         limit: u16,
         tombstones: bool,
+        reverse: bool,
     }
 }
 choice! {
@@ -174,6 +183,8 @@ choice! {
         Removed = 0,
         Data(len: u32) = 1,
         Sealed(descriptor: Bytes) = 2,
+        /// The copy at this replica is unreadable. Others may be intact.
+        Damaged = 3,
     }
 }
 message! { ChunkRow { chunk: ChunkId, version: ChunkVer, summary: ChunkSummary } }

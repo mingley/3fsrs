@@ -598,18 +598,22 @@ impl<B: Coordinators> Chains for Group<B> {
             after: after.cloned(),
             limit: limit.clamp(1, MAX_LIST_ROWS),
             tombstones: false,
+            reverse: false,
         };
         let page = self.page(chain, &query).await?;
-        let rows = page.entries.into_iter().map(|entry| Row {
-            id: entry.id,
-            version: entry.version,
-            state: match entry.state {
-                EntryState::Removed => RowState::Absent,
-                EntryState::Live(len) => RowState::Data(len),
-                EntryState::Sealed(descriptor) => RowState::Sealed(descriptor),
-            },
+        let rows = page.entries.into_iter().map(|entry| {
+            Ok(Row {
+                state: match entry.state {
+                    EntryState::Removed => RowState::Absent,
+                    EntryState::Live(len) => RowState::Data(len),
+                    EntryState::Sealed(descriptor) => RowState::Sealed(descriptor),
+                    EntryState::Damaged => return Err(damaged()),
+                },
+                id: entry.id,
+                version: entry.version,
+            })
         });
-        Ok((rows.collect(), page.next))
+        Ok((rows.collect::<Result<_>>()?, page.next))
     }
 }
 
@@ -670,6 +674,7 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
             after,
             limit: 0,
             tombstones: false,
+            reverse: false,
         };
         let mut ids = Vec::new();
         while ids.len() < limit {
@@ -721,21 +726,22 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
         let mut query = ListQuery {
             prefix: prefix.into(),
             after: None,
-            limit: MAX_LIST_ROWS,
+            limit: 1,
             tombstones: false,
+            reverse: true,
         };
-        let mut last = None;
-        loop {
-            let page = self.group().page(chain, &query).await?;
-            last = page.entries.into_iter().next_back().or(last);
-            if page.next.is_none() {
-                break;
+        // A page can be empty within a run of removed chunks.
+        let last = loop {
+            let mut page = self.group().page(chain, &query).await?;
+            if !page.entries.is_empty() || page.next.is_none() {
+                break page.entries.pop();
             }
             query.after = page.next;
-        }
+        };
         last.map(|entry| match entry.state {
             EntryState::Live(len) => Ok((entry.id, len)),
             EntryState::Sealed(descriptor) => Ok((entry.id, Descriptor::decode(&descriptor)?.len)),
+            EntryState::Damaged => Err(damaged()),
             EntryState::Removed => Err(ThreeFsError::new(
                 StatusCode::Internal,
                 "unrequested tombstone in a listing",
@@ -749,4 +755,8 @@ impl<B: Coordinators> FileStore for ChainStore<B> {
             "free space of replicated chains",
         ))
     }
+}
+
+fn damaged() -> ThreeFsError {
+    ThreeFsError::new(StatusCode::ChecksumMismatch, "damaged chunk in a listing")
 }

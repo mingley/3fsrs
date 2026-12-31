@@ -312,6 +312,9 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
         (ChunkGuard::Any, ChunkChange::Put(bytes.clone())),
         (ChunkGuard::Absent, ChunkChange::Seal(bytes.clone())),
         (ChunkGuard::Version(version), ChunkChange::Remove),
+        (ChunkGuard::Any, ChunkChange::Write(5, bytes.clone())),
+        (ChunkGuard::Any, ChunkChange::Truncate(6)),
+        (ChunkGuard::Any, ChunkChange::Resize(7)),
     ] {
         round_trip(
             ReplaceChunk {
@@ -354,6 +357,7 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
         ChunkSummary::Removed,
         ChunkSummary::Data(8),
         ChunkSummary::Sealed(bytes.clone()),
+        ChunkSummary::Damaged,
     ]
     .map(|summary| ChunkRow {
         chunk: chunk.clone(),
@@ -367,6 +371,7 @@ fn guarded_replacements_versioned_reads_and_listings_round_trip() {
             after: Some(chunk.clone()),
             limit: 3,
             tombstones: true,
+            reverse: true,
         },
         ChunksListed {
             rows: rows.into(),

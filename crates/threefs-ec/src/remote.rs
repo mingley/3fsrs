@@ -18,6 +18,7 @@ use threefs_proto::services::{
 use threefs_storage::{ChainRoute, MAX_VALUE, Member, Snapshot};
 
 use crate::chains::{Chains, Change, Row, RowState, State, Versioned};
+use crate::replicated::damaged;
 
 /// Where routing comes from.
 pub trait Directory: Send + Sync {
@@ -277,6 +278,7 @@ impl<D: Directory> Chains for RemoteChains<D> {
             after: after.cloned(),
             limit,
             tombstones: false,
+            reverse: false,
         };
         let page = self.query(chain, 0, request).await?;
         // Without progress, a caller that follows the cursor never finishes.
@@ -290,15 +292,18 @@ impl<D: Directory> Chains for RemoteChains<D> {
         if page.next.is_some() && (page.next.as_ref() < last || page.next.as_ref() == after) {
             return Err(malformed());
         }
-        let rows = page.rows.iter().map(|row| Row {
-            id: row.chunk.clone(),
-            version: row.version,
-            state: match &row.summary {
-                ChunkSummary::Removed => RowState::Absent,
-                ChunkSummary::Data(len) => RowState::Data(*len),
-                ChunkSummary::Sealed(descriptor) => RowState::Sealed(descriptor.clone()),
-            },
+        let rows = page.rows.iter().map(|row| {
+            Ok(Row {
+                id: row.chunk.clone(),
+                version: row.version,
+                state: match &row.summary {
+                    ChunkSummary::Removed => RowState::Absent,
+                    ChunkSummary::Data(len) => RowState::Data(*len),
+                    ChunkSummary::Sealed(descriptor) => RowState::Sealed(descriptor.clone()),
+                    ChunkSummary::Damaged => return Err(damaged(&row.chunk)),
+                },
+            })
         });
-        Ok((rows.collect(), page.next))
+        Ok((rows.collect::<Result<_>>()?, page.next))
     }
 }
