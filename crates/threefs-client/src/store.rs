@@ -76,6 +76,38 @@ pub trait ChunkStore: Send + Sync {
     ) -> impl Future<Output = Result<Vec<ChunkId>>> + Send;
 }
 
+/// Unguarded updates for file data, where the last writer of a byte wins.
+/// Every operation can be repeated safely, so implementations retry freely.
+pub trait FileStore: ChunkStore {
+    /// Create the chunk if necessary, keep bytes outside the range, and fill
+    /// a gap before `offset` with zeros.
+    fn write(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        offset: u32,
+        data: Bytes,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Set the exact length, creating the chunk or adding zeros as needed.
+    fn resize(
+        &self,
+        chain: ChainId,
+        id: ChunkId,
+        len: u32,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Remove the chunk, whatever its version. Absence is not an error.
+    fn discard(&self, chain: ChainId, id: ChunkId) -> impl Future<Output = Result<()>> + Send;
+
+    /// The greatest live key with this prefix, and the length of its value.
+    fn last(
+        &self,
+        chain: ChainId,
+        prefix: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<(ChunkId, u32)>>> + Send;
+}
+
 /// One read addressed to a chain.
 #[derive(Debug, Clone)]
 pub(crate) struct Fetch {
@@ -192,12 +224,7 @@ impl MemoryStore {
         data: Option<Bytes>,
         expect: Expect,
     ) -> Result<Decision> {
-        if data.as_ref().is_some_and(|data| data.len() > MAX_VALUE) {
-            return Err(ThreeFsError::new(
-                StatusCode::InvalidArgument,
-                "value exceeds chunk limit",
-            ));
-        }
+        check_end(data.as_ref().map_or(0, Bytes::len))?;
         let mut map = self.0.lock().unwrap();
         let slot = map.entry((chain, id)).or_default();
         let current = slot.data.as_ref().map(|_| ChunkVer(slot.version));
@@ -265,5 +292,62 @@ impl ChunkStore for MemoryStore {
             .take(limit)
             .map(|((_, id), _)| id.clone())
             .collect())
+    }
+}
+
+impl MemoryStore {
+    fn edit(&self, chain: ChainId, id: ChunkId, edit: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        let mut map = self.0.lock().unwrap();
+        let slot = map.entry((chain, id)).or_default();
+        let mut data = slot.data.take().unwrap_or_default().to_vec();
+        edit(&mut data);
+        slot.version += 1;
+        slot.data = Some(data.into());
+        Ok(())
+    }
+}
+
+fn check_end(end: usize) -> Result<()> {
+    if end > MAX_VALUE {
+        return Err(ThreeFsError::new(
+            StatusCode::InvalidArgument,
+            "value exceeds chunk limit",
+        ));
+    }
+    Ok(())
+}
+
+impl FileStore for MemoryStore {
+    async fn write(&self, chain: ChainId, id: ChunkId, offset: u32, data: Bytes) -> Result<()> {
+        let start = offset as usize;
+        let end = start + data.len();
+        check_end(end)?;
+        self.edit(chain, id, |value| {
+            value.resize(value.len().max(end), 0);
+            value[start..end].copy_from_slice(&data);
+        })
+    }
+
+    async fn resize(&self, chain: ChainId, id: ChunkId, len: u32) -> Result<()> {
+        check_end(len as usize)?;
+        self.edit(chain, id, |value| value.resize(len as usize, 0))
+    }
+
+    async fn discard(&self, chain: ChainId, id: ChunkId) -> Result<()> {
+        if let Some(slot) = self.0.lock().unwrap().get_mut(&(chain, id))
+            && slot.data.take().is_some()
+        {
+            slot.version += 1;
+        }
+        Ok(())
+    }
+
+    async fn last(&self, chain: ChainId, prefix: Vec<u8>) -> Result<Option<(ChunkId, u32)>> {
+        let map = self.0.lock().unwrap();
+        Ok(map
+            .range((chain, ChunkId::new(prefix.clone()))..)
+            .take_while(|((at, id), _)| *at == chain && id.as_bytes().starts_with(&prefix))
+            .filter_map(|((_, id), slot)| Some((id.clone(), slot.data.as_ref()?.len() as u32)))
+            .last())
     }
 }

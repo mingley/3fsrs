@@ -2,12 +2,14 @@
 //!
 //! - [`KvCacheClient`]: chunk-direct blob cache for inference.
 //! - [`BlobKvClient`]: packed key-value store with last-write-wins updates.
-//! - Native filesystem client, FUSE and USRBIO: not implemented yet.
+//! - [`fs`]: striped file contents. The namespace is not implemented yet.
+//! - FUSE and USRBIO: not implemented yet.
 //!
 //! The chunk-direct clients run on any [`ChunkStore`].
 
 pub mod blobkv;
 mod codec;
+pub mod fs;
 pub mod kvcache;
 mod placement;
 mod stamp;
@@ -18,7 +20,7 @@ pub use codec::{Attrs, MAX_ATTRS};
 pub use kvcache::{KvCacheClient, KvCacheConfig};
 pub use placement::{MAX_WIDTH, Placement, Spread};
 pub use stamp::{Stamp, WallClock, system_clock};
-pub use store::{ChunkStore, Decision, Expect, MemoryStore, Versioned};
+pub use store::{ChunkStore, Decision, Expect, FileStore, MemoryStore, Versioned};
 
 use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
 

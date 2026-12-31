@@ -1,0 +1,302 @@
+//! Striped file contents: maps byte ranges of one inode to chunks.
+//!
+//! A chunk may be absent or shorter than the layout's chunk size. Whatever
+//! follows its stored bytes reads as zero if the file continues further on.
+//! Storage alone therefore knows the exact end of a file: it is the end of
+//! its last chunk. Each chunk is read and written atomically. A range that
+//! spans chunks is not, as in the reference implementation.
+
+use std::collections::BTreeMap;
+
+use bytes::{Bytes, BytesMut};
+use threefs_core::{
+    ChainId, ChainTableId, ChainTableVersion, ChunkId, InodeId, Result, StatusCode, ThreeFsError,
+};
+use threefs_proto::services::{
+    ChainRef, Inode, Layout, StripeMap, file_chunk_id, parse_file_chunk_id,
+};
+use threefs_storage::{MAX_VALUE, ReadRange};
+
+use crate::codec::{corrupt, invalid};
+use crate::store::{Fetch, FileStore, Task, fetch, join_all};
+
+const PAGE: usize = 256;
+
+/// Chain tables from the cluster's routing information.
+#[derive(Debug, Clone, Default)]
+pub struct ChainTables(BTreeMap<(ChainTableId, ChainTableVersion), Vec<ChainId>>);
+
+impl ChainTables {
+    pub fn insert(&mut self, id: ChainTableId, version: ChainTableVersion, chains: Vec<ChainId>) {
+        self.0.insert((id, version), chains);
+    }
+
+    pub fn resolve(&self, at: ChainRef) -> Result<ChainId> {
+        self.0
+            .get(&(at.table, at.table_version))
+            .and_then(|chains| Some(chains[at.position(chains.len())?]))
+            .ok_or_else(|| {
+                ThreeFsError::new(
+                    StatusCode::NotFound,
+                    "chain table version is not known here",
+                )
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOutcome {
+    pub data: Bytes,
+    /// Some requested bytes were absent from storage. Before `data` is taken
+    /// as reaching the end of the file, or its zeros as a hole, the caller
+    /// has to make sure that the length it passed was current.
+    pub sparse: bool,
+}
+
+/// The contents of one file. Cheap to keep for as long as the file is open.
+#[derive(Debug, Clone)]
+pub struct FileData {
+    inode: InodeId,
+    layout: Layout,
+    /// Chain of each stripe position, resolved once.
+    chains: Vec<ChainId>,
+}
+
+/// The part of a byte range that falls into one chunk.
+struct Piece {
+    chunk: u32,
+    /// Offset within the chunk.
+    offset: u32,
+    /// Offset within the requested range.
+    start: usize,
+    len: usize,
+}
+
+impl FileData {
+    pub fn new(inode: &Inode, tables: &ChainTables) -> Result<Self> {
+        let layout = &inode.file()?.layout;
+        if layout.chunk_size as usize > MAX_VALUE {
+            return Err(invalid("file chunk size exceeds the storage chunk limit"));
+        }
+        let map = StripeMap::new(layout)?;
+        Ok(Self {
+            inode: inode.id,
+            chains: map
+                .chains(u64::MAX)
+                .map(|at| tables.resolve(at))
+                .collect::<Result<_>>()?,
+            layout: layout.clone(),
+        })
+    }
+
+    fn chain(&self, chunk: u32) -> ChainId {
+        self.chains[self.layout.slot(chunk) as usize]
+    }
+
+    fn id(&self, chunk: u32) -> ChunkId {
+        file_chunk_id(self.inode, self.layout.version, chunk)
+    }
+
+    fn prefix(&self) -> Vec<u8> {
+        let mut prefix = self.id(0).as_bytes().to_vec();
+        prefix.truncate(prefix.len() - size_of::<u32>());
+        prefix
+    }
+
+    /// Distinct chains, because positions wrap around in a small table.
+    fn distinct_chains(&self) -> Vec<ChainId> {
+        let mut chains = self.chains.clone();
+        chains.sort_unstable();
+        chains.dedup();
+        chains
+    }
+
+    fn index(&self, id: &ChunkId) -> Result<u32> {
+        parse_file_chunk_id(id)
+            .filter(|(inode, version, _)| (*inode, *version) == (self.inode, self.layout.version))
+            .map(|(_, _, chunk)| chunk)
+            .ok_or_else(|| corrupt("malformed file chunk key"))
+    }
+
+    fn split(&self, offset: u64, len: usize) -> Result<Vec<Piece>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| ThreeFsError::new(StatusCode::FileTooLarge, "range overflows"))?;
+        self.layout.chunk_index(end - 1)?;
+        let size = u64::from(self.layout.chunk_size);
+        let mut pieces = Vec::new();
+        let mut at = offset;
+        while at < end {
+            let within = at % size;
+            let len = (size - within).min(end - at);
+            pieces.push(Piece {
+                chunk: self.layout.chunk_index(at)?,
+                offset: within as u32,
+                start: (at - offset) as usize,
+                len: len as usize,
+            });
+            at += len;
+        }
+        Ok(pieces)
+    }
+
+    /// Read up to `len` bytes. `length` is the file length as far as known.
+    /// Bytes that storage holds beyond it are returned too, since another
+    /// writer may have added them.
+    pub async fn read<S: FileStore>(
+        &self,
+        store: &S,
+        concurrency: usize,
+        offset: u64,
+        len: usize,
+        length: u64,
+    ) -> Result<ReadOutcome> {
+        let pieces = self.split(offset, len)?;
+        let reads: Vec<_> = pieces
+            .iter()
+            .map(|piece| Fetch {
+                chain: self.chain(piece.chunk),
+                range: ReadRange {
+                    id: self.id(piece.chunk),
+                    offset: piece.offset,
+                    len: piece.len as u32,
+                },
+            })
+            .collect();
+        let mut parts = Vec::with_capacity(pieces.len());
+        for answer in fetch(store, concurrency, &reads).await {
+            parts.push(answer?.map(|found| found.data).unwrap_or_default());
+        }
+        // The file reaches at least to the last stored byte.
+        let stored = pieces
+            .iter()
+            .zip(&parts)
+            .filter(|(_, part)| !part.is_empty())
+            .map(|(piece, part)| piece.start + part.len())
+            .max()
+            .unwrap_or(0);
+        let known = length.saturating_sub(offset).min(len as u64) as usize;
+        let total = stored.max(known);
+        let sparse = pieces
+            .iter()
+            .zip(&parts)
+            .any(|(piece, part)| part.len() < piece.len);
+        if let [part] = &parts[..]
+            && part.len() == total
+        {
+            return Ok(ReadOutcome {
+                data: part.clone(),
+                sparse,
+            });
+        }
+        let mut data = BytesMut::with_capacity(total);
+        for (piece, part) in pieces.iter().zip(&parts) {
+            if piece.start >= total {
+                break;
+            }
+            data.resize(piece.start, 0);
+            data.extend_from_slice(part);
+        }
+        data.resize(total, 0);
+        Ok(ReadOutcome {
+            data: data.freeze(),
+            sparse,
+        })
+    }
+
+    /// Write all bytes. On an error, any of the chunks may have changed.
+    pub async fn write<S: FileStore>(
+        &self,
+        store: &S,
+        concurrency: usize,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<()> {
+        let pieces = self.split(offset, data.len())?;
+        let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            tasks.push(Box::pin(store.write(
+                self.chain(piece.chunk),
+                self.id(piece.chunk),
+                piece.offset,
+                data.slice(piece.start..piece.start + piece.len),
+            )));
+        }
+        join_all(concurrency, tasks).await.into_iter().collect()
+    }
+
+    /// Cut or extend the stored contents to exactly `length`. Later chunks go
+    /// before the last one is cut, so an interrupted call can be repeated.
+    pub async fn truncate<S: FileStore>(
+        &self,
+        store: &S,
+        concurrency: usize,
+        length: u64,
+    ) -> Result<()> {
+        let last = match length.checked_sub(1) {
+            Some(end) => Some(self.layout.chunk_index(end)?),
+            None => None,
+        };
+        // Any chain of the stripe may hold later chunks, because the caller's
+        // idea of the old length can be out of date.
+        let mut tasks: Vec<Task<'_, _>> = Vec::new();
+        for chain in self.distinct_chains() {
+            tasks.push(Box::pin(self.remove_after(store, concurrency, chain, last)));
+        }
+        for outcome in join_all(concurrency, tasks).await {
+            outcome?;
+        }
+        if let Some(chunk) = last {
+            let start = u64::from(chunk) * u64::from(self.layout.chunk_size);
+            let size = (length - start) as u32;
+            store
+                .resize(self.chain(chunk), self.id(chunk), size)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_after<S: FileStore>(
+        &self,
+        store: &S,
+        concurrency: usize,
+        chain: ChainId,
+        last: Option<u32>,
+    ) -> Result<()> {
+        let mut after = last.map(|chunk| self.id(chunk));
+        loop {
+            let ids = store.list(chain, self.prefix(), after, PAGE).await?;
+            let more = ids.len() >= PAGE;
+            after = ids.last().cloned();
+            let mut tasks: Vec<Task<'_, _>> = Vec::with_capacity(ids.len());
+            for id in ids {
+                tasks.push(Box::pin(store.discard(chain, id)));
+            }
+            for outcome in join_all(concurrency, tasks).await {
+                outcome?;
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The exact length according to storage. Asks every chain of the stripe.
+    pub async fn stored_length<S: FileStore>(&self, store: &S, concurrency: usize) -> Result<u64> {
+        let mut tasks: Vec<Task<'_, _>> = Vec::new();
+        for chain in self.distinct_chains() {
+            tasks.push(Box::pin(store.last(chain, self.prefix())));
+        }
+        let mut length = 0;
+        for found in join_all(concurrency, tasks).await {
+            if let Some((id, size)) = found? {
+                let start = u64::from(self.index(&id)?) * u64::from(self.layout.chunk_size);
+                length = length.max(start + u64::from(size));
+            }
+        }
+        Ok(length)
+    }
+}

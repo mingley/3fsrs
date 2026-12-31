@@ -334,6 +334,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "threefs-core",
+ "threefs-proto",
  "threefs-storage",
  "tokio",
 ]
