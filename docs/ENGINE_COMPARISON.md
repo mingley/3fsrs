@@ -230,6 +230,36 @@ There is no upstream figure for this path.
 | read | 512 KiB | 16 | 5,924 | 13,234 | 2.23 | 6,865 | 2,396 |
 | read | 512 KiB | 64 | 5,201 | 12,064 | 2.32 | 41,421 | 13,829 |
 
+### Fewer waits per replicated write
+
+A write used to wait for eight syncs in a row over three replicas. Two changes
+shorten that. The commits on the way back become durable with a later write,
+since the tail has already decided. And a head with fewer than four writes in
+progress sends the data ahead, so that all replicas write it at the same time.
+[Section 8](ARCHITECTURE.md#8-fixed-epoch-replication) says why both are safe.
+
+Medians of five alternating one-second runs of `chain_load`, with ranges in
+parentheses. "Before" is revision `ef6b973`.
+
+| Value | Callers | Before, ops/s | Now, ops/s | Ratio | p50 before, us | p50 now, us | p99 before, us | p99 now, us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 909 (576–1,059) | 1,137 (830–1,245) | 1.25 | 992 | 807 | 2,551 | 1,981 |
+| 4 KiB | 4 | 2,948 (2,756–3,076) | 3,471 (3,191–3,758) | 1.18 | 1,300 | 1,102 | 2,687 | 2,037 |
+| 4 KiB | 16 | 5,462 (5,351–5,952) | 6,145 (5,955–6,857) | 1.13 | 2,842 | 2,519 | 5,047 | 4,842 |
+| 4 KiB | 64 | 7,361 (7,131–7,794) | 8,003 (7,786–8,614) | 1.09 | 8,353 | 7,865 | 14,190 | 13,572 |
+| 64 KiB | 1 | 652 (633–883) | 876 (675–917) | 1.34 | 1,434 | 1,085 | 3,400 | 2,735 |
+| 64 KiB | 4 | 2,309 (2,127–2,370) | 2,781 (2,734–2,806) | 1.20 | 1,687 | 1,386 | 3,254 | 2,429 |
+| 64 KiB | 16 | 3,569 (3,524–3,945) | 4,023 (3,752–4,147) | 1.13 | 4,297 | 3,826 | 7,731 | 6,953 |
+| 64 KiB | 64 | 4,458 (4,243–4,509) | 4,767 (4,590–4,822) | 1.07 | 14,149 | 13,160 | 24,356 | 23,407 |
+| 512 KiB | 1 | 234 (174–243) | 357 (269–384) | 1.53 | 4,157 | 2,687 | 6,472 | 4,405 |
+| 512 KiB | 4 | 673 (574–698) | 799 (672–832) | 1.19 | 5,810 | 4,928 | 9,482 | 8,381 |
+| 512 KiB | 16 | 930 (791–1,005) | 1,022 (1,004–1,039) | 1.10 | 16,729 | 15,341 | 29,470 | 26,504 |
+| 512 KiB | 64 | 1,100 (1,041–1,126) | 1,179 (1,152–1,222) | 1.07 | 56,515 | 53,142 | 104,297 | 94,927 |
+
+All three replicas share one disk and four processors here. On separate hosts,
+waiting makes up more of a write, so sending ahead should help more. That was not
+measured.
+
 ## Reproduce
 
 ```sh
