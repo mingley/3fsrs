@@ -18,8 +18,8 @@ fn id(key: u64) -> ChunkId {
 impl Store for Local {
     type Scratch = Vec<u8>;
 
-    fn scratch(&self, _: usize) -> Vec<u8> {
-        Vec::new()
+    fn scratch(&self, size: usize) -> Vec<u8> {
+        vec![0; size]
     }
 
     fn put(&self, key: u64, version: u32, data: &[u8]) -> Result<(), Error> {
@@ -34,7 +34,7 @@ impl Store for Local {
     }
 
     fn read<'a>(&self, key: u64, scratch: &'a mut Vec<u8>) -> Result<&'a [u8], Error> {
-        *scratch = self.0.get(&id(key))?.read()?;
+        self.0.get(&id(key))?.read_into(scratch)?;
         Ok(scratch)
     }
 }

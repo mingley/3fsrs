@@ -64,33 +64,94 @@ static TABLE: [[u32; 256]; 8] = {
 
 /// CRC32C of a complete byte slice.
 #[must_use]
+#[inline]
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    #[cfg(all(
+        feature = "accelerated-crc",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if bytes.len() >= accelerated::MIN_FOLD_BYTES && accelerated::can_fold() {
+        return accelerated::fold(bytes);
+    }
     crc32c_extend(0, bytes)
 }
-
-// The RPC header covers 60 bytes. Retain the table path below that
-// observed crossover, including 4-byte keys and 15-byte WAL headers.
-#[cfg(all(
-    feature = "accelerated-crc",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const MIN_ACCELERATED_BYTES: usize = 60;
 
 /// CRC32C of the stream with checksum `previous` followed by `bytes`.
 #[must_use]
 #[inline]
 pub fn crc32c_extend(previous: u32, bytes: &[u8]) -> u32 {
-    // The dependency also checks the instruction set. Explicit selection
-    // keeps our portable implementation in use on unsupported CPUs.
-    #[cfg(all(feature = "accelerated-crc", target_arch = "x86_64"))]
-    if bytes.len() >= MIN_ACCELERATED_BYTES && std::is_x86_feature_detected!("sse4.2") {
-        return crc32c::crc32c_append(previous, bytes);
-    }
-    #[cfg(all(feature = "accelerated-crc", target_arch = "aarch64"))]
-    if bytes.len() >= MIN_ACCELERATED_BYTES && std::arch::is_aarch64_feature_detected!("crc") {
-        return crc32c::crc32c_append(previous, bytes);
+    #[cfg(all(
+        feature = "accelerated-crc",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(crc) = accelerated::extend(previous, bytes) {
+        return crc;
     }
     portable(previous, bytes)
+}
+
+/// Safe dependency entry points, each reached only after checking for every
+/// instruction it uses. In particular, `crc-fast` 1.10 selects its AArch64
+/// path from `aes` alone although that path also executes CRC instructions.
+#[cfg(all(
+    feature = "accelerated-crc",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod accelerated {
+    use crc_fast::{CrcAlgorithm, Digest};
+
+    // Measured crossovers. Dispatch costs more than tables save on a few
+    // words, and resuming a folded stream costs more than starting one.
+    pub const MIN_FOLD_BYTES: usize = 17;
+    const MIN_FOLD_EXTEND_BYTES: usize = 256;
+    const MIN_LANES_BYTES: usize = 24;
+
+    /// CRC instructions together with carry-less multiplication. The
+    /// dependency widens this to AVX-512 or SHA3 when the CPU has them.
+    #[inline]
+    pub fn can_fold() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::is_x86_feature_detected!("sse4.2")
+            && std::is_x86_feature_detected!("pclmulqdq");
+        #[cfg(target_arch = "aarch64")]
+        return std::arch::is_aarch64_feature_detected!("crc")
+            && std::arch::is_aarch64_feature_detected!("aes");
+    }
+
+    /// CRC instructions alone, as on ARM cores without the crypto extension.
+    #[inline]
+    fn has_crc() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::is_x86_feature_detected!("sse4.2");
+        #[cfg(target_arch = "aarch64")]
+        return std::arch::is_aarch64_feature_detected!("crc");
+    }
+
+    // One shared copy. The dependency marks its whole kernel for inlining.
+    #[inline(never)]
+    pub fn fold(bytes: &[u8]) -> u32 {
+        crc_fast::crc32_iscsi(bytes)
+    }
+
+    #[inline(never)]
+    pub fn fold_extend(previous: u32, bytes: &[u8]) -> u32 {
+        // The register holds the complement of a finalized checksum.
+        let mut digest =
+            Digest::new_with_init_state(CrcAlgorithm::Crc32Iscsi, u64::from(!previous));
+        digest.update(bytes);
+        digest.finalize() as u32
+    }
+
+    #[inline]
+    pub fn extend(previous: u32, bytes: &[u8]) -> Option<u32> {
+        if bytes.len() >= MIN_FOLD_EXTEND_BYTES && can_fold() {
+            Some(fold_extend(previous, bytes))
+        } else if bytes.len() >= MIN_LANES_BYTES && has_crc() {
+            Some(crc32c::crc32c_append(previous, bytes))
+        } else {
+            None
+        }
+    }
 }
 
 fn portable(previous: u32, bytes: &[u8]) -> u32 {
@@ -241,6 +302,45 @@ mod tests {
             let start = draw();
             let bytes = &data[1..=len];
             assert_eq!(crc32c_extend(start, bytes), bitwise(start, bytes));
+        }
+    }
+
+    // Call each accelerated tier directly, so that a CPU with the widest one
+    // still checks the others, and lengths below a cutoff are not skipped.
+    #[cfg(all(
+        feature = "accelerated-crc",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn every_available_kernel_matches_portable_at_folding_boundaries() {
+        let mut seed = 0x1234_5678_u32;
+        let mut draw = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let data: Vec<_> = (0..(1 << 20) + 80).map(|_| draw() as u8).collect();
+        // Kernels align to 8 or 64 bytes and then fold strides of up to 384
+        // (x86-64) or 192 (AArch64) bytes. Cover every length through several
+        // strides, plus the page and extent sizes, at all 64 alignments.
+        let lengths = (0..=1200)
+            .chain(4090..4102)
+            .chain([65535, 65536, 65537, 1 << 20]);
+        for len in lengths {
+            let alignments = if len > 8192 { 0..9 } else { 0..64 };
+            for offset in alignments {
+                let bytes = &data[offset..offset + len];
+                let start = draw();
+                let expected = portable(start, bytes);
+                assert_eq!(crc32c(bytes), portable(0, bytes), "{len}+{offset}");
+                assert_eq!(crc32c_extend(start, bytes), expected, "{len}+{offset}");
+                assert_eq!(crc32c::crc32c_append(start, bytes), expected);
+                if accelerated::can_fold() {
+                    assert_eq!(accelerated::fold(bytes), portable(0, bytes));
+                    assert_eq!(accelerated::fold_extend(start, bytes), expected);
+                }
+            }
         }
     }
 
