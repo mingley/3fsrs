@@ -6,6 +6,7 @@
 //! run over the same chains: they can waste work but not lose data.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError};
@@ -57,6 +58,8 @@ pub struct Report {
     pub converted_bytes: u64,
     /// Conversions that lost to a concurrent update.
     pub superseded: u64,
+    /// Keys left for the next pass because a chain of their group is full.
+    pub postponed: u64,
     /// Fragments written again after a loss.
     pub repaired: u64,
     /// Stripes written anew because a fragment was damaged, or because its
@@ -84,6 +87,7 @@ impl Report {
         self.converted += other.converted;
         self.converted_bytes += other.converted_bytes;
         self.superseded += other.superseded;
+        self.postponed += other.postponed;
         self.repaired += other.repaired;
         self.rewritten += other.rewritten;
         self.removed += other.removed;
@@ -142,6 +146,9 @@ impl<C: Chains> EcWorker<C> {
                 .chains
                 .iter()
                 .all(|&chain| self.store.chains().available(chain));
+            // Once a chain is full, every further attempt would only leave
+            // fragments on the others.
+            let full = AtomicBool::new(false);
             for &source in &group.sources {
                 if !ready || !self.store.chains().available(source) {
                     report.skipped += 1;
@@ -156,10 +163,12 @@ impl<C: Chains> EcWorker<C> {
                 };
                 let jobs = due
                     .iter()
-                    .map(|(id, version)| self.convert_one(source, id, *version, &group.layout));
+                    .map(|(id, version, _)| self.convert_one(source, id, *version, &group, &full));
                 let outcomes = join(self.config.concurrency, jobs).await;
                 let seen = self.seen.entry(source).or_default();
-                for ((id, version), outcome) in due.iter().zip(outcomes) {
+                for ((id, version, len), outcome) in due.iter().zip(outcomes) {
+                    // Other groups may still have room.
+                    budget += outcome.postponed * u64::from(*len);
                     // Wait again, so that a key that always fails cannot use
                     // up the budget of every pass.
                     if outcome.failed > 0 {
@@ -178,7 +187,7 @@ impl<C: Chains> EcWorker<C> {
         source: ChainId,
         now: Duration,
         budget: &mut u64,
-    ) -> Result<Vec<(ChunkId, ChunkVer)>> {
+    ) -> Result<Vec<(ChunkId, ChunkVer, u32)>> {
         let mut known = self.seen.remove(&source).unwrap_or_default();
         let mut next_known = HashMap::new();
         let mut due = Vec::new();
@@ -211,7 +220,7 @@ impl<C: Chains> EcWorker<C> {
                 };
                 if now.saturating_sub(since) >= self.config.cold_after && *budget > 0 {
                     *budget = budget.saturating_sub(u64::from(len));
-                    due.push((row.id.clone(), row.version));
+                    due.push((row.id.clone(), row.version, len));
                 }
                 next_known.insert(row.id, (row.version, since));
             }
@@ -228,9 +237,14 @@ impl<C: Chains> EcWorker<C> {
         source: ChainId,
         id: &ChunkId,
         version: ChunkVer,
-        layout: &Layout,
+        group: &Group,
+        full: &AtomicBool,
     ) -> Report {
         let mut report = Report::default();
+        if full.load(Ordering::Relaxed) {
+            report.postponed = 1;
+            return report;
+        }
         let work = async {
             let found = self.store.chains().read(source, id, 0, u32::MAX).await?;
             let State::Data(data) = found.state else {
@@ -239,15 +253,25 @@ impl<C: Chains> EcWorker<C> {
             if found.version != version || data.is_empty() {
                 return Ok(None);
             }
-            let sealed = self.store.convert(source, id, version, &data, layout);
+            let sealed = self
+                .store
+                .convert(source, id, version, &data, &group.layout);
             Ok((sealed.await? == Sealed::Yes).then_some(data.len() as u64))
         };
-        match work.await {
+        let result: Result<Option<u64>> = work.await;
+        match result {
             Ok(Some(bytes)) => {
                 report.converted = 1;
                 report.converted_bytes = bytes;
             }
             Ok(None) => report.superseded = 1,
+            Err(error) if error.code() == StatusCode::NoSpace => {
+                report.postponed = 1;
+                // One error for all of them.
+                if !full.swap(true, Ordering::Relaxed) {
+                    report.errors.push(error);
+                }
+            }
             Err(error) => report.fail(error),
         }
         report

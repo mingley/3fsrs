@@ -624,3 +624,48 @@ async fn random_schedules_of_two_workers_and_a_writer_lose_nothing() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_full_chain_postpones_conversions_and_does_not_fill_the_others() {
+    let cluster = Cluster::default();
+    let full = layout().chains[1];
+    cluster.edit(|inner| inner.full.insert(full));
+    let data: Vec<_> = (0..20).map(|n| value(n, 100)).collect();
+    let key = |n: usize| id(&format!("key-{n:02}"));
+    for (n, data) in data.iter().enumerate() {
+        put(&cluster, &key(n), data);
+    }
+    let fragments = || {
+        cluster.edit(|inner| {
+            let chains = layout().chains.into_iter();
+            let tables = chains.filter_map(|chain| inner.tables.get(&chain));
+            let rows = tables.flat_map(|table| table.values());
+            rows.filter(|(_, state)| *state != State::Absent).count()
+        })
+    };
+    let mut worker = worker(&cluster);
+    worker.convert(Duration::ZERO).await;
+    for pass in 1..=3 {
+        let report = worker.convert(COLD * pass).await;
+        assert_eq!((report.converted, report.failed), (0, 0));
+        assert_eq!((report.postponed, report.errors.len()), (20, 1));
+        // Two attempts at once, always with the same names.
+        assert!((1..=2 * (TOTAL - 1)).contains(&fragments()));
+    }
+    // A client gives up at once and takes its fragments along.
+    let store = EcStore::new(&cluster);
+    let layout = layout();
+    let (first, before) = (key(0), fragments());
+    let write = store.write_striped(SOURCE, &first, ChunkVer(1), &data[1], &layout, 9);
+    assert_eq!(write.await.unwrap_err().code(), StatusCode::NoSpace);
+    assert_eq!(fragments(), before);
+
+    cluster.edit(|inner| inner.full.clear());
+    // Postponed keys need not become cold again.
+    let report = worker.convert(COLD * 3).await;
+    assert_eq!((report.converted, report.postponed), (20, 0));
+    assert_tidy(&cluster);
+    for (n, data) in data.iter().enumerate() {
+        assert_eq!(read(&cluster, &key(n)).await.as_ref(), Some(data));
+    }
+}

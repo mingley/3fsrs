@@ -157,8 +157,16 @@ impl<C: Chains> EcStore<C> {
         layout: &Layout,
         unique: u64,
     ) -> Result<Prepared> {
-        self.fragment(source, id, expected, data, layout, Nonce::direct(unique))
-            .await
+        let nonce = Nonce::direct(unique);
+        let stripe = self.encode(id, expected, data, layout, nonce)?;
+        let stored = self.store(source, id, stripe).await;
+        if let Err((error, stripe)) = &stored
+            && error.code() == StatusCode::NoSpace
+        {
+            // Do not let failed attempts fill up the chains that have room.
+            self.abandon(source, id, stripe).await;
+        }
+        stored.map_err(|(error, _)| error)
     }
 
     /// Replace version `base` of a key with a stripe holding the same data.
@@ -170,25 +178,36 @@ impl<C: Chains> EcStore<C> {
         data: &Bytes,
         layout: &Layout,
     ) -> Result<Sealed> {
-        let stripe = self
-            .fragment(source, id, base, data, layout, Nonce::conversion(layout))
-            .await?;
+        // After a failure the fragments stay. The next attempt has the same
+        // names, and another worker may be about to use them.
+        let stripe = self.encode(id, base, data, layout, Nonce::conversion(layout))?;
+        let stored = self.store(source, id, stripe).await;
+        let stripe = stored.map_err(|(error, _)| error)?;
         self.seal(source, id, &stripe).await
     }
 
-    async fn fragment(
+    fn encode(
         &self,
-        source: ChainId,
         id: &ChunkId,
         base: ChunkVer,
         data: &Bytes,
         layout: &Layout,
         nonce: Nonce,
-    ) -> Result<Prepared> {
+    ) -> Result<(Descriptor, Vec<Bytes>)> {
         let len = u32::try_from(data.len())
             .map_err(|_| ThreeFsError::new(StatusCode::InvalidArgument, "value too long"))?;
         let fragments = self.code(layout.encoding)?.split(data)?;
         let stripe = Descriptor::new(layout, id, base, nonce, len, &fragments);
+        Ok((stripe, fragments))
+    }
+
+    /// Returns only after every write has ended.
+    async fn store(
+        &self,
+        source: ChainId,
+        id: &ChunkId,
+        (stripe, fragments): (Descriptor, Vec<Bytes>),
+    ) -> std::result::Result<Prepared, (ThreeFsError, Descriptor)> {
         let name = stripe.name(source, id);
         let writes =
             stripe
@@ -201,17 +220,44 @@ impl<C: Chains> EcStore<C> {
                     async move { self.put_fragment(placed.chain, &key, bytes).await }
                 });
         // Every fragment must be durable before the key can refer to them.
-        for written in join(usize::MAX, writes).await {
-            written?;
+        let written = join(usize::MAX, writes).await;
+        // A full chain matters more to the caller than one that is away.
+        let mut errors: Vec<_> = written.into_iter().filter_map(Result::err).collect();
+        let full = errors.iter().position(|e| e.code() == StatusCode::NoSpace);
+        if errors.is_empty() {
+            return Ok(Prepared(stripe));
         }
-        Ok(Prepared(stripe))
+        Err((errors.swap_remove(full.unwrap_or(0)), stripe))
+    }
+
+    /// Remove the fragments of a stripe that will not be sealed, as far as
+    /// possible. The worker finds the rest.
+    async fn abandon(&self, source: ChainId, id: &ChunkId, stripe: &Descriptor) {
+        // Unless an earlier call with the same number has sealed it.
+        match self.chains.read(source, id, 0, 0).await {
+            Ok(Versioned {
+                state: State::Sealed(current),
+                ..
+            }) if current == stripe.encode() => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        self.remove_fragments(source, id, stripe).await;
+    }
+
+    async fn remove_fragments(&self, source: ChainId, id: &ChunkId, stripe: &Descriptor) {
+        let name = stripe.name(source, id);
+        let removals = stripe.fragments.iter().enumerate().map(|(index, placed)| {
+            let key = name.fragment(index);
+            async move { self.remove_fragment(placed.chain, &key, None).await }
+        });
+        join(usize::MAX, removals).await;
     }
 
     /// Make a prepared stripe the value of its key, if the key is still at the
     /// version that it was prepared for.
     pub async fn seal(&self, source: ChainId, id: &ChunkId, stripe: &Prepared) -> Result<Sealed> {
         let Prepared(stripe) = stripe;
-        let name = stripe.name(source, id);
         let seal = Change::Seal(stripe.encode());
         let Err(error) = self.chains.update(source, id, stripe.base, seal).await else {
             return Ok(Sealed::Yes);
@@ -230,11 +276,7 @@ impl<C: Chains> EcStore<C> {
         }
         // The version has moved on, so nothing can seal this stripe any more.
         // The worker finds whatever this best effort leaves behind.
-        let removals = stripe.fragments.iter().enumerate().map(|(index, placed)| {
-            let key = name.fragment(index);
-            async move { self.remove_fragment(placed.chain, &key, None).await }
-        });
-        join(usize::MAX, removals).await;
+        self.remove_fragments(source, id, stripe).await;
         Ok(Sealed::Superseded)
     }
 

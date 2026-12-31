@@ -172,6 +172,7 @@ fn describe(pass: &str, report: &Report) -> String {
         ("converted", report.converted),
         ("converted_bytes", report.converted_bytes),
         ("superseded", report.superseded),
+        ("postponed", report.postponed),
         ("repaired", report.repaired),
         ("rewritten", report.rewritten),
         ("removed", report.removed),
@@ -198,7 +199,7 @@ async fn once(options: &Options, out: &mut impl Write) -> Result<()> {
     for (pass, report) in [("maintain", ran.maintained), ("convert", ran.converted)] {
         let report = report.unwrap_or_default();
         writeln!(out, "{}", describe(pass, &report))?;
-        bad += report.failed + report.unrecoverable + report.skipped;
+        bad += report.failed + report.unrecoverable + report.skipped + report.postponed;
     }
     if bad > 0 {
         return Err(ThreeFsError::new(

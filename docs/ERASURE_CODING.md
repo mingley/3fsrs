@@ -23,6 +23,14 @@ worker then writes each stripe that had a fragment on a lost chain anew under th
 current table. A table change alone moves nothing: stripes on chains that still
 serve stay where they are.
 
+**When a fragment chain is full**, the worker stops converting for the chains that
+use it and reports the remaining chunks as `postponed`, in every pass until there is
+room. The file client replicates new chunks of those chains instead, and tries a
+stripe again after a minute. In a trial on six storage servers with 1 GiB for fragments
+each, a file of 6 GiB filled them up without a failed write: 7,767 chunks became
+stripes and 4,521 became copies. After the file was removed and the worker had run,
+new chunks were striped again.
+
 ## Stripes
 
 A key stays on its replicated chain for good. Its value is either data or, once
@@ -110,7 +118,8 @@ shrink after a conversion. New chunks reuse the space.
 
 Limits: tombstones of removed fragments stay in the chunk store and take 4 KiB each.
 Any target can hold fragments, with at most 1/16 of waste above 64 KiB. If the worker
-dies right after it moved a stripe, fragments on a chain that has left the table but still serves are not removed.
+dies right after it moved a stripe, fragments on a chain that has left the table but
+still serves are not removed.
 
 ## Experiment: stripe new data directly
 
@@ -183,7 +192,7 @@ every operation and finds the old value or the new one, whole.
 * The chain has a mapping, and every one of its fragment chains serves.
 
 If the fragments are not all durable within 3 s, the chunk is replicated instead, and
-so are the next ones of that chain for 10 s. A write that returned is as durable as
+so are the next ones of that chain for 10 s, or for a minute if a chain was full. A write that returned is as durable as
 the code allows: 4+2 survives the loss of two servers like three copies do, 2+1 only
 the loss of one.
 
@@ -194,11 +203,11 @@ steps of 4 MiB, three times in turn. Medians, with ranges in parentheses:
 
 | Per user byte | Three copies | 4+2 stripes |
 |---|---:|---:|
-| Written to disk | 3.06 | 1.69 (1.62–1.83) |
+| Written to disk | 3.12 (3.08–3.17) | 1.84 (1.75–1.89) |
 | Kept on disk | 3.02 | 1.57 |
 | Sent over the network | 3.01 | 1.51 |
-| CPU seconds per GiB, all processes | 6.68 (6.12–6.86) | 6.76 (6.40–6.80) |
-| Write speed, MiB/s | 435 (393–441) | 443 (395–499) |
+| CPU seconds per GiB, all processes | 6.92 (6.46–10.40) | 7.44 (5.80–8.66) |
+| Write speed, MiB/s | 495 (262–517) | 466 (355–622) |
 
 **The gain is half the traffic and half the space, not speed on this machine.** Here
 the CPU is the limit, and both ways need the same. Where disks or the network between
@@ -211,13 +220,13 @@ p50 / p99 in ms:
 
 | | Three copies | 4+2 stripes |
 |---|---:|---:|
-| Read all files once, MiB/s | 1,835 | 1,288 |
-| The same after one server was lost | 2,407 | 1,412 |
-| Read 4 KiB | 0.29 / 0.82 | 0.50 / 1.14 |
-| Read 512 KiB | 0.80 / 1.48 | 1.15 / 2.19 |
-| Read 512 KiB after one server was lost | 0.71 / 1.08 | 1.52 / 2.97 |
-| First 4 KiB change in a chunk | 5.5 / 9.8 | 12.6 / 24.8 |
-| Second change in the same chunk | 4.7 / 6.5 | 5.3 / 6.7 |
+| Read all files once, MiB/s | 1,104 | 806 |
+| The same after one server was lost | 2,289 | 1,531 |
+| Read 4 KiB | 0.20 / 0.52 | 0.45 / 1.22 |
+| Read 512 KiB | 0.81 / 1.81 | 1.10 / 3.76 |
+| Read 512 KiB after one server was lost | 0.69 / 2.07 | 1.31 / 2.64 |
+| First 4 KiB change in a chunk | 2.9 / 6.0 | 6.7 / 9.9 |
+| Second change in the same chunk | 2.9 / 4.0 | 3.1 / 4.5 |
 
 A lost server is noticed by the first read that waits 0.5 s for it. After that, reads
 rebuild its fragments at once, and one read every 10 s looks whether it is back, for

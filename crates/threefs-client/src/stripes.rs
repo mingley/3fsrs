@@ -15,6 +15,8 @@ use tokio::time::Instant;
 /// How long to write replicas after an attempt at a stripe failed. The routing
 /// usually shows by then which chain does not serve.
 const PAUSE: Duration = Duration::from_secs(10);
+/// The same after a chain of fragments was full, which lasts longer.
+const FULL_PAUSE: Duration = Duration::from_secs(60);
 
 /// The fragment chains of each replicated chain. Clones share them. Without
 /// an entry, all chunks of a chain are replicated.
@@ -79,10 +81,10 @@ impl StripeLayouts {
         Some(Arc::clone(&place.layout))
     }
 
-    pub(crate) fn pause(&self, chain: ChainId) {
+    pub(crate) fn pause(&self, chain: ChainId, full: bool) {
         let mut places = self.0.places.lock().expect("stripe layout lock");
         if let Some(place) = places.get_mut(&chain) {
-            place.not_before = Some(Instant::now() + PAUSE);
+            place.not_before = Some(Instant::now() + if full { FULL_PAUSE } else { PAUSE });
         }
     }
 

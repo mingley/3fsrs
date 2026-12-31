@@ -23,6 +23,8 @@ type Hook = Box<dyn FnOnce(&mut Inner) + Send>;
 pub struct Inner {
     pub tables: BTreeMap<ChainId, Table>,
     pub down: HashSet<ChainId>,
+    /// Chains that take no new data.
+    pub full: HashSet<ChainId>,
     pub damaged: HashSet<(ChainId, ChunkId)>,
     pub operations: usize,
     fault: Option<(usize, Fault)>,
@@ -177,6 +179,9 @@ impl Chains for &Cluster {
                     StatusCode::PreconditionFailed,
                     "moved on",
                 ));
+            }
+            if inner.full.contains(&chain) && matches!(change, Change::Put(_)) {
+                return Err(ThreeFsError::new(StatusCode::NoSpace, "full"));
             }
             let state = match change {
                 Change::Put(data) => State::Data(data),

@@ -408,9 +408,13 @@ impl<B: Coordinators> ChainStore<B> {
         let prepare = (self.values).prepare(chain, id, found.version, data, &layout, unique);
         // A chain of fragments has a single replica. Others do not wait for
         // its return.
-        let Ok(Ok(stripe)) = tokio::time::timeout(PREPARE, prepare).await else {
-            self.stripes.pause(chain);
-            return Ok(false);
+        let stripe = match tokio::time::timeout(PREPARE, prepare).await {
+            Ok(Ok(stripe)) => stripe,
+            failed => {
+                let full = matches!(failed, Ok(Err(e)) if e.code() == StatusCode::NoSpace);
+                self.stripes.pause(chain, full);
+                return Ok(false);
+            }
         };
         // Like any update, the seal applies only to the version it names. If
         // its outcome stays unknown, this looks whether the key names the
