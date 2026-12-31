@@ -111,7 +111,7 @@ async fn check<C: Chains>(store: &EcStore<C>, expected: &[Option<Bytes>]) -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stripes_outlive_failed_servers_and_moved_heads() -> Result<()> {
     let mut c = start("ec-remote").await?;
-    let mut worker = worker(connect(&c).await?);
+    let mut worker = worker(connect(&c).await?.in_background());
     let mut expected: Vec<_> = (0..COUNT).map(|i| Some(value(i))).collect();
     for (index, data) in expected.iter().enumerate() {
         let put = Change::Put(data.clone().unwrap());

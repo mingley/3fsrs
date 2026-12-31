@@ -33,6 +33,7 @@ const REROUTES: usize = 3;
 pub struct RemoteChains<D> {
     directory: D,
     local: NodeId,
+    read_flags: u32,
     routing: Mutex<Arc<Snapshot>>,
     links: Mutex<HashMap<SocketAddr, Arc<TcpTransport>>>,
 }
@@ -65,9 +66,17 @@ impl<D: Directory> RemoteChains<D> {
         Ok(Self {
             directory,
             local,
+            read_flags: 0,
             routing,
             links: Mutex::default(),
         })
+    }
+
+    /// Mark all reads as background work, for a process that serves no users.
+    #[must_use]
+    pub fn in_background(mut self) -> Self {
+        self.read_flags = ReadVersions::BACKGROUND;
+        self
     }
 
     pub fn directory(&self) -> &D {
@@ -185,6 +194,7 @@ impl<D: Directory> Chains for RemoteChains<D> {
         };
         let request = |at| ReadVersions {
             at,
+            flags: self.read_flags,
             ranges: vec![range.clone()],
         };
         let spread = crc32c(id.as_bytes()) as usize;
