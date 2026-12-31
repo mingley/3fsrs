@@ -7,14 +7,24 @@
 //! - background CR-to-EC conversion driven by `CrEcMappingInfo`;
 //! - fragment resync coordination on target failure.
 
+mod chains;
 mod codec;
 mod gf;
+mod join;
 mod kernel;
+pub mod routing;
+mod store;
+mod stripe;
+mod worker;
 
+pub use chains::{Chains, Change, Row, RowState, State, Versioned};
 pub use codec::{Recovery, ReedSolomon};
 pub use kernel::Kernel;
+pub use store::{EcStore, Sealed, Value};
+pub use stripe::{Descriptor, Layout, Nonce, Placed, StripeName};
+pub use worker::{Config, EcWorker, Group, Report};
 
-use threefs_core::{ImplementationState, Result, SubsystemInfo, ThreeFsError};
+use threefs_core::{ImplementationState, SubsystemInfo};
 
 /// Supported Reed-Solomon matrix families matching upstream `vnext`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,17 +46,6 @@ pub struct EncodingArgs {
     pub parity_fragments: u32,
 }
 
-/// Placeholder erasure-coding worker handle.
-#[derive(Debug)]
-pub struct EcWorker;
-
-impl EcWorker {
-    /// Starts an EC worker (explicitly unimplemented until Phase 7).
-    pub fn start() -> Result<Self> {
-        Err(ThreeFsError::unimplemented("threefs_ec::EcWorker::start"))
-    }
-}
-
 /// Returns subsystem metadata for `threefs-ec`.
 #[must_use]
 pub const fn subsystem_info() -> SubsystemInfo {
@@ -55,17 +54,5 @@ pub const fn subsystem_info() -> SubsystemInfo {
         upstream_path: "src/erasure_coding, src/ec_worker",
         target_phase: "Phase 7",
         state: ImplementationState::Partial,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use threefs_core::StatusCode;
-
-    #[test]
-    fn start_is_explicitly_unimplemented() {
-        let err = EcWorker::start().unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unimplemented);
     }
 }

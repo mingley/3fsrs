@@ -2,10 +2,12 @@
 
 use std::io::Write;
 
-use threefs_core::Result;
+use threefs_core::{Result, ThreeFsError};
 
 pub fn run(_args: &[String], _out: &mut impl Write) -> Result<()> {
-    threefs_ec::EcWorker::start().map(|_| ())
+    // The worker itself exists as `threefs_ec::EcWorker`. A daemon needs a
+    // client that reaches the chains of other processes.
+    Err(ThreeFsError::unimplemented("ec-worker daemon"))
 }
 
 #[cfg(test)]

@@ -12,6 +12,10 @@ description = "Pure-Rust Reed-Solomon erasure coding and CR-to-EC background wor
 [dependencies]
 bytes.workspace = true
 threefs-core.workspace = true
+threefs-mgmtd.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 # `deny` instead of the workspace's `forbid`, so that the kernel module alone
 # can opt in to vector instructions. See AGENTS.md for the conditions.

@@ -354,6 +354,8 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "threefs-core",
+ "threefs-mgmtd",
+ "tokio",
 ]
 
 [[package]]

@@ -1,7 +1,83 @@
 # Erasure coding
 
-`threefs-ec` has a Reed-Solomon codec. The worker that moves replicated chunks
-to erasure-coded fragments is not implemented yet, and `EcWorker::start` says so.
+`threefs-ec` has a Reed-Solomon codec, a store that reads and writes striped
+values, and a worker that turns cold replicated chunks into stripes and keeps the
+stripes healthy.
+
+**Not connected yet:** the store and worker run on the `Chains` trait. So far only
+the in-memory chains of the tests implement it, because the replicated storage
+service lacks conditional updates. `threefs ec-worker` still reports that it is
+unimplemented.
+
+## Stripes
+
+A key stays on its replicated chain for good. Its value is either data or, once
+striped, a small **descriptor**: the code, the value's length, and the chain and
+CRC32C of each fragment. Every reader and writer therefore still agrees on one
+linearizable key, and a stripe replaces the copies of the data in a single step.
+
+Each fragment is an ordinary value on its own chain. Its key holds the source
+chain, the source key, the **version of the key the stripe was made from**, a
+nonce and the fragment's index. Stripes are immutable.
+
+### Converting
+
+1. Read the key at version `v`, encode, and store all `k + m` fragments durably.
+2. Replace the data by the descriptor, on the condition that the key is still at
+   version `v`.
+
+If the key changed meanwhile, step 2 fails and the newer value stands. Conversion
+is deterministic, so two workers that convert the same version write the same
+fragments under the same names. A key counts as cold once a worker has seen the
+same version for `cold_after`. That needs no timestamps in storage and no clock
+agreement, but a restarted worker waits again.
+
+### Cleaning up without an intent log
+
+DeepSeek 3FS records a garbage-collection entry on the replicated chain before it
+writes fragments. Here the fragments describe themselves, so no such write is
+needed. The worker lists a source chain and its fragment chains side by side,
+in the same key order, and compares:
+
+* A fragment whose stripe the key does not name, and whose base version is
+  older than the key, is **dead**. Only a seal at that version could have made it
+  live. It is removed at once.
+* If the base version is still current, a writer may be about to seal it. After
+  `orphan_after` the worker first rewrites the key's own value conditionally. This
+  moves the version on, so the late seal must fail. Only then are the fragments
+  removed. No clock has to be right for this to be safe.
+* A fragment that a descriptor names but its chain lacks is **rebuilt** from any
+  `k` others, checked against the descriptor's CRC32C and stored again. This is
+  how a replaced disk refills.
+* With `verify`, every fragment is also read and checked. A value with a damaged
+  fragment moves to a new stripe.
+* If more than `m` fragments are gone, the stripe is reported as unrecoverable
+  and its survivors are kept, in case a disk returns.
+
+The price is a listing of every fragment chain in each pass, instead of a list of
+pending entries. Listings carry no data.
+
+### Reading and writing
+
+A read fetches the data fragments that hold the wanted bytes. For any that fail it
+fetches the same byte range of `k` others and decodes. If fragments vanish because
+the key was just replaced, the read starts again from the new value. Partial
+writes to a striped key are refused by storage. `EcStore::replicate` turns the key
+back into data first.
+
+### Tests
+
+`crates/threefs-ec/tests/worker.rs` injects a crash or a lost message, before and
+after its effect, at **every** operation of a conversion and of a rebuild. It
+also places a competing update before every operation of a conversion and a read,
+and runs 300 seeded schedules of two workers with one writer. After each case the
+values must be exact, every live stripe complete and no other fragment stored.
+Removing the fence, the waiting period, the version check or the wait for durable
+fragments makes these tests fail.
+
+Limits: tombstones of removed fragments stay in the chunk store, and a chain with
+1 MiB slots gives each fragment a whole slot, so fragment chains need smaller
+slots before striping saves space on disk.
 
 ## The codec
 
