@@ -38,6 +38,7 @@ pub use file::File;
 pub use remote::RemoteMeta;
 pub use storage::StoredFiles;
 pub use trash::Emptied;
+#[cfg(all(target_os = "linux", feature = "fuse"))]
 pub(crate) use trash::may_discard;
 
 use crate::codec::invalid;
