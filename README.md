@@ -22,6 +22,7 @@ Run `threefs status` for per-crate progress and see the
 
 | Document | Purpose |
 | --- | --- |
+| [Operator's guide](docs/OPERATIONS.md) | Install, grow, repair, back up and upgrade a cluster, with service units and a container image |
 | [Specification](docs/SPEC.md) | Scope, clean-room Rust rules, consistency invariants, portability matrix, performance gates |
 | [Architecture](docs/ARCHITECTURE.md) | Upstream `3FS` (`vnext`) to `threefs-*` crate mapping, data flows, and Rust design boundaries |
 | [Role changes and recovery](docs/RECONFIGURATION.md) | Safety argument, upstream comparison and limits of local authority |
@@ -59,6 +60,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | `threefs-gc` | [Garbage collection](docs/GARBAGE_COLLECTION.md): cache eviction with LRU/TTL and hotspot stats, orphaned file chunks, BlobKV compaction schedule |
 | `threefs-client` | Async FS client, KVCache chunk-direct SDK, BlobKV client, FUSE mount, and batched I/O for other programs |
 | `threefs-cli` | Local `threefs` binary for chunk operations, replicated storage, management and subsystem status |
+| `threefs-deploy` | In [`deploy/`](deploy): service units, example configuration, container image, and a tool that plans chains |
 
 ## Local setup
 

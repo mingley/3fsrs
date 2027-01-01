@@ -1,0 +1,18 @@
+[package]
+name = "threefs-deploy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Plans the chains of a 3fsrs cluster"
+
+[dependencies]
+serde_json.workspace = true
+threefs-core.workspace = true
+threefs-mgmtd.workspace = true
+
+[lints]
+workspace = true

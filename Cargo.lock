@@ -575,6 +575,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "threefs-deploy"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "threefs-core",
+ "threefs-mgmtd",
+]
+
+[[package]]
 name = "threefs-ec"
 version = "0.0.1"
 dependencies = [

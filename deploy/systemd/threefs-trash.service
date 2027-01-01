@@ -1,0 +1,31 @@
+[Unit]
+Description=3fsrs removal of expired trash
+Documentation=https://github.com/mingley/3fsrs/blob/main/docs/OPERATIONS.md
+Wants=network-online.target
+After=network-online.target
+# Keep trying. A server may have to wait for an election or a lease.
+StartLimitIntervalSec=0
+
+[Service]
+User=threefs
+Group=threefs
+EnvironmentFile=/etc/threefs/cluster.env
+EnvironmentFile=/etc/threefs/trash.env
+ExecStart=/usr/local/bin/threefs fs trash-clean cluster:${MANAGERS} ${EVERY}
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

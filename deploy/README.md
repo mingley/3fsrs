@@ -1,0 +1,11 @@
+# Deploying 3fsrs
+
+The [operator's guide](../docs/OPERATIONS.md) explains how to use these files.
+
+| Path | What it is |
+| --- | --- |
+| `systemd/` | One unit per kind of process |
+| `etc/threefs/` | Example configuration that the units read |
+| `sysusers.d/`, `tmpfiles.d/` | The service user and its directories |
+| `container/` | An image, and a trial cluster for Docker Compose |
+| `src/` | `threefs-deploy`, which plans chains for new and lost disks |

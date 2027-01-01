@@ -1,0 +1,24 @@
+# The instance is the escaped path, see systemd-escape --path. For /mnt/3fs:
+# systemctl enable --now threefs-mount@mnt-3fs
+[Unit]
+Description=3fsrs mount at %f
+Documentation=https://github.com/mingley/3fsrs/blob/main/docs/OPERATIONS.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/threefs/cluster.env
+EnvironmentFile=/etc/threefs/mount.env
+# A process that was killed leaves a dead mount behind.
+ExecStartPre=-/usr/bin/umount --lazy %f
+ExecStart=/usr/local/bin/threefs fuse cluster:${MANAGERS} %f $OPTIONS
+# Units that need the files can name this one in After= and Requires=.
+ExecStartPost=/usr/bin/timeout 60 /bin/sh -c 'until mountpoint --quiet "$0"; do sleep 0.1; done' %f
+ExecStopPost=-/usr/bin/umount --lazy %f
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

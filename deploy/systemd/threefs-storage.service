@@ -1,0 +1,35 @@
+[Unit]
+Description=3fsrs storage server
+Documentation=https://github.com/mingley/3fsrs/blob/main/docs/OPERATIONS.md
+Wants=network-online.target
+After=network-online.target
+# Keep trying. A server may have to wait for an election or a lease.
+StartLimitIntervalSec=0
+
+[Service]
+User=threefs
+Group=threefs
+EnvironmentFile=/etc/threefs/cluster.env
+EnvironmentFile=/etc/threefs/storage.env
+ExecStart=/usr/local/bin/threefs storage run ${MANAGERS} ${CLUSTER} ${NODE} $TARGETS --client ${CLIENT} --peer ${PEER} $OPTIONS
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/srv/threefs
+# It finishes current requests and hands its chains over.
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

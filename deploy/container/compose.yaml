@@ -1,0 +1,85 @@
+# A cluster on one machine, to try 3fsrs out. It has no certificates and keeps
+# every replica on the same disk. docs/OPERATIONS.md has the first steps.
+name: threefs
+
+x-managers: &managers 10.99.0.11:7700,10.99.0.12:7700,10.99.0.13:7700
+x-metas: &metas 1=10.99.0.31:7900,2=10.99.0.32:7900,3=10.99.0.33:7900
+
+x-service: &service
+  image: threefs
+  build:
+    context: ../..
+    dockerfile: deploy/container/Dockerfile
+  restart: unless-stopped
+  stop_grace_period: 60s
+
+services:
+  manager-1:
+    <<: *service
+    command: [mgmtd, run, /data/manager, 10.99.0.11:7700]
+    volumes: [manager-1:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.11 } }
+  manager-2:
+    <<: *service
+    command: [mgmtd, run, /data/manager, 10.99.0.12:7700]
+    volumes: [manager-2:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.12 } }
+  manager-3:
+    <<: *service
+    command: [mgmtd, run, /data/manager, 10.99.0.13:7700]
+    volumes: [manager-3:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.13 } }
+
+  storage-1:
+    <<: *service
+    command: [storage, run, *managers, "77", "1", 101=/data/101, --client, 10.99.0.21:7800, --peer, 10.99.0.21:7801, --allow-remote]
+    volumes: [storage-1:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.21 } }
+  storage-2:
+    <<: *service
+    command: [storage, run, *managers, "77", "2", 201=/data/201, --client, 10.99.0.22:7800, --peer, 10.99.0.22:7801, --allow-remote]
+    volumes: [storage-2:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.22 } }
+  storage-3:
+    <<: *service
+    command: [storage, run, *managers, "77", "3", 301=/data/301, --client, 10.99.0.23:7800, --peer, 10.99.0.23:7801, --allow-remote]
+    volumes: [storage-3:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.23 } }
+
+  meta-1:
+    <<: *service
+    command: [meta, run, "1", /data/meta, *metas, *managers, "1"]
+    volumes: [meta-1:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.31 } }
+  meta-2:
+    <<: *service
+    command: [meta, run, "2", /data/meta, *metas, *managers, "1"]
+    volumes: [meta-2:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.32 } }
+  meta-3:
+    <<: *service
+    command: [meta, run, "3", /data/meta, *metas, *managers, "1"]
+    volumes: [meta-3:/data]
+    networks: { cluster: { ipv4_address: 10.99.0.33 } }
+
+  # For commands: docker compose run --rm -T cli mgmtd check MANAGERS
+  cli:
+    <<: *service
+    restart: "no"
+    profiles: [cli]
+    networks: [cluster]
+
+networks:
+  cluster:
+    ipam: { config: [{ subnet: 10.99.0.0/24 }] }
+
+volumes:
+  manager-1:
+  manager-2:
+  manager-3:
+  storage-1:
+  storage-2:
+  storage-3:
+  meta-1:
+  meta-2:
+  meta-3:

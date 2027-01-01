@@ -12,6 +12,7 @@ members = [
     "crates/threefs-gc",
     "crates/threefs-client",
     "crates/threefs-cli",
+    "deploy",
 ]
 resolver = "3"
 
