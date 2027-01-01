@@ -320,3 +320,189 @@ mod faults {
         Ok(())
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_that_was_enabled_again_at_once_returns_too() -> Result<()> {
+    let c = cluster("enabled", 3).await?;
+    let quickly = || {
+        c.manager.apply(Command::DisableTarget(id(2)))?;
+        c.manager.apply(Command::EnableTarget(id(2)))
+    };
+    // This is no request to come back from a later failure.
+    quickly()?;
+    c.settle().await;
+    assert_eq!(c.serving(), [1, 2, 3]);
+    c.servers[&2].fail_target(id(2), "bad disk").await?;
+    c.settle_except(2).await;
+    pass(&c, 10 * LIMIT).await;
+    // Nor is this, as the target is not disabled.
+    c.manager.apply(Command::EnableTarget(id(2)))?;
+    pass(&c, 10 * LIMIT).await;
+    assert_eq!(c.serving().len(), 2);
+    assert!(trouble(&c, 2).contains("waits for an operator"));
+    c.write(1, "k", 2, "two").await?;
+    quickly()?;
+    c.settle().await;
+    assert_eq!(c.serving().len(), 3);
+    c.check("k", Some("two")).await;
+    Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+mod slow {
+    use std::sync::mpsc::Sender;
+    use std::time::Duration;
+
+    use super::*;
+    use threefs_storage::{Opening, StorageConfig, TargetPath, hang_opening};
+
+    /// Real time, also for a disk that is fine. One that misses it under load
+    /// joins later, which the tests cannot tell apart.
+    fn impatient(c: &Cluster, node: u32) -> StorageConfig {
+        StorageConfig {
+            disk_timeout: Duration::from_millis(200),
+            peer_timeout: Duration::from_secs(1),
+            ..config(&c.root, node, false)
+        }
+    }
+
+    /// Start server 2 again while its disk does not answer.
+    async fn restart(c: &mut Cluster, at: Opening) -> Result<Sender<()>> {
+        c.kill(2);
+        c.expire().await;
+        c.settle().await;
+        c.close(2).await;
+        let release = hang_opening(&c.path(2), at);
+        c.start_with(impatient(c, 2)).await?;
+        Ok(release)
+    }
+
+    async fn rounds(c: &Cluster, count: u32) {
+        for _ in 0..count {
+            let _ = c.round().await;
+        }
+    }
+
+    /// Repeat until something happened that needs real time.
+    async fn until(c: &Cluster, mut done: impl FnMut(&Cluster) -> bool) {
+        for _ in 0..1000 {
+            if done(c) {
+                return;
+            }
+            rounds(c, 1).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{}", trouble(c, 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disk_that_is_slow_to_open_joins_when_it_is_ready() -> Result<()> {
+        let mut c = cluster("slow", 3).await?;
+        let steps = [Opening::Identity, Opening::Engine, Opening::End];
+        for (n, at) in steps.into_iter().enumerate() {
+            // It is the only target of its server.
+            let release = restart(&mut c, at).await?;
+            rounds(&c, 5).await;
+            assert!(!c.serving().contains(&2));
+            let status = c.servers[&2].status().remove(0);
+            assert!(!status.waiting && !status.reads, "{status:?}");
+            assert!(trouble(&c, 2).contains("still being opened, returns by itself"));
+            let data = ["two", "six", "ten"][n];
+            let head = c.serving()[0];
+            c.write(head, "k", n as u64 + 2, data).await?;
+            // A second attempt would not hang.
+            c.servers[&2].reopen_target(id(2))?;
+            rounds(&c, 5).await;
+            assert!(trouble(&c, 2).contains("still being opened, about to return"));
+            drop(release);
+            until(&c, |c| c.serving().len() == 3).await;
+            c.settle().await;
+            c.check("k", Some(data)).await;
+            assert_eq!(trouble(&c, 2), "");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_disk_that_turns_out_to_be_bad_waits_for_an_operator() -> Result<()> {
+        let mut c = cluster("slow-bad", 3).await?;
+        let (disk, kept) = (c.path(2), c.root.join("kept"));
+        for other in [None, Some(id(9))] {
+            let release = restart(&mut c, Opening::Identity).await?;
+            rounds(&c, 3).await;
+            fs::rename(&disk, &kept)?;
+            fs::create_dir(&disk)?;
+            if let Some(other) = other {
+                format_target(&disk, CLUSTER, other, LAYOUT)?;
+            }
+            drop(release);
+            until(&c, |c| trouble(c, 2).contains("waits for an operator")).await;
+            let reason = if other.is_some() {
+                "instead of"
+            } else {
+                "no formatted disk"
+            };
+            assert!(trouble(&c, 2).contains(reason), "{}", trouble(&c, 2));
+            assert_eq!(fs::read_dir(&disk)?.count(), usize::from(other.is_some()));
+            fs::remove_dir_all(&disk)?;
+            fs::rename(&kept, &disk)?;
+            rounds(&c, 5).await;
+            assert_eq!(c.serving().len(), 2, "not without a request");
+            c.servers[&2].reopen_target(id(2))?;
+            until(&c, |c| c.serving().len() == 3).await;
+            c.settle().await;
+        }
+        c.check("k", Some("one")).await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disk_that_opens_after_its_target_was_disabled_is_closed() -> Result<()> {
+        let mut c = cluster("slow-disabled", 3).await?;
+        let release = restart(&mut c, Opening::End).await?;
+        c.manager.apply(Command::DisableTarget(id(2)))?;
+        rounds(&c, 5).await;
+        assert!(!is_free(&c, 2), "still opening");
+        drop(release);
+        until(&c, |c| is_free(c, 2)).await;
+        rounds(&c, 5).await;
+        assert!(is_free(&c, 2) && trouble(&c, 2).contains("once it is enabled"));
+        c.manager.apply(Command::EnableTarget(id(2)))?;
+        until(&c, |c| c.serving().len() == 3).await;
+        c.settle().await;
+        c.check("k", Some("one")).await;
+        Ok(())
+    }
+
+    /// The other target of the server serves, and a shutdown hands it over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_serves_and_stops_while_a_disk_hangs() -> Result<()> {
+        let mut c = cluster("slow-stop", 3).await?;
+        c.kill(2);
+        c.expire().await;
+        c.settle().await;
+        c.close(2).await;
+        let mut settings = impatient(&c, 2);
+        let (second, path) = (id(12), c.root.join("second"));
+        format_target(&path, CLUSTER, second, LAYOUT)?;
+        settings.targets.push(TargetPath {
+            id: second,
+            path: path.clone(),
+        });
+        let release = hang_opening(&path, Opening::Engine);
+        c.start_with(settings).await?;
+        until(&c, |c| c.serving().len() == 3).await;
+        let server = c.servers.remove(&2).unwrap();
+        let hung = server.status().remove(1);
+        assert!(
+            hung.trouble
+                .is_some_and(|t| t.message().contains("still being opened"))
+        );
+        let stop = tokio::time::timeout(Duration::from_secs(30), server.shutdown());
+        let error = stop.await.expect("it waits for the disk").unwrap_err();
+        assert!(error.message().contains("still being opened"), "{error}");
+        assert_eq!(c.serving().len(), 2, "handed over");
+        drop(release);
+        Ok(())
+    }
+}

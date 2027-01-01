@@ -37,6 +37,8 @@ pub struct Member {
     pub state: PublicTargetState,
     /// The operator wants it out of service. Its server has to give it up.
     pub disabled: bool,
+    /// The routing version in which the operator last ended that. Zero if never.
+    pub enabled: RoutingInfoVersion,
     /// Serves the typed client API.
     pub client: SocketAddr,
     /// Serves replication. Expose it to other storage servers only.

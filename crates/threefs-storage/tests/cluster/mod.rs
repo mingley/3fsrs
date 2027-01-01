@@ -129,6 +129,7 @@ impl Manager {
                     node: info.node,
                     state: info.public,
                     disabled: info.disabled,
+                    enabled: info.enabled,
                     client,
                     peer,
                 }

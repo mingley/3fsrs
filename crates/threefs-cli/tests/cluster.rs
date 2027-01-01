@@ -3,7 +3,8 @@
 //! in turn, and once the leading manager with it, while clients keep writing.
 //! In the end every replica must hold every acknowledged write. Another test
 //! takes targets out and back in while all processes keep running, and one
-//! starts a server that has lost one of its disks.
+//! starts a server that has lost one of its disks. On Linux, where it may mount,
+//! another one starts a server with a disk that hangs.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -658,6 +659,134 @@ async fn a_server_starts_without_one_of_its_disks() -> Result<()> {
     fs::rename(&disk, disk.with_file_name("other"))?;
     refused(&site, "no target can be opened");
     assert!(!disk.exists() && !second.exists());
+    Ok(())
+}
+
+/// A file system whose process can be stopped. Until it goes on, everybody who
+/// touches the file system waits in the kernel, as with a disk that hangs.
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+struct HangingDisk(Child, PathBuf);
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+impl HangingDisk {
+    /// `None` without the right to mount.
+    fn new(data: &str, path: PathBuf) -> Option<Self> {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let mask = status.lines().find_map(|line| line.strip_prefix("CapEff:"));
+        let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
+        if mask & (1 << 21) == 0 || !std::path::Path::new("/dev/fuse").exists() {
+            eprintln!("not run: this needs /dev/fuse and CAP_SYS_ADMIN");
+            return None;
+        }
+        fs::create_dir(&path).unwrap();
+        // Nothing may be answered from a cache of names.
+        let mut command = cli(&["fuse", data, path.to_str().unwrap(), "--timeout=0"]);
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let output = child.stdout.take().unwrap();
+        let disk = Self(child, path);
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line).unwrap();
+        assert!(line.starts_with("mounted on "), "{line}");
+        Some(disk)
+    }
+
+    fn signal(&self, signal: &str) {
+        let pid = self.0.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status();
+        assert!(sent.unwrap().success());
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+impl Drop for HangingDisk {
+    fn drop(&mut self) {
+        // Whoever waits gets an error from this.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = Command::new("umount").arg("-l").arg(&self.1).status();
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_starts_while_one_of_its_disks_hangs() -> Result<()> {
+    const ALONE: ChainId = ChainId(2);
+    let mut site = Site::new(false)?;
+    let root = site._root.0.clone();
+    let data = root.join("slow-data");
+    let Some(disk) = HangingDisk::new(data.to_str().unwrap(), root.join("slow")) else {
+        return Ok(());
+    };
+    let (slow, log) = (disk.1.join("target12"), root.join("log"));
+    format(&["storage", "format", slow.to_str().unwrap(), "77", "12"]);
+    site.storage[1].terminate();
+    site.storage[1].log = Some(log.clone());
+    let slow = format!("12={}", slow.display());
+    site.storage[1].args.insert(6, slow);
+    site.storage[1].restart();
+    for command in [
+        r#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#,
+        r#"{"SetChain":{"id":2,"targets":[12]}}"#,
+    ] {
+        let command = serde_json::from_str(command).unwrap();
+        site.client.apply(&command, BUDGET).await?;
+    }
+    let client = StorageClient::new(Arc::clone(&site.routes), ClientConfig::default())?;
+    let lane = client.lane()?;
+    let put = async |chain, n: u64| {
+        let request = WriteChunk {
+            at: ChainEpoch {
+                chain,
+                version: ChainVersion(0),
+            },
+            chunk: ChunkId::new(b"key"),
+            tag: lane.tag(),
+            flags: 0,
+            offset: 0,
+            data: value(n),
+        };
+        client.call(request, BUDGET).await.map(drop)
+    };
+    for chain in [CHAIN, ALONE] {
+        put(chain, 1).await?;
+    }
+    site.serving(&[1, 2, 3]).await;
+
+    site.storage[1].kill();
+    disk.signal("-STOP");
+    // The second time, a process that waits for the disk was told to end.
+    for n in 2..4 {
+        site.storage[1].restart();
+        site.serving(&[1, 2, 3]).await;
+        put(CHAIN, n).await?;
+        eventually(async || {
+            let text = fs::read_to_string(&log)?;
+            let waits = text.lines().any(|line| {
+                line.starts_with("target 12: does not serve")
+                    && line.contains("still being opened")
+                    && line.contains("returns by itself")
+            });
+            waits.then_some(()).ok_or_else(|| not_yet(text))
+        })
+        .await;
+        if n == 2 {
+            site.storage[1].terminate();
+        }
+    }
+    disk.signal("-CONT");
+    let request = ReadChunks {
+        at: ChainEpoch {
+            chain: ALONE,
+            version: ChainVersion(0),
+        },
+        ..read(&ChunkId::new(b"key"), ChainVersion(0))
+    };
+    let found = client.call(request, BUDGET).await?.values.remove(0);
+    assert_eq!(found.as_deref().map(parse), Some(1));
+    put(ALONE, 4).await?;
+    site.verify(&BTreeMap::from([(ChunkId::new(b"key"), 3)]))
+        .await;
+    site.storage[1].terminate();
     Ok(())
 }
 

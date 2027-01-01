@@ -57,6 +57,10 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn is_zero(version: &RoutingInfoVersion) -> bool {
+    version.0 == 0
+}
+
 pub(crate) fn check_tags(tags: &Tags) -> Result<()> {
     if tags.len() > MAX_TAGS
         || tags
@@ -78,6 +82,11 @@ pub struct Target {
     /// again, no other report about it has an effect.
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+    /// The routing version in which it was last enabled after that. Tells its
+    /// node that an operator wants it back, even if the node never saw it
+    /// disabled. Zero if that has not happened.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub enabled: RoutingInfoVersion,
     /// Identifies the disk that first registered this target.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub disk: String,
@@ -468,6 +477,7 @@ impl RoutingInfo {
                         local: Local::Online,
                         public: Public::Waiting,
                         disabled: false,
+                        enabled: Default::default(),
                         disk: disk.clone(),
                         fault: None,
                     });
@@ -571,6 +581,7 @@ impl RoutingInfo {
                         local: Local::Online,
                         public: Public::Waiting,
                         disabled: false,
+                        enabled: Default::default(),
                         disk: String::new(),
                         fault: None,
                     },
@@ -699,7 +710,12 @@ impl RoutingInfo {
                 self.targets.get_mut(&id).ok_or_else(missing)?.disabled = true;
             }
             Command::EnableTarget(id) => {
-                self.targets.get_mut(&id).ok_or_else(missing)?.disabled = false;
+                let next = self.version.0.checked_add(1).ok_or_else(exhausted)?;
+                let target = self.targets.get_mut(&id).ok_or_else(missing)?;
+                // A repeated command must not count as another request.
+                if std::mem::take(&mut target.disabled) {
+                    target.enabled = RoutingInfoVersion(next);
+                }
             }
             Command::RemoveTarget(id) => {
                 if self.targets.get(&id).ok_or_else(missing)?.chain.is_some() {
@@ -1368,6 +1384,10 @@ mod tests {
         r.apply(online.clone())?;
         assert_eq!(r.targets[&C].public, Public::Offline);
         r.apply(EnableTarget(C))?;
+        assert_eq!(r.targets[&C].enabled, r.version);
+        let enabled = r.clone();
+        r.apply(EnableTarget(C))?;
+        assert_eq!(r, enabled, "a repetition is not another request");
         r.apply(see(&r, NodeId(3), C, Local::Online))?;
         assert_eq!(r.targets[&C].public, Public::Syncing);
 

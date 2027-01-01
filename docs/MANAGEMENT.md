@@ -50,8 +50,11 @@ snapshots. The cost is that we have to test it as hard as its users would.
 - **Disabling.** A disabled node gets no further lease and goes offline when
   its last one ends. A disabled target stops counting once its node reports
   that it stopped. Its server then closes the directory, and opens it again when
-  the target is enabled, also if the target had failed. A change that is undone
-  before the next heartbeat goes unnoticed, so wait until the target is offline.
+  the target is enabled, also if the target had failed. The routing table keeps
+  the version in which a target was last enabled. So the server brings back a
+  failed target even if it was disabled and enabled between two heartbeats. A
+  target that serves may not notice such a short change, so wait until it is
+  offline before you touch its disk.
 - **Chains.** A target must be offline before it can leave a chain, as it
   could otherwise answer reads from the old epoch.
 - **Chain tables.** Files record the table version that placed them, so the

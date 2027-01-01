@@ -554,6 +554,7 @@ mod tests {
                     public: *state,
                     local: LocalTargetState::Online,
                     disabled: false,
+                    enabled: Default::default(),
                     disk: String::new(),
                     fault: None,
                 };

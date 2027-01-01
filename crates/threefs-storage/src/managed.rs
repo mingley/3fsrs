@@ -99,6 +99,7 @@ fn convert(cluster: u64, routing: &RoutingInfo) -> Snapshot {
             node: info.node,
             state: info.public,
             disabled: info.disabled,
+            enabled: info.enabled,
             client: numeric(node.addr.as_ref()),
             peer: numeric(node.peer_addr.as_ref().or(node.addr.as_ref())),
         }

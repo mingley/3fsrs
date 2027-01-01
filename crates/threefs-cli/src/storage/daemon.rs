@@ -70,11 +70,13 @@ no answer for that long or has lost the connection to one of them, unless it is
 the last one of its chain. The other targets keep serving.
 
 A server starts without the targets whose disk is missing or cannot be read, if
-at least one is left. Standard error names each, and its directory is not touched.
+any is left. Standard error names each, and its directory is not touched.
 Such a target waits for you as described below, also if the disk appears later. But
 a server does not start if a directory holds the disk of another target or cluster,
 if another process uses a disk, or if the managers know another or a newer disk of
-a target.
+a target. It also starts without targets that take longer than 10 s to open, even if
+none is left. Standard error says that they are `still being opened`, and they join
+by themselves once they are ready.
 
 A target that left returns without a restart. The server opens its directory
 again and copies what it missed. After a lost connection or a hang that ended
@@ -376,7 +378,7 @@ async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
         result = server.shutdown() => {
             if let Err(error) = result {
                 // Just as safe, only slower for the others.
-                let _ = writeln!(io::stderr(), "stopped without handing over: {error}");
+                let _ = writeln!(io::stderr(), "did not stop cleanly: {error}");
             }
             Ok(())
         }

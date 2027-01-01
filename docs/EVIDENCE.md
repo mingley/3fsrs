@@ -238,7 +238,13 @@ a rolled back disk. Dropping the page cache is not tested. In
 `crates/threefs-cli/tests/cluster.rs` targets are disabled and enabled, and the data
 of one is overwritten, while three server processes keep running under load. A
 server process that was killed starts again with an empty directory in the place of
-one of its two disks, and gets the disk back later. No test makes a
+one of its two disks, and gets the disk back later. Another one starts while one
+of its disks hangs. That disk is a directory on a `threefs fuse` mount whose
+process is stopped, so the server waits in the kernel. It serves with its other
+disk, ends on request, starts again, and takes the target in once the mount goes
+on. This needs Linux and the right to mount, and is skipped otherwise.
+`tests/comeback.rs` lets the opening hang before the identity is read, before the
+engine is opened and at its end. No test makes a
 disk fail a sync underneath a running server. They fail the target by hand
 instead. `cargo test --locked -p threefs-cli --test cluster` starts three
 managers and three storage servers as processes. It kills each storage server

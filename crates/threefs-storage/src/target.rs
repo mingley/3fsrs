@@ -22,6 +22,9 @@ use threefs_core::{
 use threefs_proto::services::{ChainSpace, Room};
 
 use crate::access::AccessLog;
+use crate::comeback::too_early;
+use crate::epoch::unavailable;
+use crate::faults::{self, Opening};
 use crate::forget::Graves;
 use crate::health::Health;
 use crate::ledger::Ledger;
@@ -201,17 +204,6 @@ impl Record {
     }
 }
 
-/// What the disk in this directory says about itself. Only reads. The outer
-/// error means that it is a disk, but another one.
-pub(crate) fn identify(dir: &Path, cluster: u64, id: TargetId) -> Result<Result<Claim>> {
-    let record = match load(&dir.join(FILE), id) {
-        Ok(record) => record,
-        Err(error) => return Ok(Err(error)),
-    };
-    record.expect(cluster, id)?;
-    Ok(Ok(record.claim()))
-}
-
 /// Prepare an empty directory as a new disk for `target`. A server refuses a
 /// directory without this step, so an unmounted or wiped disk cannot pass for
 /// a replica that holds no chunks. The layout is fixed from here on, see
@@ -312,6 +304,7 @@ impl Target {
         let path = dir.join(FILE);
         let record = load(&path, id)?;
         record.expect(cluster, id)?;
+        faults::opening(dir, Opening::Engine);
         let blank = record.contents == Contents::Blank;
         if !blank && !matches!(regular(&dir.join("metadata.wal"))?, Some(1..)) {
             return Err(refuse(format!("{id} lost its chunk metadata")));
@@ -320,6 +313,13 @@ impl Target {
         if blank && engine.used_slots() != 0 {
             return Err(refuse(format!("{id} holds chunks of an unknown chain")));
         }
+        // All of this may have taken long. Only now that the engine is locked is
+        // it certain that nobody else changes the record, or has put another
+        // disk here. It would be written back as it was read before.
+        if load(&path, id)? != record {
+            return Err(unavailable(format!("{id} was in use while it was opened")));
+        }
+        faults::opening(dir, Opening::End);
         let identity = Arc::new(Identity {
             path,
             changing: Mutex::default(),
@@ -344,16 +344,38 @@ impl Target {
         })
     }
 
-    /// Like [`Self::open`], for a disk that this process had open before.
-    /// `Unavailable` means that something still uses it.
+    /// Like [`Self::open`], for the start of a server. The inner error concerns
+    /// only this disk, and the server can do without it. The outer one means that
+    /// the server should not run like this: somebody mixed up the disks, or
+    /// another process uses this one.
+    pub fn start(
+        dir: &Path,
+        cluster: u64,
+        id: TargetId,
+        disk_timeout: Duration,
+    ) -> Result<Result<Self>> {
+        faults::opening(dir, Opening::Identity);
+        match load(&dir.join(FILE), id) {
+            Ok(record) => record.expect(cluster, id)?,
+            Err(error) => return Ok(Err(error)),
+        }
+        match Self::open(dir, cluster, id, disk_timeout, Arc::default()) {
+            Err(error) if too_early(&error) => Err(error),
+            result => Ok(result),
+        }
+    }
+
+    /// Like [`Self::open`], for a disk that this process had open before, or
+    /// could not open. `Unavailable` means that something still uses it.
     pub fn reopen(
         dir: &Path,
         cluster: u64,
+        id: TargetId,
         disk_timeout: Duration,
-        before: &Claim,
+        before: Option<&Claim>,
         ledger: Arc<Ledger>,
     ) -> Result<Self> {
-        let id = before.target;
+        faults::opening(dir, Opening::Identity);
         for file in [FILE, "metadata.wal", "extents.bin"] {
             let path = dir.join(file);
             if regular(&path)?.is_some() {
@@ -361,7 +383,9 @@ impl Target {
             }
         }
         let target = Self::open(dir, cluster, id, disk_timeout, ledger)?;
-        let now = target.claim();
+        let (Some(before), now) = (before, target.claim()) else {
+            return Ok(target);
+        };
         if now.disk != before.disk {
             return Err(refuse(format!("found another disk of {id}")));
         }
@@ -541,7 +565,14 @@ mod tests {
             Target::open(&self.0, CLUSTER, TargetId(id), limit, ledger)
         }
         fn reopen(&self, before: &Claim) -> Result<Target> {
-            Target::reopen(&self.0, CLUSTER, Duration::MAX, before, Arc::default())
+            Target::reopen(
+                &self.0,
+                CLUSTER,
+                before.target,
+                Duration::MAX,
+                Some(before),
+                Arc::default(),
+            )
         }
     }
 
@@ -637,6 +668,46 @@ mod tests {
         fs::write(dir.0.join(FILE), old)?;
         assert_eq!(code(dir.reopen(&claim)), refused);
         Ok(())
+    }
+
+    /// The identity was read, the disk hung, and somebody else used it since.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_late_opening_neither_disturbs_nor_repeats_what_another_one_did() -> Result<()> {
+        let dir = Dir::new("late");
+        format_target(&dir.0, CLUSTER, TargetId(1), SMALL)?;
+        dir.open(1)?.adopt(ChainId(3), ChainVersion(4), Serving)?;
+        let late = || {
+            let path = dir.0.clone();
+            let open = move || Target::start(&path, CLUSTER, TargetId(1), Duration::MAX);
+            std::thread::spawn(open)
+        };
+        // The other one is done when it goes on, or still at it.
+        for done in [true, false] {
+            let release = faults::plan::hang_opening(&dir.0, Opening::Engine);
+            let opening = late();
+            while faults::plan::is_expected(&dir.0) {
+                std::thread::yield_now();
+            }
+            let other = dir.open(1)?;
+            let version = ChainVersion(other.claim().adopted.unwrap().1.get() + 1);
+            other.adopt(ChainId(3), version, Serving)?;
+            let claim = other.claim();
+            let other = (!done).then_some(other);
+            drop(release);
+            assert_eq!(code(opening.join().unwrap()), Some(StatusCode::Unavailable));
+            drop(other);
+            assert_eq!(dir.open(1)?.claim(), claim);
+        }
+        // One that hangs at the end holds the lock.
+        let release = faults::plan::hang_opening(&dir.0, Opening::End);
+        let opening = late();
+        while faults::plan::is_expected(&dir.0) {
+            std::thread::yield_now();
+        }
+        assert_eq!(code(dir.open(1)), Some(StatusCode::Unavailable));
+        drop(release);
+        opening.join().unwrap()?.map(drop)
     }
 
     #[test]

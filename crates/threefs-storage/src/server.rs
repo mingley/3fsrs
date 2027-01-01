@@ -39,7 +39,7 @@ use crate::reach::{Neighbours, Reach};
 use crate::relays::Relays;
 use crate::repair::Step;
 use crate::room;
-use crate::target::{Target, identify};
+use crate::target::Target;
 use crate::wire::{Reply, Request};
 use crate::{
     Content, EntryState, Guard, ListQuery, MAX_LIST_ROWS, Mutation, ReadRange, RequestId, value,
@@ -85,7 +85,8 @@ pub struct StorageConfig {
     /// Limits each call to another storage server.
     pub peer_timeout: Duration,
     /// A disk operation that takes longer means that the disk is lost. The
-    /// same limit applies to a target that does not answer its peers.
+    /// same limit applies to a target that does not answer its peers. A server
+    /// also starts without the targets that take longer to open.
     pub disk_timeout: Duration,
     /// Bytes per second that each target reads in the background to look for
     /// damaged chunks, about once a day. Zero turns it off. Damage that a
@@ -200,31 +201,12 @@ fn aborted(_: tokio::task::JoinError) -> ThreeFsError {
     ThreeFsError::new(StatusCode::Internal, "storage task aborted")
 }
 
-/// Like [`identify`], for a disk that may not answer. This reads one page, so
-/// a working disk does not need long.
-async fn identify_within(disk: TargetPath, cluster: u64, limit: Duration) -> Result<Result<Claim>> {
-    let read = tokio::task::spawn_blocking(move || identify(&disk.path, cluster, disk.id));
-    match timeout(limit, read).await {
-        Ok(result) => result.map_err(aborted)?,
-        Err(_) => Ok(Err(ThreeFsError::new(
-            StatusCode::TimedOut,
-            "the disk does not answer",
-        ))),
-    }
-}
-
-/// The inner error concerns only this disk, and the server can do without it.
-/// The outer one means that the server should not run like this.
-async fn open(disk: TargetPath, cluster: u64, limit: Duration) -> Result<Result<Target>> {
-    if let Err(error) = identify_within(disk.clone(), cluster, limit).await? {
-        return Ok(Err(error));
-    }
-    let open = move || Target::open(&disk.path, cluster, disk.id, limit, Arc::default());
-    match tokio::task::spawn_blocking(open).await.map_err(aborted)? {
-        // By another process.
-        Err(error) if too_early(&error) => Err(error),
-        result => Ok(result),
-    }
+/// Close a disk that nothing uses yet, which may take long.
+fn close(target: Arc<Target>) -> Job {
+    Job::Closing(tokio::task::spawn_blocking(move || {
+        drop(target);
+        Ok(())
+    }))
 }
 
 /// Whether the managers know that this target left its chain.
@@ -395,8 +377,13 @@ impl<M: Membership> Node<M> {
             self.give_up(host.id).await?;
             // Meanwhile the disk can be taken out.
             host.comeback.disabled();
+            self.stop_opening(host).await?;
             self.release(host).await?;
             return Ok(true);
+        }
+        if let Some((_, _, member)) = snapshot.find(host.id) {
+            let out = host.failure().is_some();
+            host.comeback.enabled(member.enabled, out);
         }
         let target = self.present(host, &snapshot).await?;
         let Some((chain, route, member)) = snapshot.find(host.id) else {
@@ -535,15 +522,9 @@ impl<M: Membership> Node<M> {
         }
         self.isolate(host);
         host.comeback.left(self.lease.now());
-        if host.claim().is_none() {
-            if !is_out(routing, host.id) {
-                return Err(unavailable("leaving the chain"));
-            }
-            host.comeback.due(self.lease.now())?;
-            self.introduce(host).await?;
-        }
+        let claim = host.claim();
         // Managers that lost their record hide a chain until they know its state.
-        let adopted = host.claim().and_then(|claim| claim.adopted);
+        let adopted = claim.and_then(|claim| claim.adopted);
         if adopted.is_some() && routing.find(host.id).is_none() {
             return Err(unavailable("its chain is not in the routing"));
         }
@@ -552,10 +533,23 @@ impl<M: Membership> Node<M> {
         }
         self.release(host).await?;
         let asked = host.comeback.due(self.lease.now())?;
-        if !asked {
+        if !asked && claim.is_some() {
             self.check_way_back(host, routing).await?;
         }
         let target = self.reopen(host, asked).await?;
+        if claim.is_none() {
+            match self.introduce(host, target.claim()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(refused)) => {
+                    *host.comeback.job.lock().await = Some(close(target));
+                    return Err(refused);
+                }
+                Err(error) => {
+                    *host.comeback.job.lock().await = Some(Job::Opened(target));
+                    return Err(error);
+                }
+            }
+        }
         // The other way round it would be missing for a moment.
         *host.target.lock().unwrap() = Some(Arc::clone(&target));
         host.comeback.returned(self.lease.now());
@@ -564,13 +558,9 @@ impl<M: Membership> Node<M> {
         Ok(target)
     }
 
-    /// Show the managers a disk that this process has not seen before.
-    async fn introduce(&self, host: &Host) -> Result<()> {
-        let disk = self.config.targets.iter().find(|disk| disk.id == host.id);
-        let disk = disk.expect("has a host").clone();
-        let (cluster, limit) = (self.config.cluster, self.config.disk_timeout);
-        let claim = identify_within(disk, cluster, limit).await;
-        let claim = claim.flatten().inspect_err(|e| host.comeback.failed(e))?;
+    /// Show the managers a disk that this process has not had in use before. They
+    /// may refuse it, which is the inner error. After the outer one, try again.
+    async fn introduce(&self, host: &Host, claim: Claim) -> Result<Result<()>> {
         // Until this is over, no heartbeat may belong to either registration.
         let _one = self.heartbeats.lock().await;
         let before = self.registration()?;
@@ -579,7 +569,7 @@ impl<M: Membership> Node<M> {
         match self.membership.register(with).await {
             Ok(()) => {
                 host.comeback.found(claim);
-                Ok(())
+                Ok(Ok(()))
             }
             // If it took effect, the next heartbeat registers the rest again.
             Err(error) if is_temporary(&error) => Err(error),
@@ -588,9 +578,33 @@ impl<M: Membership> Node<M> {
                 // Take it back, and repeat all of this if that fails.
                 self.membership.register(before).await?;
                 host.comeback.failed(&error);
-                Err(error)
+                Ok(Err(error))
             }
         }
+    }
+
+    /// Close a disk that was opened for a target which is not wanted now.
+    async fn stop_opening(&self, host: &Host) -> Result<()> {
+        let mut job = host.comeback.job.lock().await;
+        let opened = match job.take() {
+            Some(Job::Opening(opening)) if !opening.is_finished() => {
+                *job = Some(Job::Opening(opening));
+                return Err(unavailable("the disk is still being opened"));
+            }
+            Some(Job::Opening(opening)) => {
+                let opened = opening.await.ok();
+                opened.and_then(|o| o.flatten().ok()).map(Arc::new)
+            }
+            Some(Job::Opened(target)) => Some(target),
+            other => {
+                *job = other;
+                None
+            }
+        };
+        if let Some(target) = opened {
+            *job = Some(close(target));
+        }
+        Ok(())
     }
 
     /// Drop the engine of a target that left, and everything that it knew.
@@ -690,28 +704,38 @@ impl<M: Membership> Node<M> {
 
     async fn reopen(&self, host: &Host, asked: bool) -> Result<Arc<Target>> {
         let closed = host.comeback.closed().ok_or_else(stopping)?;
-        let before = closed.claim.ok_or_else(stopping)?;
         let mut job = host.comeback.job.lock().await;
+        // It is looked at again soon.
+        let mut patience = CHUNK_PAUSE;
         if job.is_none() {
             let disk = self.config.targets.iter().find(|disk| disk.id == host.id);
-            let path = disk.expect("has a host").path.clone();
+            let (id, path) = (host.id, disk.expect("has a host").path.clone());
             let (cluster, limit) = (self.config.cluster, self.config.disk_timeout);
             if asked {
                 closed.ledger.forgive(self.config.scrub > 0);
             }
-            let open = move || Target::reopen(&path, cluster, limit, &before, closed.ledger);
-            *job = Some(Job::Opening(tokio::task::spawn_blocking(open)));
+            let (before, ledger) = (closed.claim, closed.ledger);
+            let open = move || Target::reopen(&path, cluster, id, limit, before.as_ref(), ledger);
+            let open = tokio::task::spawn_blocking(move || Ok(open()));
+            *job = Some(Job::Opening(open));
+            patience = limit;
         }
-        let Some(Job::Opening(opening)) = &mut *job else {
-            return Err(unavailable("the disk is still being closed"));
+        let result = match &mut *job {
+            Some(Job::Opening(opening)) => timeout(patience, opening)
+                .await
+                .map_err(|_| unavailable("the disk is still being opened"))?,
+            Some(Job::Opened(target)) => {
+                let target = Arc::clone(target);
+                *job = None;
+                return Ok(target);
+            }
+            _ => return Err(unavailable("the disk is still being closed")),
         };
-        let result = timeout(self.config.disk_timeout, opening)
-            .await
-            .map_err(|_| unavailable("the disk is still being opened"))?;
         *job = None;
         let result = result.map_err(|_| unavailable("opening the disk was aborted"))?;
-        result.map(Arc::new).inspect_err(|error| {
-            if !too_early(error) {
+        result.flatten().map(Arc::new).inspect_err(|error| {
+            // Without a claim nothing of this process can still use it.
+            if !too_early(error) || closed.claim.is_none() {
                 host.comeback.failed(error);
             }
         })
@@ -1358,10 +1382,12 @@ impl<M: Membership> StorageServer<M> {
     /// Open and check all disks, start listening and register. The server
     /// refuses all requests until it holds a lease and has joined its chains.
     ///
-    /// It starts without the disks that are missing or broken, as long as one
-    /// is left. [`Self::status`] tells why, and [`Self::reopen_target`] brings
-    /// them in later. Nothing is written to their directories. But it fails if
-    /// a directory holds the disk of another target, if another process uses a
+    /// It starts without the disks that are missing or broken, unless all are.
+    /// [`Self::status`] tells why, and [`Self::reopen_target`] brings them in
+    /// later. Nothing is written to their directories. It also starts without
+    /// those that take longer than [`StorageConfig::disk_timeout`] to open, even
+    /// if none is left. They join by themselves when they are ready. But it fails
+    /// if a directory holds the disk of another target, if another process uses a
     /// disk, or if the authority does not accept one that could be opened.
     pub async fn start(
         config: StorageConfig,
@@ -1381,17 +1407,24 @@ impl<M: Membership> StorageServer<M> {
         let opening: Vec<_> = config
             .targets
             .iter()
-            .map(|disk| tokio::spawn(open(disk.clone(), config.cluster, limit)))
+            .map(|disk| {
+                let (path, id, cluster) = (disk.path.clone(), disk.id, config.cluster);
+                tokio::task::spawn_blocking(move || Target::start(&path, cluster, id, limit))
+            })
             .collect();
+        let until = Instant::now() + limit;
         let (mut hosts, mut failures) = (Vec::new(), Vec::new());
-        for (disk, opening) in config.targets.iter().zip(opening) {
-            let (target, comeback) = match opening.await.map_err(aborted)?? {
-                Ok(target) => (Some(Arc::new(target)), Comeback::new(limit)),
-                Err(error) => {
-                    let comeback = Comeback::without_disk(limit, &error);
-                    failures.push(error);
-                    (None, comeback)
-                }
+        for (disk, mut opening) in config.targets.iter().zip(opening) {
+            let (target, comeback) = match timeout_at(until, &mut opening).await {
+                Ok(result) => match result.map_err(aborted)?? {
+                    Ok(target) => (Some(Arc::new(target)), Comeback::new(limit)),
+                    Err(error) => {
+                        let comeback = Comeback::without_disk(limit, &error);
+                        failures.push(error);
+                        (None, comeback)
+                    }
+                },
+                Err(_) => (None, Comeback::slow(limit, opening)),
             };
             hosts.push(Arc::new(Host {
                 id: disk.id,
@@ -1460,14 +1493,13 @@ impl<M: Membership> StorageServer<M> {
             .unwrap_or((client.local_addr(), peer.local_addr()));
         node.addresses.get_or_init(|| addresses);
         node.own_peer.get_or_init(|| local(peer.local_addr()));
+        let incomplete = node.claims().len() < node.hosts.len();
         let until = Instant::now() + START_BUDGET;
         loop {
             match node.membership.register(node.registration()?).await {
                 // The managers give up a target only after the lease of the
                 // process before this one.
-                Err(error)
-                    if !failures.is_empty() && is_temporary(&error) && Instant::now() < until =>
-                {
+                Err(error) if incomplete && is_temporary(&error) && Instant::now() < until => {
                     sleep(MAX_RETRY).await;
                 }
                 result => break result?,
@@ -1832,7 +1864,15 @@ impl<M: Membership> StorageServer<M> {
             let ended = match job.ok().and_then(|mut job| job.take()) {
                 None => true,
                 Some(Job::Closing(job)) => timeout_at(deadline, job).await.is_ok(),
-                Some(Job::Opening(job)) => timeout_at(deadline, job).await.is_ok(),
+                Some(Job::Opening(job)) => {
+                    // Given up already, so nobody waits for this disk.
+                    let ended = timeout_at(deadline, job).await;
+                    ended.map(drop).map_err(|_| {
+                        unavailable(format!("the disk of {} is still being opened", host.id))
+                    })?;
+                    true
+                }
+                Some(Job::Opened(_)) => true,
             };
             if !ended {
                 return Err(unavailable("storage work did not finish in time"));

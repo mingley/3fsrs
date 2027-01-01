@@ -276,7 +276,16 @@ If the disk turns out to be good, for instance after you fixed a cable, the same
 disk can go on without a restart. `sudo systemctl kill -s USR1 threefs-storage`
 makes the server open all targets again that left, and they copy what they missed.
 After a broken connection or a short hang this happens by itself. The log of the
-server says which targets wait for you. Otherwise replace the disk:
+server says which targets wait for you.
+
+After a start the log can say `still being opened, returns by itself`. Then the disk
+hangs, or it has a long log to read, which `iostat` can tell you. The other targets
+serve already, and this one joins when it is ready. `USR1` cannot speed that up. If
+the disk never answers, replace it, but restart the server before you mount another
+one in its place. If the server does not even end then, because the kernel waits
+for the disk, restart the machine.
+
+Otherwise replace the disk:
 
 1. Unmount or pull the old disk, and restart the server. It starts without the
    target and serves with its other disks. After a reboot with a dead disk this is

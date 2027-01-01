@@ -42,7 +42,9 @@ pub use chain::Chain;
 pub use client::{ClientConfig, Lane, Routed, StorageClient};
 pub use dispatch::Dispatcher;
 #[cfg(feature = "fault-injection")]
-pub use faults::plan::WriteFault;
+pub use faults::Opening;
+#[cfg(feature = "fault-injection")]
+pub use faults::plan::{WriteFault, hang_opening};
 pub use health::DISK_THREADS;
 pub use list::{EntryState, ListEntry, ListPage, ListQuery, MAX_LIST_ROWS, MAX_PEEK};
 pub use local::LocalChain;

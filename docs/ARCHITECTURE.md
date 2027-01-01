@@ -720,13 +720,27 @@ managers list them as `Missing` and their chains go on without them. If an old
 lease still covers such a target, for instance right after a crash, the server
 repeats the registration until that has ended. Nothing is created in a directory
 without a valid identity, as it may be the mount point of a disk that is not
-there. Once an operator asks for the target, the server reads only the identity,
-registers again with this disk in addition, and then opens it like any returning
-target. If the managers refuse the disk, the server takes it out of the
+there. Once an operator asks for the target, the server opens it and registers
+again with this disk in addition. If the managers refuse the disk, the server takes it out of the
 registration at once. The other targets keep their lease meanwhile. A directory
 with the disk of another target or cluster, and a disk that the managers refuse at
 the start, still stop the server, because then somebody mixed up disks. So does a
 disk that another process uses.
+
+**Starting with a slow disk.** A server waits for its disks as long as for any disk
+operation, 10 s by default. Then it starts without those that are not open yet, even
+if that is all of them. A disk that hangs and one with a long log look the same
+from outside. So the opening goes on without a limit, and when it ends the target
+registers and joins [without an operator](../crates/threefs-storage/src/comeback.rs).
+It went through the same steps as at any start, only later. If it ends with an
+error, the target waits for an operator. A short limit does no harm to a long log:
+after ten seconds of silence the managers take the whole server offline anyway, so
+its targets have to catch up in either case, and the last replica of a chain
+serves again as soon as it is open. There is only one attempt at a time, and the
+lock of the engine keeps other processes out. Because somebody may have used the
+disk before the lock was taken, its identity is read again afterwards, and a
+change ends the attempt. A shutdown hands over the other targets and waits for
+five more seconds at most.
 
 **Busy servers.** A server passes on only so many writes at a time
 ([places](../crates/threefs-storage/src/relays.rs)) and refuses more, without any

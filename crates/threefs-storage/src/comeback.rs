@@ -44,12 +44,35 @@
 //!
 //! A server starts without the targets whose disk is missing or broken, so that
 //! the others serve. Such a target is closed like one that failed, and only an
-//! operator can bring it in. The server does not announce it before it has read
-//! the identity of the disk, so the managers list it as missing. Then it
-//! registers once more, with this disk, and the managers say whether it is the
-//! one they know. From there on all is as above. Nothing is ever written to a
-//! directory without a valid identity, as it may be the empty one below a file
-//! system that is not mounted.
+//! operator can bring it in. The server does not announce it before it has
+//! opened the disk, so the managers list it as missing. Then it registers once
+//! more, with this disk, and the managers say whether it is the one they know.
+//! From there on all is as above. Nothing is ever written to a directory without
+//! a valid identity, as it may be the empty one below a file system that is not
+//! mounted.
+//!
+//! # A disk that is slow from the start
+//!
+//! A server also starts without a target that takes longer than the disk timeout
+//! to open. Its disk may hang, or it has a long log to read. Nobody can tell from
+//! outside, and the server does not have to: the opening goes on, and when it
+//! ends, the target joins without an operator. This is safe because nothing was
+//! skipped. The code is that of a start, the managers check the disk as at a
+//! start, and this process never served from it, so there is nothing to forget.
+//! If the opening fails in the end, the target waits for an operator.
+//!
+//! So the limit decides only how long the others wait. Beyond the time after
+//! which the managers give up a silent server, ten seconds by default like the
+//! limit, a longer wait saves nothing: all its targets have left their chains by
+//! then and have to catch up anyway. A server on which no disk answers starts as
+//! well. Ending the process would throw away what a long log has cost so far,
+//! again after each restart, and a running one can say what it waits for.
+//!
+//! There is one attempt at a time. A request by an operator waits for the one
+//! that hangs, because a second one could not learn more. The engine's lock keeps
+//! other processes out. They can use the disk before this one gets to the lock,
+//! so the identity is read a second time once it is held. If it has changed, or
+//! another disk is mounted there by now, the target is not used.
 //!
 //! # Who decides
 //!
@@ -63,12 +86,14 @@
 //!   damaged chunks, no space to catch up, chunks that are too small for the
 //!   chain. So does a target that was disabled. Enabling it is the request to
 //!   return, and [`StorageServer::reopen_target`](crate::StorageServer::reopen_target)
-//!   is another. One request leads to one attempt to open the disk.
+//!   is another. One request leads to one attempt to open the disk. The managers
+//!   keep the routing version in which a target was last enabled. So a server
+//!   notices the request even if it never saw the target disabled.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use threefs_core::{Result, StatusCode, ThreeFsError};
+use threefs_core::{Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use tokio::task::JoinHandle;
 
 use crate::epoch::unavailable;
@@ -107,6 +132,8 @@ struct State {
     /// When it left, and when it came back before that.
     left: Option<u64>,
     back: Option<u64>,
+    /// Routing version in which an operator last enabled it.
+    enabled: Option<RoutingInfoVersion>,
 }
 
 impl State {
@@ -117,7 +144,10 @@ impl State {
 
 pub(crate) enum Job {
     Closing(JoinHandle<Result<()>>),
-    Opening(JoinHandle<Result<Target>>),
+    /// The outer error only matters at the start, see [`Target::start`].
+    Opening(JoinHandle<Result<Result<Target>>>),
+    /// The managers do not know yet.
+    Opened(Arc<Target>),
 }
 
 pub(crate) struct Comeback {
@@ -145,6 +175,21 @@ impl Comeback {
             claim: None,
             failure: cannot_open(error),
             lasting: true,
+            ledger: Arc::default(),
+        });
+        comeback
+    }
+
+    /// For a target that the server does not wait for any longer when it starts.
+    pub fn slow(disk_timeout: Duration, opening: JoinHandle<Result<Result<Target>>>) -> Self {
+        let comeback = Self {
+            job: tokio::sync::Mutex::new(Some(Job::Opening(opening))),
+            ..Self::new(disk_timeout)
+        };
+        comeback.close(Closed {
+            claim: None,
+            failure: unavailable("target failed: its disk is still being opened"),
+            lasting: false,
             ledger: Arc::default(),
         });
         comeback
@@ -194,6 +239,14 @@ impl Comeback {
         (state.asked, state.disabled) = (true, true);
     }
 
+    /// The routing says when it was last enabled. If that happened since the last
+    /// look and the target is out, it is a request.
+    pub fn enabled(&self, at: RoutingInfoVersion, out: bool) {
+        let mut state = self.state.lock().unwrap();
+        let before = state.enabled.replace(at);
+        state.asked |= out && before.is_some_and(|before| at > before);
+    }
+
     /// The target left, if that is new.
     pub fn left(&self, now: u64) {
         let mut state = self.state.lock().unwrap();
@@ -215,6 +268,10 @@ impl Comeback {
             return Ok(true);
         }
         let lasting = state.closed.as_ref().is_none_or(|closed| closed.lasting);
+        // It was slow when the server started, and never in a chain since.
+        if !lasting && state.closed.as_ref().is_some_and(|c| c.claim.is_none()) {
+            return Ok(false);
+        }
         if lasting || state.returns >= MAX_RETURNS {
             return Err(unavailable("waiting for an operator"));
         }

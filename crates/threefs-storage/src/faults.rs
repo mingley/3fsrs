@@ -2,8 +2,21 @@
 //! `fault-injection` nothing here does anything, and the server has no method
 //! to ask for them.
 
+use std::path::Path;
+
 use threefs_chunk::{Chunk, ChunkEngine};
 use threefs_core::Result;
+
+/// Where a disk can stop answering while it is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    /// Before anything is read.
+    Identity,
+    /// Before the engine opens its files.
+    Engine,
+    /// After all work, and with the engine locked.
+    End,
+}
 
 #[cfg(not(feature = "fault-injection"))]
 mod plan {
@@ -18,11 +31,15 @@ mod plan {
     }
 
     pub(super) fn check_log(_: *const ChunkEngine) {}
+
+    pub(super) fn opening(_: &Path, _: Opening) {}
 }
 
 #[cfg(feature = "fault-injection")]
 pub(crate) mod plan {
     use std::io;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex, Weak};
     use std::thread;
     use std::time::Duration;
@@ -49,6 +66,32 @@ pub(crate) mod plan {
     static WRITES: Mutex<Vec<(Weak<ChunkEngine>, WriteFault)>> = Mutex::new(Vec::new());
     /// Extents that cannot be read. New versions go to other ones.
     static READS: Mutex<Vec<Weak<Chunk>>> = Mutex::new(Vec::new());
+
+    static OPENINGS: Mutex<Vec<(PathBuf, Opening, Receiver<()>)>> = Mutex::new(Vec::new());
+
+    /// The next attempt to open the target in this directory stops there until
+    /// the returned sender is used or dropped.
+    pub fn hang_opening(dir: &Path, at: Opening) -> Sender<()> {
+        let (release, held) = channel();
+        let mut openings = OPENINGS.lock().unwrap();
+        openings.push((dir.to_owned(), at, held));
+        release
+    }
+
+    /// Whether an attempt has yet to get there.
+    #[cfg(test)]
+    pub(crate) fn is_expected(dir: &Path) -> bool {
+        OPENINGS.lock().unwrap().iter().any(|o| o.0 == dir)
+    }
+
+    pub(super) fn opening(dir: &Path, at: Opening) {
+        let held = {
+            let mut openings = OPENINGS.lock().unwrap();
+            let found = openings.iter().position(|o| o.0 == dir && o.1 == at);
+            found.map(|index| openings.remove(index).2)
+        };
+        let _ = held.map(|held| held.recv());
+    }
 
     pub(crate) fn fail_writes(engine: &Arc<ChunkEngine>, fault: Option<WriteFault>) {
         let mut writes = WRITES.lock().unwrap();
@@ -120,4 +163,9 @@ pub(crate) fn read(chunk: &Chunk) -> Result<()> {
 /// Call between the data and the log records of several writes.
 pub(crate) fn log(engine: &ChunkEngine) {
     plan::check_log(engine);
+}
+
+/// Call at each step of opening the target in this directory.
+pub(crate) fn opening(dir: &Path, at: Opening) {
+    plan::opening(dir, at);
 }

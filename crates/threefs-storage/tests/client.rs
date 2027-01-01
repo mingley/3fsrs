@@ -33,6 +33,7 @@ impl Routes {
             node: NodeId(node),
             state: PublicTargetState::Serving,
             disabled: false,
+            enabled: Default::default(),
             client: addr,
             peer: addr,
         };
