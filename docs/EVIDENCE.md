@@ -205,7 +205,12 @@ everybody until the thread ends, and what the thread still writes is gone after
 the return. The file also covers requests for a target of each role and for the
 last replica, disabled targets, exchanged and rolled back disks, returns after a
 broken connection, and the limit for a target that keeps failing. Each of these
-defects made one of its tests or the randomized one fail: MUTATIONS. No test makes a
+defects made at least one test fail: opening the disk before the managers know that
+the target left, treating a bad disk like a broken connection, forgetting damage
+that was found before, skipping the check of the connections, no limit, and accepting
+a rolled back disk. Dropping the page cache is not tested. In
+`crates/threefs-cli/tests/cluster.rs` targets are disabled and enabled, and the data
+of one is overwritten, while three server processes keep running under load. No test makes a
 disk fail a sync underneath a running server. They fail the target by hand
 instead. `cargo test --locked -p threefs-cli --test cluster` starts three
 managers and three storage servers as processes. It kills each storage server

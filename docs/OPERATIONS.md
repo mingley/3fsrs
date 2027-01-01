@@ -269,6 +269,12 @@ More metadata servers add read speed and safety, not write speed. See
 A server stops using a disk that fails or hangs, and the other replicas go on. In
 the example, disk 1 of node 2 held target 201.
 
+If the disk turns out to be good, for instance after you fixed a cable, the same
+disk can go on without a restart. `sudo systemctl kill -s USR1 threefs-storage`
+makes the server open all targets again that left, and they copy what they missed.
+After a broken connection or a short hang this happens by itself. The log of the
+server says which targets wait for you. Otherwise replace the disk:
+
 1. Take the target out of `TARGETS` in `storage.env`, and restart the server.
    **Without this, the server does not start again and its other disks stay
    offline too.** This also applies after a reboot with a dead disk.
