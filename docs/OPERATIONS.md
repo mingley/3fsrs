@@ -19,6 +19,7 @@ before you trust it with data that you have nowhere else.
 | Metadata server | 3 | 7900 | Clients, workers, each other |
 | Storage server | One per host, at least 3 | 7800 and 7801 | Clients to the first, storage servers to the second |
 | Erasure-coding and collection workers | 1 of each that you need | none | |
+| Metrics of each process, if turned on | | 9401 to 9406 | Prometheus |
 
 One host can run a manager, a metadata server and a storage server.
 
@@ -191,6 +192,20 @@ df -h /mnt/3fs
 `systemd-escape --path /some/path` prints the name for another directory. The mount
 returns by itself after a crash. Programs with open files there get errors.
 
+### 7. Monitoring
+
+Every service can serve [metrics](MONITORING.md) to Prometheus. Uncomment
+`THREEFS_METRICS_ADDR` in its file, set the address of the host, and restart it. Each
+process on a host needs its own port. A service does not start with an address that it
+cannot use. Prometheus needs a certificate:
+
+```sh
+threefs auth issue authority monitor 1 monitor-1
+```
+
+[`prometheus.yml`](../deploy/prometheus/prometheus.yml) is an example to start from,
+and uses these [alerts](monitoring/alerts.yml). `threefs-trash` has no metrics.
+
 Keep an export now, see [Back up](#back-up-and-restore).
 
 ## Everyday checks
@@ -202,6 +217,8 @@ threefs meta show $M         # the primary and the active backups
 journalctl -u 'threefs-*' -p warning --since today
 journalctl -u threefs-storage -n 20
 ```
+
+With [Prometheus](#7-monitoring), alerts tell you most of this.
 
 `check` prints `healthy` and exits with 0 when all is well. It exits with 1 if a node,
 disk or chain does not work, and with 2 if it could not find out, so scripts can wait
@@ -520,4 +537,5 @@ and writes over 0.5 seconds.
 | Metadata restored from a copy | Refused, as described |
 | Erasure-coding tables and mapping, and their growth | Accepted. No data was striped in this trial |
 | The commands under Containers, without certificates | A cluster that stores and returns a file in 13 seconds, after the build |
+| Metrics of all services except mounts, read by Prometheus with the example configuration | All five answered |
 | A fourth replica before one is removed, without certificates | Data intact |
