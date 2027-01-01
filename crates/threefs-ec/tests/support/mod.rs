@@ -22,6 +22,8 @@ type Hook = Box<dyn FnOnce(&mut Inner) + Send>;
 #[derive(Default)]
 pub struct Inner {
     pub tables: BTreeMap<ChainId, Table>,
+    /// The version of keys without a row, see [`Inner::forget`].
+    pub floors: BTreeMap<ChainId, u32>,
     pub down: HashSet<ChainId>,
     /// Chains that take no new data.
     pub full: HashSet<ChainId>,
@@ -31,15 +33,38 @@ pub struct Inner {
     hook: Option<(usize, Hook)>,
     crashed: bool,
     schedule: Option<u64>,
+    /// Call [`Inner::forget`] at random, if operations are shuffled.
+    pub forgetful: bool,
 }
 
 impl Inner {
     /// What another client does, outside the faults and the operation count.
     pub fn set(&mut self, chain: ChainId, id: &ChunkId, state: State) {
+        let floor = self.floors.get(&chain).copied().unwrap_or(0);
         let table = self.tables.entry(chain).or_default();
-        let version = table.get(id).map_or(0, |(version, _)| version.get());
+        let version = match table.get(id) {
+            Some((version, State::Absent)) => version.get().max(floor),
+            Some((version, _)) => version.get(),
+            None => floor,
+        };
         table.insert(id.clone(), (ChunkVer(version + 1), state));
         self.damaged.remove(&(chain, id.clone()));
+    }
+
+    /// Erase all tombstones of a chain, as storage servers do after a while.
+    /// From then on, absent keys have the highest of their versions.
+    pub fn forget(&mut self, chain: ChainId) {
+        let Some(table) = self.tables.get_mut(&chain) else {
+            return;
+        };
+        let floor = self.floors.entry(chain).or_default();
+        table.retain(|_, (version, state)| {
+            let keep = *state != State::Absent;
+            if !keep {
+                *floor = version.get().max(*floor);
+            }
+            keep
+        });
     }
 }
 
@@ -107,6 +132,9 @@ impl Cluster {
             tokio::task::yield_now().await;
         }
         let result = self.edit(|inner| {
+            if inner.forgetful && inner.schedule.is_some_and(|state| state >> 8 & 15 == 0) {
+                inner.forget(chain);
+            }
             let number = inner.operations;
             inner.operations += 1;
             if inner.crashed || inner.down.contains(&chain) {
@@ -138,7 +166,11 @@ impl Cluster {
             return Err(ThreeFsError::new(StatusCode::ChecksumMismatch, "damaged"));
         }
         let found = inner.tables.get(&chain).and_then(|table| table.get(id));
-        let (version, state) = found.cloned().unwrap_or((ChunkVer(0), State::Absent));
+        let floor = ChunkVer(inner.floors.get(&chain).copied().unwrap_or(0));
+        let (mut version, state) = found.cloned().unwrap_or((floor, State::Absent));
+        if state == State::Absent {
+            version = version.max(floor);
+        }
         Ok(Versioned { version, state })
     }
 }
@@ -171,8 +203,13 @@ impl Chains for &Cluster {
         self.operate(chain, |inner| {
             // As in the storage crate, only the exact version of a damaged row
             // lets it be replaced.
+            let floor = ChunkVer(inner.floors.get(&chain).copied().unwrap_or(0));
             let found = inner.tables.get(&chain).and_then(|table| table.get(id));
-            let version = found.map_or(ChunkVer(0), |(version, _)| *version);
+            let version = match found {
+                Some((version, State::Absent)) => floor.max(*version),
+                Some((version, _)) => *version,
+                None => floor,
+            };
             if version != expected {
                 Cluster::get(inner, chain, id)?;
                 return Err(ThreeFsError::new(

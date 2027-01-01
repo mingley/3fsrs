@@ -454,15 +454,17 @@ async fn stripes_leave_a_lost_chain_once_the_layout_replaces_it() {
 #[tokio::test]
 async fn a_cancelled_writer_can_never_seal_its_stripe() {
     let store_data = value(5, 100);
-    for base in [
+    let bases = [
         None,
         Some(State::Absent),
         Some(State::Data(value(1, 40))),
         Some(State::Data(value(1, 100))),
-    ] {
+    ];
+    let cases = bases.iter().flat_map(|base| [(base, false), (base, true)]);
+    for (base, forget) in cases {
         let cluster = Cluster::default();
         let key = id("key");
-        if let Some(state) = &base {
+        if let Some(state) = base {
             cluster.edit(|inner| inner.set(SOURCE, &key, state.clone()));
         }
         let before = (&cluster).read(SOURCE, &key, 0, u32::MAX).await.unwrap();
@@ -478,6 +480,12 @@ async fn a_cancelled_writer_can_never_seal_its_stripe() {
         assert_eq!(early.removed, 0);
         assert_eq!(worker.maintain(ORPHAN, false).await.removed, TOTAL as u64);
         assert_tidy(&cluster);
+        if forget {
+            cluster.edit(|inner| {
+                inner.forget(SOURCE);
+                layout.chains.iter().for_each(|&chain| inner.forget(chain));
+            });
+        }
         let late = store.chains().update(
             SOURCE,
             &key,
@@ -562,6 +570,7 @@ async fn random_schedules_of_two_workers_and_a_writer_lose_nothing() {
         for (i, key) in keys.iter().enumerate() {
             put(&cluster, key, &value(i as u8, 60 + i));
         }
+        cluster.edit(|inner| inner.forgetful = seed % 2 == 0);
         cluster.shuffle(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let (mut a, mut b) = (worker(&cluster), worker(&cluster));
         a.convert(Duration::ZERO).await;
@@ -623,6 +632,33 @@ async fn random_schedules_of_two_workers_and_a_writer_lose_nothing() {
             assert_eq!(read(&cluster, key).await, Some(expected), "seed {seed}");
         }
     }
+}
+
+/// Keys that never existed start above zero once a chain forgot removals. Only
+/// the first new fragment there may cost a failed attempt, with all its bytes.
+#[tokio::test]
+async fn new_stripes_cost_no_extra_attempts_after_removals_are_forgotten() {
+    let cluster = Cluster::default();
+    let (store, layout) = (EcStore::new(&cluster), layout());
+    for &chain in &layout.chains {
+        cluster.edit(|inner| {
+            inner.set(chain, &id("old"), State::Data(value(0, 9)));
+            inner.set(chain, &id("old"), State::Absent);
+            inner.forget(chain);
+        });
+    }
+    let data = value(3, 500);
+    let mut costs = Vec::new();
+    for n in 0..4 {
+        let key = id(&format!("new-{n}"));
+        let before = cluster.edit(|inner| inner.operations);
+        let write = store.write_striped(SOURCE, &key, ChunkVer(0), &data, &layout, n);
+        assert_eq!(write.await.unwrap(), Sealed::Yes);
+        costs.push(cluster.edit(|inner| inner.operations) - before);
+        assert_eq!(read(&cluster, &key).await.as_ref(), Some(&data));
+    }
+    assert_eq!(costs, [3 * TOTAL + 1, TOTAL + 1, TOTAL + 1, TOTAL + 1]);
+    assert_tidy(&cluster);
 }
 
 #[tokio::test]
