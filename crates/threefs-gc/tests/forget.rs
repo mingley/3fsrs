@@ -50,6 +50,8 @@ async fn forget(c: &Cluster) -> Result<()> {
     for _ in 0..3 {
         for server in c.servers.values() {
             server.forget_removed().await?;
+            // Time passes below, and nothing else renews the leases.
+            server.heartbeat().await?;
         }
         c.clock.pass(AGE.as_micros() as u64);
     }
