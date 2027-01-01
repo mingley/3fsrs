@@ -27,7 +27,9 @@ use crate::consensus::{
     Change, Core, Disk, Envelope, FileDisk, Identity, Member, Membership, Outgoing, Payload, Reply,
     Sent, Snapshot, Stored, Timing,
 };
-use crate::{ClusterChange, ClusterState, Command, Observation, RoutingInfo, RoutingSource};
+use crate::{
+    ClusterChange, ClusterState, Command, Export, Observation, RoutingInfo, RoutingSource,
+};
 
 /// One message has to carry a snapshot. The rest of it holds shared
 /// configuration, members, and the adopted version of every target, which
@@ -85,6 +87,7 @@ enum Operation {
         command: Command,
     },
     Share(ClusterChange),
+    Import(Box<Export>),
 }
 
 /// Everything that a snapshot holds.
@@ -146,6 +149,7 @@ pub struct Status {
 }
 
 struct Inner {
+    identity: Identity,
     core: Core,
     disk: Box<dyn Disk>,
     routing: Arc<RoutingInfo>,
@@ -290,6 +294,7 @@ impl Replica {
                 status,
             }),
             inner: Mutex::new(Inner {
+                identity,
                 core,
                 disk: Box::new(disk),
                 routing,
@@ -543,7 +548,11 @@ impl Replica {
     }
 
     fn enqueue(&self, operation: &Operation, waiter: Option<Waiter>) -> Result<()> {
-        let bytes = encode(operation, MAX_COMMAND_BYTES)?;
+        let limit = match operation {
+            Operation::Import(_) => MAX_STATE_BYTES,
+            _ => MAX_COMMAND_BYTES,
+        };
+        let bytes = encode(operation, limit)?;
         self.queue.lock().unwrap().push((bytes, waiter));
         Ok(())
     }
@@ -556,6 +565,27 @@ impl Replica {
         command: Command,
     ) -> Result<Pending> {
         self.queue(&Operation::Route { expected, command })
+    }
+
+    /// Everything to start new managers from.
+    pub fn export(&self) -> Result<Bytes> {
+        let (routing, cluster) = {
+            let view = self.view();
+            if self.clock.now_micros() >= view.lease_until {
+                return Err(not_leader());
+            }
+            (Arc::clone(&view.routing), Arc::clone(&view.cluster))
+        };
+        let state = (Arc::unwrap_or_clone(routing), Arc::unwrap_or_clone(cluster));
+        let export = Export::new(self.identity.cluster, state.0, state.1);
+        encode(&export, MAX_STATE_BYTES)
+    }
+
+    /// Continue from an export. Only for managers that have no chains.
+    pub fn import(&self, export: &[u8]) -> Result<Pending> {
+        let export = serde_json::from_slice(export)
+            .map_err(|error| invalid(&format!("invalid export: {error}")))?;
+        self.queue(&Operation::Import(Box::new(export)))
     }
 
     /// Like [`Replica::submit`], for state besides routing.
@@ -741,6 +771,16 @@ impl Inner {
     fn apply(&mut self, operation: Operation) -> Result<Outcome> {
         let (expected, mut command) = match operation {
             Operation::Route { expected, command } => (expected, command),
+            Operation::Import(export) => {
+                let cluster = self.identity.cluster;
+                let (routing, state) = export.resume(cluster, &self.routing, &self.cluster)?;
+                // Refuse now what could not be stored later.
+                encode(&routing, MAX_ROUTING_BYTES)?;
+                encode_state(&routing, &state)?;
+                self.routing = Arc::new(routing);
+                self.cluster = Arc::new(state);
+                return Ok(Outcome::default());
+            }
             Operation::Share(change) => {
                 let config_version = match &change {
                     ClusterChange::SetConfig { current, .. } => current.saturating_add(1),

@@ -76,6 +76,26 @@ Client sessions live in the leader's memory, like upstream's, for 20 minutes
 after the last contact. For two minutes after an election the list is marked
 incomplete, so that nobody mistakes an unreported client for a dead one.
 
+## Losing all managers
+
+`threefs mgmtd export` writes everything that the managers know to a file, and
+`import` gives it to newly formatted ones. An export is always outdated, so an
+import moves every version number far ahead, keeps each exported version of a
+chain table under its number, and lets no chain serve yet. Each disk records
+the last chain version it took part in and whether it has every write up to
+then. Once all targets of a chain have registered, a complete one with the
+newest version becomes the authority and the others synchronize. If the newest
+data is missing or incomplete, the chain waits for the operator, and
+`threefs mgmtd check` says why.
+
+A [test with real processes](../crates/threefs-cli/tests/cluster.rs) exports
+right after the first write, kills servers and managers in turn, destroys all
+managers and imports that first export. Every replica then holds every
+acknowledged write. What was created after the export is unknown afterwards:
+files that use a newer chain table version fail to open, and a disk that joined
+a chain later and is also gone goes unnoticed. Export after each change of
+chains or tables. The old managers must never run again.
+
 ## Leaders of other services
 
 Managers also store who leads a group of other servers, with an epoch and the
@@ -138,9 +158,9 @@ the whole table, so commands get slower as it grows. Upstream was not run. Its
 
 ## Not implemented
 
-Compared with [upstream's service][service]: listing orphan targets.
-Followers do not answer routing reads. A manager accepts up to 4,096
-connections, which was configured but not tested at that number.
+Followers do not answer routing reads, unlike in [upstream's service][service].
+A manager accepts up to 4,096 connections. Three managers were tested with
+3,000 clients, each of which connects to all of them.
 
 [config]: https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/mgmtd/service/MgmtdConfig.h#L12-L17
 [service]: https://github.com/deepseek-ai/3FS/blob/690c46a99e692b3ed167db959214253db160feb0/src/fbs/mgmtd/MgmtdServiceDef.h

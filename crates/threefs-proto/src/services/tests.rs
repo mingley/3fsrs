@@ -59,6 +59,7 @@ fn all_methods_round_trip_and_reject_each_truncation() {
                     target: TargetId(9),
                     disk: "a".into(),
                     adopted: None,
+                    complete: false,
                 },
                 RegisterTarget {
                     target: TargetId(10),
@@ -67,6 +68,7 @@ fn all_methods_round_trip_and_reject_each_truncation() {
                         chain: ChainId(2),
                         version: ChainVersion(3),
                     }),
+                    complete: true,
                 },
             ],
         },
@@ -223,6 +225,21 @@ fn all_methods_round_trip_and_reject_each_truncation() {
             view,
         },
         GroupReplaced { replaced: true },
+    );
+    round_trip(
+        ExportState { cluster: 8 },
+        StateExport {
+            state: Bytes::from_static(b"{}"),
+        },
+    );
+    round_trip(
+        ImportState {
+            cluster: 8,
+            state: Bytes::from_static(b"{}"),
+        },
+        Revision {
+            version: RoutingInfoVersion(6),
+        },
     );
     round_trip(
         GetChallenge { cluster: 8 },

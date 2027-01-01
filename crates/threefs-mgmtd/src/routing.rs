@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::Recovery;
 use serde::{Deserialize, Serialize};
 use threefs_core::{
     ChainId, ChainTableId, ChainTableVersion, ChainVersion, CrEcMappingId,
@@ -22,6 +23,9 @@ pub struct RoutingInfo {
     /// from there, because disks and clients may still know the old one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired: BTreeMap<ChainId, ChainVersion>,
+    /// Chains from an export that nobody may use yet. See `recovery.rs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovering: BTreeMap<ChainId, Recovery>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +108,9 @@ pub struct JoinTarget {
     /// The chain and the version that the disk last adopted, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<(ChainId, ChainVersion)>,
+    /// It holds every write that was acknowledged up to that version.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,17 +267,19 @@ pub enum Command {
     /// Give up on the last serving replica of a lost chain and restore
     /// service from another, or from a rolled back disk. Writes that only the
     /// former had are lost.
+    /// In a chain that waits for its disks after an import, choose one of
+    /// those that were found.
     AdoptStale {
         chain: ChainId,
         target: TargetId,
     },
 }
 
-fn invalid(message: &'static str) -> ThreeFsError {
+pub(crate) fn invalid(message: &'static str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
 }
 
-fn missing() -> ThreeFsError {
+pub(crate) fn missing() -> ThreeFsError {
     ThreeFsError::new(StatusCode::NotFound, "unknown routing object")
 }
 
@@ -278,7 +287,7 @@ fn disabled() -> ThreeFsError {
     ThreeFsError::new(StatusCode::PermissionDenied, "node is disabled")
 }
 
-fn exhausted() -> ThreeFsError {
+pub(crate) fn exhausted() -> ThreeFsError {
     ThreeFsError::new(StatusCode::VersionMismatch, "routing counter exhausted")
 }
 
@@ -435,6 +444,7 @@ impl RoutingInfo {
                 node.peer_addr = peer_addr;
                 node.incarnation = incarnation;
                 let mut found = BTreeMap::new();
+                let claims = targets.clone();
                 for JoinTarget {
                     id: target, disk, ..
                 } in targets
@@ -501,6 +511,7 @@ impl RoutingInfo {
                 for chain in affected {
                     self.reconcile(chain)?;
                 }
+                self.recover(id, &claims)?;
             }
             Command::Observe { node, reports, .. } => {
                 self.set_online(node);
@@ -610,6 +621,10 @@ impl RoutingInfo {
                     previous: BTreeMap::new(),
                 });
                 if table.chains != chains {
+                    let mut mappings = self.mappings.values();
+                    if mappings.any(|mapping| mapping.cr == id || mapping.ec == id) {
+                        return Err(invalid("a mapping uses this table"));
+                    }
                     let old = std::mem::replace(&mut table.chains, chains);
                     if table.version.0 != 0 {
                         table.previous.insert(table.version, old);
@@ -697,9 +712,13 @@ impl RoutingInfo {
                     target.chain = None;
                     target.public = Public::Offline;
                 }
+                self.recovering.remove(&id);
                 self.retired.insert(id, chain.version);
             }
             Command::AdoptStale { chain, target } => {
+                if self.recovering.contains_key(&chain) {
+                    return self.settle_for(chain, target);
+                }
                 let members = &self.chains.get(&chain).ok_or_else(missing)?.targets;
                 if !members.contains(&target) {
                     return Err(invalid("target is not part of this chain"));
@@ -747,6 +766,7 @@ impl RoutingInfo {
         target.node == node
             && target.chain == Some(report.chain)
             && target.local != report.state
+            && !self.recovering.contains_key(&report.chain)
             && ((!target.disabled && target.fault.is_none()) || report.state == Local::Offline)
             && self
                 .chains
@@ -786,6 +806,9 @@ impl RoutingInfo {
             Some(last) => last.0.checked_add(1).ok_or_else(exhausted)?,
             None => 1,
         };
+        if self.recovering.contains_key(&id) {
+            return Err(invalid("the chain still waits for its disks"));
+        }
         let old = self.chains.get(&id);
         if let Some(chain) = old {
             for target in chain.targets.iter().filter(|t| !members.contains(t)) {
@@ -830,7 +853,7 @@ impl RoutingInfo {
 
     /// A lost chain keeps one authority (the last serving head). Only that
     /// replica can restore service without a version-fenced sync completion.
-    fn reconcile(&mut self, id: ChainId) -> Result<()> {
+    pub(crate) fn reconcile(&mut self, id: ChainId) -> Result<()> {
         let chain = self.chains.get_mut(&id).ok_or_else(missing)?;
         let mut witness = None;
         let mut serving = false;
@@ -900,6 +923,12 @@ impl RoutingInfo {
                 previous = rank;
             }
             let [serving, last, syncing, waiting, _] = counts;
+            if self.recovering.contains_key(id) {
+                if serving + last + syncing + waiting > 0 {
+                    return Err(invalid("a chain without a known authority is in use"));
+                }
+                continue;
+            }
             if last != usize::from(serving == 0)
                 || syncing > 1
                 || (serving == 0 && syncing > 0)
@@ -940,13 +969,21 @@ impl RoutingInfo {
                 return Err(invalid("invalid chain table"));
             }
         }
+        if self
+            .recovering
+            .keys()
+            .any(|id| !self.chains.contains_key(id))
+        {
+            return Err(invalid("recovery of an unknown chain"));
+        }
         let mut mapped = BTreeSet::new();
         for mapping in self.mappings.values() {
             let cr = self.tables.get(&mapping.cr).ok_or_else(missing)?;
             let ec = self.tables.get(&mapping.ec).ok_or_else(missing)?;
-            if cr.version != mapping.cr_version || ec.version != mapping.ec_version {
-                return Err(invalid("mapping pins different table versions"));
-            }
+            let (Some(cr), Some(ec)) = (cr.at(mapping.cr_version), ec.at(mapping.ec_version))
+            else {
+                return Err(invalid("mapping pins unknown table versions"));
+            };
             let EncodingArgs {
                 k, m, word_size, ..
             } = mapping.encoding;
@@ -957,18 +994,11 @@ impl RoutingInfo {
                 || m == 0
                 || word_size != 8
                 || fragments > 255
-                || !cr.chains.len().is_multiple_of(width)
-                || !ec.chains.len().is_multiple_of(fragments)
-                || cr.chains.len() / width != ec.chains.len() / fragments
-                || ec
-                    .chains
-                    .iter()
-                    .any(|id| self.chains[id].targets.len() != 1)
-                || cr
-                    .chains
-                    .iter()
-                    .chain(&ec.chains)
-                    .any(|id| !mapped.insert(*id))
+                || !cr.len().is_multiple_of(width)
+                || !ec.len().is_multiple_of(fragments)
+                || cr.len() / width != ec.len() / fragments
+                || ec.iter().any(|id| self.chains[id].targets.len() != 1)
+                || cr.iter().chain(ec).any(|id| !mapped.insert(*id))
             {
                 return Err(invalid("invalid or overlapping CR/EC groups"));
             }
@@ -1183,6 +1213,7 @@ mod tests {
                 id,
                 disk: "d".into(),
                 adopted: None,
+                complete: false,
             };
             targets.iter().map(target).collect()
         };

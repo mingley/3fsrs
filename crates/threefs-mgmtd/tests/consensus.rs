@@ -411,6 +411,7 @@ impl World {
                         id: TargetId(id.get().into()),
                         disk: format!("disk {id}"),
                         adopted: adopted.map(|version| (ChainId(1), version)),
+                        complete: true,
                     }],
                     rolled_back: Vec::new(),
                 };

@@ -358,6 +358,7 @@ impl Target {
             target: self.id,
             disk: record.disk,
             adopted: (record.contents != Contents::Blank).then_some((record.chain, record.version)),
+            complete: record.contents == Contents::Complete,
         }
     }
 

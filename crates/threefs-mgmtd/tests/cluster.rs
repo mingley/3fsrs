@@ -199,6 +199,7 @@ impl LocalTargets for OneDisk {
             target: TargetId(self.node.get().into()),
             disk: self.disk.clone(),
             adopted: self.adopted.lock().unwrap().clone(),
+            complete: true,
         }])
     }
 
@@ -768,5 +769,58 @@ async fn old_tables_and_group_views_survive_a_restart_of_all_managers() -> Resul
     assert_eq!(table.version.get(), 2);
     assert_eq!(at(1), Some(&[ChainId(1)][..]));
     assert_eq!(at(2), Some(&[ChainId(1), ChainId(2)][..]));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_managers_continue_from_a_large_export() -> Result<()> {
+    let export = {
+        let cluster = Cluster::new().await?;
+        let client = cluster.client();
+        let agents: Vec<_> = (101..=102).map(|id| agent(&client, id)).collect();
+        until(&agents[0], "registration", |r| r.targets.len() == 2).await;
+        let chain = Command::SetChain {
+            id: ChainId(1),
+            targets: vec![TargetId(101), TargetId(102)],
+        };
+        client.apply(&chain, BUDGET).await?;
+        let config = "a = 1".to_owned();
+        client
+            .set_config(STORAGE_CONFIG, 0, config, String::new(), BUDGET)
+            .await?;
+        client.export(BUDGET).await?
+    };
+    let mut export: serde_json::Value = serde_json::from_slice(&export).unwrap();
+    let nodes = export["routing"]["nodes"].as_object_mut().unwrap();
+    for id in 1000..13_000 {
+        let addr = format!("{}:{id}", "h".repeat(240));
+        let node = serde_json::json!({ "online": true, "addr": addr });
+        nodes.insert(id.to_string(), node);
+    }
+    let export = bytes::Bytes::from(serde_json::to_vec(&export).unwrap());
+    assert!(export.len() > 3 << 20);
+
+    let mut cluster = Cluster::new().await?;
+    let client = cluster.client();
+    client.import(export.clone(), BUDGET).await?;
+    let again = client.import(export, BUDGET).await.unwrap_err();
+    assert_eq!(again.code(), StatusCode::InvalidArgument);
+    // It survives like any other command.
+    let leader = cluster.leader().await;
+    cluster.running.remove(&leader);
+    let routing = client.routing(Default::default(), BUDGET).await?.unwrap();
+    assert_eq!(routing.nodes.len(), 12_002);
+    assert!(routing.recovering.contains_key(&ChainId(1)));
+    cluster.start(leader).await?;
+    let agents: Vec<_> = (101..=102).map(|id| agent(&client, id)).collect();
+    until(&agents[0], "recovery", |r| {
+        let serving = |id| {
+            r.targets
+                .get(&TargetId(id))
+                .is_some_and(|target| target.public == threefs_core::PublicTargetState::Serving)
+        };
+        serving(101) && serving(102)
+    })
+    .await;
     Ok(())
 }

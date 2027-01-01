@@ -227,6 +227,13 @@ fn operators_configure_a_cluster_that_has_an_admin_secret() {
     assert_eq!(read(&["clients", &addr]), "complete=false\n");
     let routing: RoutingInfo = serde_json::from_str(&read(&["show", &addr])).unwrap();
     assert!(routing.nodes.contains_key(&threefs_core::NodeId(7)));
+    assert!(read(&["check", &addr]).contains("offline"));
+    let export = read(&["export", &addr]);
+    let refused = feed(cli(&["import", &addr]), &export);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("admin secret"));
+    // These managers are in use, as they have a configuration.
+    let refused = feed(with_secret(&["import", &addr]), &export);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("without chains"));
     manager.kill().unwrap();
     manager.wait().unwrap();
     fs::remove_dir_all(&root).unwrap();

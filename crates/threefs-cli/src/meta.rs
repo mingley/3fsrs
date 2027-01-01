@@ -660,6 +660,7 @@ mod tests {
                     target: TargetId(id),
                     disk: id.to_string(),
                     adopted: None,
+                    complete: false,
                 })
                 .to_vec(),
         };

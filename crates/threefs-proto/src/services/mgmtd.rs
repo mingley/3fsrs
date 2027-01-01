@@ -44,8 +44,9 @@ message! {
 message! { Adopted { chain: ChainId, version: ChainVersion } }
 message! {
     /// `disk` is a random ID that the disk itself stores, created once with
-    /// the target. `adopted` is the last chain version that is durable there.
-    RegisterTarget { target: TargetId, disk: String, adopted: Option<Adopted> }
+    /// the target. `adopted` is the last chain version that is durable there,
+    /// and `complete` says that no write acknowledged up to then is missing.
+    RegisterTarget { target: TargetId, disk: String, adopted: Option<Adopted>, complete: bool }
 }
 message! {
     /// Announce a storage process before its first heartbeat. Targets that do
@@ -205,6 +206,16 @@ message! {
 }
 message! { GroupReplaced { replaced: bool } }
 
+message! { ExportState { cluster: u64 } }
+message! {
+    /// All that the managers know, as JSON.
+    StateExport { state: Bytes }
+}
+message! {
+    /// Continue from an export, in managers that have no chains yet.
+    ImportState { cluster: u64, state: Bytes }
+}
+
 message! {
     /// Ask for a value that proves one administrative request.
     GetChallenge { cluster: u64 }
@@ -242,4 +253,6 @@ service!(MgmtdService, Mgmtd {
     authorized = 45: Authorized -> AuthorizedReply,
     get_group = 46: GetGroup -> GroupReply,
     replace_group = 47: ReplaceGroup -> GroupReplaced,
+    export_state = 48: ExportState -> StateExport,
+    import_state = 49: ImportState -> Revision,
 });

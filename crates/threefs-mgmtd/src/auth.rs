@@ -15,7 +15,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use threefs_core::{Result, StatusCode, ThreeFsError};
 use threefs_proto::services::{
-    Authorized, ChangeManager, Mutate, RpcRequest, SetConfig, TagClients,
+    Authorized, ChangeManager, ImportState, Mutate, RpcRequest, SetConfig, TagClients,
 };
 
 const NONCE_BYTES: usize = 32;
@@ -29,7 +29,11 @@ const MAX_NONCES: usize = 4096;
 pub(crate) const fn is_admin(method: u16) -> bool {
     matches!(
         method,
-        Mutate::METHOD_ID | ChangeManager::METHOD_ID | SetConfig::METHOD_ID | TagClients::METHOD_ID
+        Mutate::METHOD_ID
+            | ChangeManager::METHOD_ID
+            | SetConfig::METHOD_ID
+            | ImportState::METHOD_ID
+            | TagClients::METHOD_ID
     )
 }
 

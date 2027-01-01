@@ -14,11 +14,12 @@ use threefs_net::{
 };
 use threefs_proto::services::{
     Authorized, AuthorizedReply, Challenge, ChangeManager, ConfigInfo, ConfigKind, ConfigKinds,
-    ConfigReply, ConfigVersion, Consensus, ConsensusReply, ExtendSession, GetChallenge, GetConfig,
-    GetGroup, GetManagers, GetRoutingInfo, GroupMember, GroupReplaced, GroupReply, GroupView,
-    Heartbeat, HeartbeatReply, ListConfigs, ListSessions, Manager, Managers, MgmtdService, Mutate,
-    RegisterNode, Registration, ReplaceGroup, Revision, RoutingInfo as RoutingReply, RpcRequest,
-    SessionReply, Sessions, SetConfig, TagClients, Tagged,
+    ConfigReply, ConfigVersion, Consensus, ConsensusReply, ExportState, ExtendSession,
+    GetChallenge, GetConfig, GetGroup, GetManagers, GetRoutingInfo, GroupMember, GroupReplaced,
+    GroupReply, GroupView, Heartbeat, HeartbeatReply, ImportState, ListConfigs, ListSessions,
+    Manager, Managers, MgmtdService, Mutate, RegisterNode, Registration, ReplaceGroup, Revision,
+    RoutingInfo as RoutingReply, RpcRequest, SessionReply, Sessions, SetConfig, StateExport,
+    TagClients, Tagged,
 };
 use threefs_proto::{MessagePacket, ServiceId};
 use tokio::sync::watch;
@@ -376,6 +377,7 @@ impl MgmtdService for Service {
                     id: target.target,
                     disk: target.disk,
                     adopted: target.adopted.map(|at| (at.chain, at.version)),
+                    complete: target.complete,
                 })
                 .collect(),
             rolled_back: Vec::new(),
@@ -530,6 +532,23 @@ impl MgmtdService for Service {
         self.0.check_cluster(request.cluster)?;
         let (term, now) = self.0.replica.leading()?;
         Ok(self.0.sessions.list(term, now))
+    }
+
+    async fn export_state(&self, request: ExportState) -> Result<StateExport> {
+        self.0.check_cluster(request.cluster)?;
+        let shared = Arc::clone(&self.0);
+        let state = blocking(move || shared.replica.export()).await?;
+        Ok(StateExport { state })
+    }
+
+    async fn import_state(&self, request: ImportState) -> Result<Revision> {
+        self.0.check_cluster(request.cluster)?;
+        let shared = Arc::clone(&self.0);
+        let pending = blocking(move || shared.replica.import(&request.state)).await?;
+        let applied = self.0.commit(pending).await?;
+        Ok(Revision {
+            version: applied.version,
+        })
     }
 
     async fn get_group(&self, request: GetGroup) -> Result<GroupReply> {

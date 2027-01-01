@@ -33,6 +33,8 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
             | ChangeManager::METHOD_ID
             | SetConfig::METHOD_ID
             | TagClients::METHOD_ID
+            | ExportState::METHOD_ID
+            | ImportState::METHOD_ID
             | GetChallenge::METHOD_ID
             | Authorized::METHOD_ID => &[Admin],
             _ => &[],
@@ -190,7 +192,7 @@ mod tests {
             [session, files.clone(), chunks.clone(), none(), none()]
         );
         let mut admin = vec![5];
-        admin.extend((34..=47).filter(|&method| method != Consensus::METHOD_ID));
+        admin.extend((34..=49).filter(|&method| method != Consensus::METHOD_ID));
         assert_eq!(
             reach(Admin),
             [admin, files, chunks_and_times, vec![1], vec![3]]

@@ -103,7 +103,13 @@ fn convert(cluster: u64, routing: &RoutingInfo) -> Snapshot {
             peer: numeric(node.peer_addr.as_ref().or(node.addr.as_ref())),
         }
     };
-    let chains = routing.chains.iter().map(|(&id, chain)| {
+    // To take part in the version of a chain without a known authority would
+    // make every disk forget that it is complete.
+    let known = routing
+        .chains
+        .iter()
+        .filter(|(id, _)| !routing.recovering.contains_key(id));
+    let chains = known.map(|(&id, chain)| {
         let route = ChainRoute {
             version: chain.version,
             members: chain.targets.iter().map(member).collect(),
@@ -226,6 +232,7 @@ impl Membership for ManagedMembership {
                     adopted: claim
                         .adopted
                         .map(|(chain, version)| Adopted { chain, version }),
+                    complete: claim.complete,
                 })
                 .collect(),
         };
@@ -310,6 +317,7 @@ mod tests {
                     id: TargetId(id.into()),
                     disk: "d".into(),
                     adopted: None,
+                    complete: false,
                 }],
                 rolled_back: Default::default(),
             })?;
@@ -330,6 +338,7 @@ mod tests {
             target: TargetId(id),
             disk: [0; 16],
             adopted: Some((ChainId(chain), ChainVersion(version))),
+            complete: true,
         };
         let blank = Claim {
             adopted: None,

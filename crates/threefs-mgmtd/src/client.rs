@@ -8,8 +8,9 @@ use bytes::Bytes;
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_net::Security;
 use threefs_proto::services::{
-    Authorized, ChangeManager, ConfigInfo, GetChallenge, GetConfig, GetGroup, GetManagers,
-    GetRoutingInfo, GroupView, Managers, Mutate, ReplaceGroup, RpcRequest, SetConfig,
+    Authorized, ChangeManager, ConfigInfo, ExportState, GetChallenge, GetConfig, GetGroup,
+    GetManagers, GetRoutingInfo, GroupView, ImportState, Managers, Mutate, ReplaceGroup,
+    RpcRequest, SetConfig,
 };
 use tokio::time::Instant;
 
@@ -375,6 +376,31 @@ impl ManagerClient {
                 ))
             }
             (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Everything that the managers know, as JSON.
+    pub async fn export(&self, budget: Duration) -> Result<Bytes> {
+        let request = ExportState {
+            cluster: self.cluster,
+        };
+        Ok(self.call(&request, budget).await?.state)
+    }
+
+    /// Give new managers the state of older ones. After `TimedOut` the routing
+    /// table shows whether it happened.
+    pub async fn import(&self, state: Bytes, budget: Duration) -> Result<RoutingInfoVersion> {
+        let request = ImportState {
+            cluster: self.cluster,
+            state,
+        };
+        match self.attempt(&request, budget).await {
+            (Ok(revision), _) => Ok(revision.version),
+            (Err(error), true) => Err(ThreeFsError::new(
+                StatusCode::TimedOut,
+                format!("the import may have happened: {error}"),
+            )),
+            (Err(error), false) => Err(error),
         }
     }
 

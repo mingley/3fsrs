@@ -244,6 +244,23 @@ impl Site {
         .await;
     }
 
+    /// Replace all managers by new ones that know nothing.
+    fn reformat_managers(&mut self) {
+        let founders: Vec<_> = (1..)
+            .zip(&self.managers)
+            .map(|(id, manager)| format!("{id}={}", manager.args[3]))
+            .collect();
+        for (id, manager) in (1..).zip(&mut self.managers) {
+            let path = manager.args[2].clone();
+            fs::remove_dir_all(&path).unwrap();
+            let id = id.to_string();
+            let mut args = vec!["mgmtd", "format", &path, "77", &id];
+            args.extend(founders.iter().map(String::as_str));
+            format(&args);
+            manager.restart();
+        }
+    }
+
     async fn leader(&self) -> usize {
         eventually(async || {
             let managers = self.client.managers(BUDGET).await?;
@@ -428,6 +445,7 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
     }
     progress.advance().await;
     println!("{:?}: the chain works", start.elapsed());
+    let export = site.client.export(BUDGET).await?;
 
     for &node in victims {
         site.storage[node - 1].kill();
@@ -490,6 +508,15 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
         let value = client.call(request, BUDGET).await?.values.remove(0);
         assert!(value.is_some_and(|value| value == vec![7; MAX_VALUE]));
     }
+    // All managers are lost, and only an export from the start is left. Since
+    // then the chain changed many times.
+    for manager in &mut site.managers {
+        manager.kill();
+    }
+    site.reformat_managers();
+    site.client.import(export, BUDGET).await?;
+    site.verify(&expected).await;
+    println!("{:?}: continued with new managers", start.elapsed());
     println!(
         "{:?}: verified {} writes and {} reads",
         start.elapsed(),

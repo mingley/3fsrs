@@ -129,6 +129,8 @@ pub struct Claim {
     pub disk: [u8; 16],
     /// The last chain version recorded on this disk, if any.
     pub adopted: Option<(ChainId, ChainVersion)>,
+    /// It holds every write that was acknowledged up to that version.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

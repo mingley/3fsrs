@@ -56,11 +56,11 @@ pub fn groups(routing: &RoutingInfo, mapping: &CrEcMappingInfo) -> Result<Vec<Gr
         routing
             .tables
             .get(&id)
-            .filter(|table| table.version == version)
+            .and_then(|table| table.at(version))
             .ok_or_else(|| invalid("mapping refers to a missing chain table version"))
     };
-    let cr = &table(mapping.cr, mapping.cr_version)?.chains;
-    let ec = &table(mapping.ec, mapping.ec_version)?.chains;
+    let cr = table(mapping.cr, mapping.cr_version)?;
+    let ec = table(mapping.ec, mapping.ec_version)?;
     let (width, total) = (
         mapping.cr_group_size as usize,
         usize::from(args.k) + usize::from(args.m),

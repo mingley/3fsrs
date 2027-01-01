@@ -39,6 +39,9 @@ Usage: threefs mgmtd format DIR CLUSTER ID [ID=ADDR ...]
        threefs mgmtd remove MANAGERS ID
        threefs mgmtd show MANAGERS
        threefs mgmtd send MANAGERS < command.json
+       threefs mgmtd check MANAGERS
+       threefs mgmtd export MANAGERS > state.json
+       threefs mgmtd import MANAGERS < state.json
        threefs mgmtd configs MANAGERS
        threefs mgmtd config MANAGERS KIND [VERSION]
        threefs mgmtd configure MANAGERS KIND CURRENT [WHY] < content
@@ -63,6 +66,17 @@ that change something, and configs, need an admin certificate.
 
 Show prints the current routing table as JSON. Send applies one JSON command,
 for example {\"SetChain\":{\"id\":1,\"targets\":[1,2,3]}}.
+
+Check lists what needs attention: nodes that are offline, refused disks,
+chains that do not serve, and targets that no chain uses.
+
+Export writes everything that the managers know. Keep a recent one elsewhere,
+at least after every change of chains or tables. If all managers are lost for
+good, format new ones with the same cluster number, run them, and import it
+before anything else. They then wait until the storage servers have shown their
+disks, and continue with the newest data. Check shows the chains that still
+wait. {\"AdoptStale\":{\"chain\":1,\"target\":2}} picks a target if the newest one
+is lost. Never do this while an old manager may still run.
 
 Configure publishes the configuration of one kind of process. Storage nodes
 follow the kind \"storage\". CURRENT is the latest version, 0 at first, so that
@@ -266,6 +280,75 @@ async fn connect(managers: &str) -> Result<ManagerClient> {
     })
 }
 
+fn read_export() -> Result<Vec<u8>> {
+    let mut input = Vec::new();
+    let limit = threefs_proto::MAX_PAYLOAD_LEN as u64;
+    io::stdin().lock().take(limit + 1).read_to_end(&mut input)?;
+    if input.len() as u64 > limit {
+        return Err(invalid("oversized export"));
+    }
+    Ok(input)
+}
+
+/// One line for each thing that an operator may have to act on.
+fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<()> {
+    use threefs_core::PublicTargetState::{LastSrv, Offline, Serving};
+    for (id, node) in &routing.nodes {
+        match (node.online, node.disabled) {
+            (_, true) => writeln!(out, "{id}: disabled")?,
+            (false, false) => writeln!(out, "{id}: offline")?,
+            (true, false) => {}
+        }
+    }
+    for (id, target) in &routing.targets {
+        if let Some(fault) = target.fault {
+            writeln!(out, "{id} on {}: disk refused, {fault:?}", target.node)?;
+        }
+        if target.disabled {
+            writeln!(out, "{id} on {}: disabled", target.node)?;
+        }
+        if target.chain.is_none() {
+            writeln!(out, "{id} on {}: in no chain", target.node)?;
+        }
+    }
+    for (id, chain) in &routing.chains {
+        if let Some(recovery) = routing.recovering.get(id) {
+            write!(out, "{id}: waits for its disks since an import.")?;
+            for target in &chain.preferred {
+                match recovery.found.get(target) {
+                    None => write!(out, " {target} missing.")?,
+                    Some(found) => {
+                        let state = if found.complete {
+                            "complete"
+                        } else {
+                            "incomplete"
+                        };
+                        write!(out, " {target} {state} at {}.", found.version)?;
+                    }
+                }
+            }
+            writeln!(out, " Newest: {}", recovery.newest)?;
+            continue;
+        }
+        let states = || chain.targets.iter().map(|id| routing.targets[id].public);
+        let serving = states().filter(|state| *state == Serving).count();
+        if serving == chain.targets.len() {
+            continue;
+        }
+        write!(out, "{id}: {serving} of {} serve.", chain.targets.len())?;
+        for (target, state) in chain.targets.iter().zip(states()) {
+            match state {
+                Serving => {}
+                LastSrv => write!(out, " Needs {target}, which was the last one.")?,
+                Offline => write!(out, " {target} offline.")?,
+                _ => write!(out, " {target} {state:?}.")?,
+            }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 async fn configs(managers: &str, stdout: &mut impl Write) -> Result<()> {
     let client = connect(managers).await?;
     let request = ListConfigs {
@@ -441,6 +524,23 @@ pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
                 let client = connect(managers).await?;
                 client.apply(&command, BUDGET).await
             })?;
+            writeln!(stdout, "version={}", version.get())?;
+        }
+        ("check", [managers]) => client_runtime()?.block_on(async {
+            let client = connect(managers).await?;
+            let routing = client.routing(RoutingInfoVersion(0), BUDGET).await?;
+            problems(&routing.unwrap_or_default(), stdout)
+        })?,
+        ("export", [managers]) => {
+            let state = client_runtime()?
+                .block_on(async { connect(managers).await?.export(BUDGET).await })?;
+            stdout.write_all(&state)?;
+            writeln!(stdout)?;
+        }
+        ("import", [managers]) => {
+            let state = read_export()?.into();
+            let version = client_runtime()?
+                .block_on(async { connect(managers).await?.import(state, BUDGET).await })?;
             writeln!(stdout, "version={}", version.get())?;
         }
         ("configs", [managers]) => client_runtime()?.block_on(configs(managers, stdout))?,
