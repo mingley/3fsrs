@@ -485,9 +485,9 @@ notice that a server is gone. Without it, `check` can say `healthy` too early.
 1. Take an export, and keep the old program.
 2. **All managers**, the leader last:
    `sudo install threefs /usr/local/bin/ && sudo systemctl restart threefs-manager`.
-3. **Storage servers**: the same with `threefs-storage`, and wait for `check $M 300`. This
-   took under two seconds without writes, but up to a minute and a half or more while clients wrote.
-   See [What is missing](#what-is-missing).
+3. **Storage servers**: the same with `threefs-storage`, and wait for `check $M 300`. It
+   takes little longer than the 12 seconds, also while clients write. With a build
+   from before 7723f17 on either side, catching up under load can take minutes.
 4. **Metadata servers**: backups first, then the primary. Wait for `meta show` to
    list all of them in between.
 5. Workers, then mounts. Restarting a mount fails for programs that use it.
@@ -506,8 +506,8 @@ start them in reverse.
 
 **To go back**, do the same steps in the same order with the old program. Take an
 export first, because an older manager may not be able to read what a newer one
-wrote. This worked from c4ca0dc and b2a13ce to 824d693. All have the same protocol number and
-the same stored formats, so it says nothing about builds that differ in these. Going
+wrote. This worked to 824d693 from c4ca0dc, b2a13ce and 7723f17, of which the last one
+has a higher protocol number. Builds with different stored formats were not tried. Going
 back to a build from before 824d693 needs the full stop above, and was not tried.
 
 To see what an upgrade does to programs, run a load on a mount meanwhile. It changes
@@ -595,12 +595,7 @@ run cli fs read cluster:$M /greeting
 ## What is missing
 
 - Snapshots of files, and a backup of metadata and data of the same moment.
-- An upgrade between two real builds with different protocol numbers or stored
-  formats. See [Compatibility](COMPATIBILITY.md#what-was-tried) for what was tried.
-- Quick recovery under load. A storage server that returns has to compare its chunks
-  with its neighbour's. A write to one of them in the meantime makes that start over,
-  so it took from 2 to over 90 seconds with about 250 file calls per second. With
-  more writes it may not end until they pause. The chain has one copy less meanwhile.
+- An upgrade between two real builds with different stored formats. See [Compatibility](COMPATIBILITY.md#what-was-tried) for what was tried.
 - Starting a storage server while a disk hangs as it is opened. A missing or broken one
   does not matter.
 - Rebalancing after growth, and removing chains that were in use.
@@ -637,3 +632,5 @@ and writes over 0.5 seconds.
 | A fourth replica before one is removed, without certificates | Data intact |
 | Upgrade from 824d693 to c4ca0dc in the order above and back again, with a client of each build running `steady_load` | 56,038 calls, none failed, no wrong data, the slowest 0.52 seconds. All files were the same with any one storage server stopped. Storage servers took up to 54 seconds each to catch up |
 | The same from 824d693 to b2a13ce and back with `rolling_upgrade` | 93,530 calls, none failed, no wrong data, none over 0.5 seconds. The cluster had settled 15 to 63 seconds after each restart of a storage server |
+| The same from 824d693 to 7723f17 and back, protocol numbers 2 and 3 | 55,919 calls, none failed, no wrong data, none over 0.5 seconds. Settled after 12 seconds on the way up and 17 to 24 on the way back |
+| The same with 7723f17 as both builds | Settled 12 to 13 seconds after each restart of a storage server, under about 280 file calls per second |

@@ -144,4 +144,4 @@ runs today's code, so it does not show bugs of the old one. Extend
 | Three managers and three storage servers, upgraded one at a time and then taken back, one server of three killed each time, while a client of each number wrote and checked its data | No lost write, all copies equal |
 | A low number with certificates, in both protections | Same permissions |
 | Two real programs, 824d693 and c4ca0dc, upgraded and taken back one process at a time under load | No failed call, no wrong data. Both have number 2, see [Operations](OPERATIONS.md#what-was-tried) |
-| Two real programs with different numbers | Not yet |
+| Two real programs with numbers 2 and 3, 824d693 and 7723f17, in the same way | No failed call, no wrong data |
