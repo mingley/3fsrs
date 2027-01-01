@@ -34,8 +34,11 @@ use crate::{
     SESSION_TIMEOUT, STORAGE_CONFIG,
 };
 
-/// A snapshot can be several megabytes.
-const BULK_TIMEOUT: Duration = Duration::from_secs(20);
+/// For log entries and snapshots. The follower gets nothing else meanwhile, so
+/// a lost message must not take long to notice. A large one gets more time.
+fn bulk_timeout(bytes: usize) -> Duration {
+    Duration::from_secs(2) + Duration::from_secs(1) * (bytes >> 19) as u32
+}
 
 /// Two heartbeats, so that everyone in a chain can complain before one of its
 /// members has to leave.
@@ -264,14 +267,14 @@ impl Shared {
         let peer = self
             .peer(message.sent.to())
             .ok_or_else(|| invalid("unknown manager"))?;
-        let election = self.replica.config().timing.election_micros;
-        let (link, budget) = if message.sent.is_bulk() {
-            (&peer.bulk, BULK_TIMEOUT)
-        } else {
-            (&peer.control, Duration::from_micros(election / 2))
-        };
         let request = Consensus {
             body: self.replica.envelope(message).encode(),
+        };
+        let election = self.replica.config().timing.election_micros;
+        let (link, budget) = if message.sent.is_bulk() {
+            (&peer.bulk, bulk_timeout(request.body.len()))
+        } else {
+            (&peer.control, Duration::from_micros(election / 2))
         };
         let packet = link.call(request.encode_request(1)?, budget).await?;
         Reply::decode(Consensus::decode_response(1, &packet)?.body)

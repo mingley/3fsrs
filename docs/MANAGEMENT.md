@@ -91,6 +91,33 @@ a misspelled field is an error.
 After an import, chains on storage servers that do not say whether their disks are
 complete wait for `AdoptStale`.
 
+## Breaking real managers
+
+[This test](../crates/threefs-cli/tests/manager_faults.rs) runs three manager
+processes, each in its own network namespace and on its own 64 MiB disk. About 80
+clients write, read, hold node leases and give up on requests after a random time
+of up to 60 ms. Each round breaks one manager, or sometimes two, for 4 to 20
+seconds: messages lost in one direction, a flapping network, a kill, a pause, or a
+slow, stuck or full disk.
+
+On 2027-01-01, 157 rounds passed on one machine with 4 virtual CPUs, mostly three
+runs at a time. No confirmed change was lost, no read was outdated, and no node
+went offline during its lease. All managers were up to date again after each
+repair. When we put an earlier bug back, where a leader stopped committing after a
+request had timed out, two of two runs found it within three rounds.
+
+The first 124 rounds showed two needless delays, which are fixed. In the 33 rounds
+since then, one broken manager stopped writes for 3.7 seconds at most, and the last
+manager had caught up 2.8 seconds after a repair.
+
+`ManagerClient::apply` starts over when the routing table changed in between. With
+48 clients changing the table without a pause, it hardly ever got through.
+Operators should not expect to make changes during such a storm.
+
+The test does not cover power loss, damaged data, delayed packets or several
+machines. It needs root, so it runs only by hand:
+`cargo test -p threefs-cli --test manager_faults -- --ignored --nocapture`.
+
 ## Telling clients about a change
 
 A change touches a few entries of the routing table, but every client needs it.

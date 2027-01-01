@@ -153,12 +153,14 @@ impl ManagerClient {
     async fn survey(&self) -> Option<Managers> {
         let order = self.known.lock().unwrap().order.clone();
         let mut best: Option<Managers> = None;
+        let mut silent = Vec::new();
         for addr in order {
             // Includes a cluster ID of zero while discovering it.
             let managers = match self.ask(&addr, &GetManagers {}, ATTEMPT / 4).await {
                 Ok(managers) => managers,
                 Err(error) => {
                     self.known.lock().unwrap().failure = Some(error);
+                    silent.push(addr);
                     continue;
                 }
             };
@@ -191,6 +193,9 @@ impl ManagerClient {
                 order.push(seed.clone());
             }
         }
+        // The others name a lost leader until they have a new one. Any of them
+        // refuses a request at once, while the lost one would use up its time.
+        order.sort_by_key(|addr| silent.contains(addr));
         let mut known = self.known.lock().unwrap();
         known.links.retain(|addr, _| order.contains(addr));
         known.order = order;
