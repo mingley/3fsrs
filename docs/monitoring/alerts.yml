@@ -1,0 +1,92 @@
+# Alerting rules for Prometheus. See ../MONITORING.md. The times are starting
+# points that nobody has tuned on a real cluster yet.
+groups:
+  - name: threefs
+    rules:
+      - alert: ThreefsProcessDown
+        expr: up{job=~"threefs.*"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} does not answer scrapes"
+      - alert: ThreefsNoLeader
+        expr: absent(threefs_manager_leader == 1)
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No manager leads, so lost servers are not replaced"
+      - alert: ThreefsNoMetadataPrimary
+        expr: absent(threefs_meta_role{role="primary"} == 1)
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No metadata server accepts changes"
+      - alert: ThreefsChainUnavailable
+        expr: threefs_cluster_chains{state="unavailable"} > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} chains have no serving target"
+      - alert: ThreefsChainSingleCopy
+        expr: threefs_cluster_chains{state="single_copy"} > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} chains are down to one copy"
+      - alert: ThreefsChainDegraded
+        expr: threefs_cluster_chains{state="degraded"} > 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} chains miss a copy for an hour"
+      - alert: ThreefsDiskRefused
+        expr: threefs_cluster_target_faults > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The managers refuse {{ $value }} disks, see threefs mgmtd show"
+      - alert: ThreefsTargetFull
+        expr: threefs_storage_target_full == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "The chain of target {{ $labels.target }} refuses new data"
+      - alert: ThreefsTargetTrouble
+        expr: threefs_storage_target_trouble == 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Target {{ $labels.target }} on {{ $labels.instance }} does not serve completely, see its log"
+      - alert: ThreefsDamageRemains
+        expr: threefs_storage_target_unrepaired_chunks > 0
+        for: 30m
+        labels: {severity: critical}
+        annotations:
+          summary: "Target {{ $labels.target }} has damaged chunks that no replica could restore"
+      - alert: ThreefsDiskDamagesChunks
+        expr: increase(threefs_storage_target_damaged_chunks_total[1d]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The disk of target {{ $labels.target }} damaged chunks within a day"
+      - alert: ThreefsStripeUnrecoverable
+        expr: increase(threefs_ec_unrecoverable_total[1d]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "A stripe lost more fragments than it has parity"
+      - alert: ThreefsCollectorRefuses
+        expr: threefs_gc_refused == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "The collector removes nothing, as too many inodes are missing. Check the metadata before anything else."
+      - alert: ThreefsWorkerIncomplete
+        expr: |
+          time() - threefs_gc_last_complete_pass_timestamp_seconds > 86400
+          or time() - threefs_ec_last_complete_pass_timestamp_seconds > 86400
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} had no complete {{ $labels.pass }} pass for a day"
+      - alert: ThreefsInternalErrors
+        expr: sum by (instance, service, method, code) (rate(threefs_rpc_server_errors_total{code=~"INTERNAL|CHECKSUM_MISMATCH"}[5m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} keeps failing {{ $labels.method }} with {{ $labels.code }}"

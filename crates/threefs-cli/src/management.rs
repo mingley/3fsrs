@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::auth::{security, server_security};
+use crate::metrics;
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
 use threefs_mgmtd::{
@@ -145,6 +146,7 @@ async fn serve(dir: &str, addr: SocketAddr, stdout: &mut impl Write) -> Result<(
     let handler = move |_, request| std::future::ready(service.handle(request));
     let security = server_security(addr)?;
     let server = TcpServer::bind_secure(addr, ServerLimits::default(), &security, handler).await?;
+    let _metrics = metrics::serve(&security, |_| {}).await?;
     writeln!(stdout, "listening {}", server.local_addr())?;
     stdout.flush()?;
     loop {
@@ -260,7 +262,14 @@ async fn run_manager(dir: &str, listen: &str, stdout: &mut impl Write) -> Result
         secret: admin_secret()?,
         security: server_security(listen)?,
     };
-    let server = ManagerServer::start(replica, listen, options).await?;
+    let security = options.security.clone();
+    let server = Arc::new(ManagerServer::start(replica, listen, options).await?);
+    let watched = Arc::clone(&server);
+    let _metrics = metrics::serve(&security, move |out| {
+        let replica = watched.replica();
+        metrics::manager(out, &replica.status(), &replica.snapshot());
+    })
+    .await?;
     writeln!(stdout, "listening {}", server.local_addr())?;
     stdout.flush()?;
     Err(server.failed().await)

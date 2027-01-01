@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use threefs_core::{Result, StatusCode, ThreeFsError};
@@ -29,7 +29,59 @@ const LIMITS: ServerLimits = ServerLimits {
     slots: 4 * 4096,
 };
 
-type Report = Arc<Mutex<Option<Result<Collected>>>>;
+/// What this server does for its store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MetaRole {
+    /// It answers nothing at the moment.
+    #[default]
+    None,
+    /// It answers what changes nothing.
+    Backup,
+    Primary,
+}
+
+/// The state of a server, for monitoring.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetaStatus {
+    pub role: MetaRole,
+    /// Rounds of background work since the start, and those of them that could
+    /// not even look for work.
+    pub rounds: u64,
+    pub failed_rounds: u64,
+    /// The sum over all rounds, but `in_use` and `error` of the latest one.
+    pub collected: Collected,
+}
+
+#[derive(Default)]
+struct Progress {
+    last: Option<Result<Collected>>,
+    status: MetaStatus,
+}
+
+impl Progress {
+    fn record(&mut self, done: Result<Collected>) {
+        let status = &mut self.status;
+        status.rounds += 1;
+        match &done {
+            Ok(round) => {
+                status.collected.in_use = 0;
+                status.collected.error = None;
+                status.collected.add(round.clone());
+            }
+            Err(error) => {
+                status.failed_rounds += 1;
+                status.collected.error = Some(error.clone());
+            }
+        }
+        self.last = Some(done);
+    }
+}
+
+type Report = Arc<Mutex<Progress>>;
+
+fn lock(report: &Report) -> MutexGuard<'_, Progress> {
+    report.lock().expect("report lock")
+}
 
 /// Never returns.
 async fn maintain<K: TransactionalKv, S: FileStorage>(
@@ -43,7 +95,7 @@ async fn maintain<K: TransactionalKv, S: FileStorage>(
     loop {
         ticks.tick().await;
         let done = store.collect().await;
-        *report.lock().expect("report lock") = Some(done);
+        lock(report).record(done);
     }
 }
 
@@ -73,6 +125,7 @@ impl MetaServer {
         })
         .await?;
         let last = Report::default();
+        lock(&last).status.role = MetaRole::Primary;
         let report = Arc::clone(&last);
         let maintenance = tokio::spawn(async move { maintain(&store, interval, &report).await });
         Ok(Self {
@@ -141,13 +194,17 @@ impl MetaServer {
                             Ok(store) => break store,
                             Err(error) => {
                                 if leads {
-                                    *report.lock().expect("report lock") = Some(Err(error));
+                                    lock(&report).record(Err(error));
                                 }
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     };
                     current.send_replace(Some(store.clone()));
+                    lock(&report).status.role = match leads {
+                        true => MetaRole::Primary,
+                        false => MetaRole::Backup,
+                    };
                     if leads {
                         maintain(&store, interval, &report).await;
                     }
@@ -159,6 +216,7 @@ impl MetaServer {
                     changed = following.changed() => changed,
                 };
                 current.send_replace(None);
+                lock(&report).status.role = MetaRole::None;
                 if changed.is_err() {
                     return;
                 }
@@ -191,7 +249,12 @@ impl MetaServer {
     /// Result of the latest background round, once per round.
     #[must_use]
     pub fn take_report(&self) -> Option<Result<Collected>> {
-        self.last.lock().expect("report lock").take()
+        lock(&self.last).last.take()
+    }
+
+    #[must_use]
+    pub fn status(&self) -> MetaStatus {
+        lock(&self.last).status.clone()
     }
 }
 
@@ -204,6 +267,34 @@ impl Drop for MetaServer {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    #[test]
+    fn rounds_add_up() {
+        let mut progress = Progress::default();
+        let error = ThreeFsError::new(StatusCode::Unavailable, "down");
+        let round = |inodes, in_use, error| Collected {
+            inodes,
+            in_use,
+            failed: 1,
+            error,
+            ..Collected::default()
+        };
+        progress.record(Ok(round(3, 9, Some(error.clone()))));
+        progress.record(Ok(round(4, 2, None)));
+        let mut expected = MetaStatus {
+            rounds: 2,
+            collected: round(7, 2, None),
+            ..MetaStatus::default()
+        };
+        expected.collected.failed = 2;
+        assert_eq!(progress.status, expected);
+        progress.record(Err(error.clone()));
+        assert_eq!(progress.last, Some(Err(error.clone())));
+        expected.rounds = 3;
+        expected.failed_rounds = 1;
+        expected.collected.error = Some(error);
+        assert_eq!(progress.status, expected);
+    }
 
     use bytes::Bytes;
     use threefs_core::{
@@ -294,6 +385,9 @@ mod tests {
         while server.take_report().is_none() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        let status = server.status();
+        assert_eq!((status.role, status.failed_rounds), (MetaRole::Primary, 0));
+        assert!(status.rounds > 0);
         drop((server, client));
 
         // The old daemon's tasks release the store once they are cancelled.
@@ -408,6 +502,15 @@ mod tests {
         for number in 1..20 {
             assert_eq!(mkdir(number).await, first);
         }
+        let roles = || NODES.map(|node| servers[&node].status().role);
+        // Backups open their store after they joined.
+        for role in [MetaRole::Primary, MetaRole::Backup] {
+            let expected = if role == MetaRole::Primary { 1 } else { 2 };
+            while roles().iter().filter(|r| **r == role).count() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(servers[&first].status().role, MetaRole::Primary);
         drop(servers.remove(&first));
         let second = mkdir(20).await;
         assert_ne!(first, second);

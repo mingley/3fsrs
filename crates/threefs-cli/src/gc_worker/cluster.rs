@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use threefs_client::fs::RemoteMeta;
 use threefs_client::{Cluster, ClusterConfig, system_clock};
@@ -13,14 +13,18 @@ use threefs_gc::{
     ReplicaTimes,
 };
 use threefs_mgmtd::RoutingInfo;
+use threefs_net::metrics::Kind::{Counter, Gauge};
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::{Options, Work, finish, refused};
 use crate::local::{Remote, Space, TABLE, invalid};
+use crate::metrics::{self, Number, Passes};
 use crate::{blobkv, kvcache};
 
 /// Limits each question to the managers and to one replica.
 const BUDGET: Duration = Duration::from_secs(10);
+
+const REMOVED_CHUNKS: &str = "Chunks removed.";
 
 enum Report {
     Cache(CacheReport),
@@ -37,46 +41,112 @@ impl Report {
         }
     }
 
-    /// One line for the log of a daemon.
-    fn line(&self) -> String {
-        let (name, counts) = match self {
-            Self::Cache(r) => (
-                "cache",
-                vec![
-                    ("kept", r.stats.blobs),
-                    ("kept_bytes", r.stats.bytes),
-                    ("expired", r.expired),
-                    ("evicted", r.evicted),
-                    ("removed_bytes", r.removed_bytes),
-                    ("changed", r.changed),
-                    ("parts", r.parts),
-                ],
-            ),
-            Self::Files(r) => (
-                "files",
-                vec![
-                    ("inodes", r.inodes),
-                    ("missing", r.missing),
-                    ("waiting", r.waiting),
-                    ("removed_chunks", r.removed_chunks),
-                    ("refused", r.refused.into()),
-                ],
-            ),
-            Self::Blobs(r) => (
-                "blobs",
-                vec![
-                    ("chunks", r.chunks),
-                    ("live_bytes", r.live_bytes),
-                    ("dead_bytes", r.dead_bytes),
-                    ("removed_chunks", r.removed_chunks),
-                    ("relocated", r.relocated),
-                    ("forgotten", r.forgotten),
-                ],
-            ),
+    fn numbers(&self) -> Vec<Number> {
+        let numbers = match self {
+            Self::Cache(r) => vec![
+                ("kept", Gauge, r.stats.blobs, "Cached blobs left."),
+                (
+                    "kept_bytes",
+                    Gauge,
+                    r.stats.bytes,
+                    "Bytes of the cached blobs left.",
+                ),
+                (
+                    "expired",
+                    Counter,
+                    r.expired,
+                    "Cached blobs removed for their age or last read.",
+                ),
+                (
+                    "evicted",
+                    Counter,
+                    r.evicted,
+                    "Cached blobs removed to stay below the size limit.",
+                ),
+                (
+                    "removed_bytes",
+                    Counter,
+                    r.removed_bytes,
+                    "Bytes of removed cached blobs.",
+                ),
+                (
+                    "changed",
+                    Counter,
+                    r.changed,
+                    "Cached blobs that others changed meanwhile.",
+                ),
+                (
+                    "parts",
+                    Counter,
+                    r.parts,
+                    "Abandoned parts of large blobs removed.",
+                ),
+            ],
+            Self::Files(r) => vec![
+                ("inodes", Gauge, r.inodes, "Inodes with chunks."),
+                (
+                    "missing",
+                    Gauge,
+                    r.missing,
+                    "Inodes with chunks that do not exist.",
+                ),
+                (
+                    "waiting",
+                    Gauge,
+                    r.waiting,
+                    "Those not missing for long enough yet.",
+                ),
+                ("removed_chunks", Counter, r.removed_chunks, REMOVED_CHUNKS),
+                (
+                    "refused",
+                    Gauge,
+                    r.refused.into(),
+                    "1 if nothing was removed because too many inodes are missing.",
+                ),
+            ],
+            Self::Blobs(r) => vec![
+                ("chunks", Gauge, r.chunks, "Chunks of the table."),
+                (
+                    "live_bytes",
+                    Gauge,
+                    r.live_bytes,
+                    "Bytes in use in those chunks.",
+                ),
+                (
+                    "dead_bytes",
+                    Gauge,
+                    r.dead_bytes,
+                    "Bytes found dead in those chunks.",
+                ),
+                ("removed_chunks", Counter, r.removed_chunks, REMOVED_CHUNKS),
+                (
+                    "relocated",
+                    Counter,
+                    r.relocated,
+                    "Values moved out of chunks before their removal.",
+                ),
+                (
+                    "forgotten",
+                    Counter,
+                    r.forgotten,
+                    "Records of deleted keys removed.",
+                ),
+            ],
         };
+        let number = |(name, kind, value, help)| Number {
+            name,
+            kind,
+            help,
+            value,
+        };
+        numbers.into_iter().map(number).collect()
+    }
+
+    /// One line for the log of a daemon.
+    fn line(&self, name: &str) -> String {
         let mut line = format!("{name}:");
-        for (name, count) in counts {
-            line += &format!(" {name}={count}");
+        for Number { name, value, .. } in self.numbers() {
+            line += &format!(" {name}={value}");
         }
         if self.failures().count > 0 {
             line += &format!(" ({})", self.failures());
@@ -172,13 +242,35 @@ impl Collector {
         })
     }
 
-    async fn repeat(&mut self, every: Duration, out: &mut impl Write) -> Result<()> {
+    async fn repeat(
+        &mut self,
+        every: Duration,
+        passes: &Passes,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let kind = self.work.name();
         writeln!(out, "running")?;
         out.flush()?;
         loop {
+            let start = Instant::now();
             match self.pass().await {
-                Ok(report) => writeln!(out, "{}", report.line())?,
-                Err(error) => eprintln!("no pass: {error}"),
+                Ok(report) => {
+                    let failures = report.failures().count;
+                    let mut numbers = report.numbers();
+                    numbers.push(Number {
+                        name: "failures",
+                        kind: Counter,
+                        help: "Chains and removals that failed.",
+                        value: failures as u64,
+                    });
+                    let took = Some(start.elapsed());
+                    passes.finished(kind, took, numbers, failures == 0);
+                    writeln!(out, "{}", report.line(kind))?;
+                }
+                Err(error) => {
+                    passes.failed(kind);
+                    eprintln!("no pass: {error}");
+                }
             }
             out.flush()?;
             tokio::time::sleep(every).await;
@@ -196,7 +288,8 @@ pub async fn run(managers: &str, options: Options, out: &mut impl Write) -> Resu
         background: true,
         ..ClusterConfig::default()
     };
-    config.storage.security = crate::auth::security()?;
+    let security = crate::auth::security()?;
+    config.storage.security = security.clone();
     let mut collector = Collector {
         cluster: Cluster::connect(managers, config).await?,
         work: options.work,
@@ -205,9 +298,12 @@ pub async fn run(managers: &str, options: Options, out: &mut impl Write) -> Resu
     };
     if let Some(every) = options.every {
         let mut terminate = signal(SignalKind::terminate())?;
+        let passes = Arc::new(Passes::new("threefs_gc"));
+        let watched = Arc::clone(&passes);
+        let _metrics = metrics::serve(&security, move |out| watched.write(out)).await?;
         // A pass can be abandoned at any point.
         return tokio::select! {
-            result = collector.repeat(every, out) => result,
+            result = collector.repeat(every, &passes, out) => result,
             _ = tokio::signal::ctrl_c() => Ok(()),
             _ = terminate.recv() => Ok(()),
         };

@@ -23,7 +23,7 @@ pub use partitioned::{
     Arbiter, LocalArbiter, LogEnd, LogOptions, PartitionedKv, PartitionedTransaction, Replica,
     ReplicaNetwork, ReplicaOptions, TcpPeers, View, log_end, recovered_view,
 };
-pub use server::MetaServer;
+pub use server::{MetaRole, MetaServer, MetaStatus};
 pub use store::{
     ChainTables, Collected, FileStorage, FixedChains, MetaStore, NoStorage, StoreOptions,
     SystemClock, WallClock,

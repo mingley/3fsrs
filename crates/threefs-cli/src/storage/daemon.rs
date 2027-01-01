@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_chunk::EngineConfig;
@@ -19,6 +19,7 @@ use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::{invalid, number};
+use crate::metrics;
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longer than any healthy disk takes, even for a sync under load.
@@ -301,18 +302,27 @@ async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
     let mut stop = Stop::new()?;
     let Options { managers, config } = options;
     let client = ManagerClient::new(config.node, config.cluster, managers)?;
-    let client = Arc::new(client.with_security(config.security.clone()));
+    let security = config.security.clone();
+    let client = Arc::new(client.with_security(security.clone()));
     let membership = Arc::new(ManagedMembership::new(client));
     let server = tokio::select! {
         server = StorageServer::start(config, membership, Arc::new(SteadyClock::default())) => server?,
         () = stop.requested() => return Ok(()),
     };
+    let status = Arc::new(Mutex::new(server.status()));
+    let watched = Arc::clone(&status);
+    let _metrics = metrics::serve(&security, move |out| {
+        metrics::storage(out, &watched.lock().unwrap());
+    })
+    .await?;
     let (client, peer) = server.addresses();
     writeln!(stdout, "listening {client} {peer}")?;
     stdout.flush()?;
     let mut known: Vec<String> = Vec::new();
     loop {
-        let current: Vec<_> = server.status().iter().map(describe).collect();
+        let latest = server.status();
+        let current: Vec<_> = latest.iter().map(describe).collect();
+        *status.lock().unwrap() = latest;
         for line in current.iter().filter(|line| !known.contains(line)) {
             let _ = writeln!(io::stderr(), "{line}");
         }

@@ -34,6 +34,7 @@ Run `threefs status` for per-crate progress and see the
 | [Small writes](docs/SMALL_WRITES.md) | Patches in place of whole chunks: format, forwarding, measurements and limits |
 | [Cold reads](docs/COLD_READ_EXPERIMENT.md) | The blocking pool against io_uring with registered buffers, cold and from the page cache |
 | [Certificates and permissions](docs/SECURITY.md) | Set up a secured cluster, who may call what, cost and limits |
+| [Monitoring](docs/MONITORING.md) | Prometheus metrics of every process, alert rules, their cost |
 | [File client](docs/FILE_CLIENT.md) | Guarantees, costs and limits of the native client |
 | [KVCache and BlobKV](docs/CACHE_CLIENTS.md) | Client formats, differences from upstream, reclamation safety and limits |
 | [Implementation plan](docs/PLAN.md) | Ordered milestones (Phase 0 through Phase 9) with concrete exit criteria |

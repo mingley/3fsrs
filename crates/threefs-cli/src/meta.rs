@@ -9,6 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use crate::auth::{security, server_security};
+use crate::metrics;
 use threefs_client::fs::StoredFiles;
 use threefs_client::{Cluster, ClusterConfig};
 use threefs_core::{
@@ -463,7 +464,12 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     }
     let serve = parse(args)?;
     runtime()?.block_on(async {
-        let server = start(serve).await?;
+        let server = Arc::new(start(serve).await?);
+        let watched = Arc::clone(&server);
+        let _metrics = metrics::serve(&crate::auth::security()?, move |out| {
+            metrics::metadata(out, &watched.status());
+        })
+        .await?;
         writeln!(out, "serving metadata on {}", server.local_addr())?;
         out.flush()?;
         // Committed changes are durable, so a signal can end this at any time.

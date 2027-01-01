@@ -44,7 +44,7 @@ pub struct Collected {
 }
 
 impl Collected {
-    fn add(&mut self, other: Self) {
+    pub(crate) fn add(&mut self, other: Self) {
         self.inodes += other.inodes;
         self.directories += other.directories;
         self.in_use += other.in_use;

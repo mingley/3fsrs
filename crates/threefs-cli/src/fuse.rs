@@ -104,6 +104,7 @@ directory is unmounted, or until it receives SIGINT or SIGTERM. Needs root.
                     Mount::new(fs, path, options)?
                 }
             };
+            let _metrics = crate::metrics::serve(&crate::auth::security()?, |_| {}).await?;
             writeln!(out, "mounted on {}", mount.path().display())?;
             out.flush()?;
             let stop_collecting = || collector.iter().for_each(|task| task.abort());

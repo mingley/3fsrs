@@ -50,6 +50,16 @@ enum Work {
     Blobs { table: String, rules: BlobRules },
 }
 
+impl Work {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Cache { .. } => "cache",
+            Self::Files { .. } => "files",
+            Self::Blobs { .. } => "blobs",
+        }
+    }
+}
+
 fn number<T: FromStr>(option: &str, value: &str) -> Result<T> {
     value
         .parse()

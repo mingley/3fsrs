@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,9 +11,12 @@ use threefs_ec::{
     Config, EcStore, EcWorker, Group, Plan, RemoteChains, Report, Schedule, Scheduled, routing,
 };
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
+use threefs_net::metrics::Kind;
 use threefs_storage::{ClientConfig, ManagedMembership, StorageClient};
 use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
+
+use crate::metrics::{self, Number, Passes};
 
 const BUDGET: Duration = Duration::from_secs(10);
 /// Before asking again for the first plan.
@@ -166,22 +170,65 @@ async fn connect(options: &Options, now: Duration) -> Result<Scheduled<Mapped, C
     Ok(Scheduled::new(plan, worker, schedule, now))
 }
 
+fn numbers(report: &Report) -> Vec<Number> {
+    let numbers = [
+        ("converted", report.converted, "Chunks turned into stripes."),
+        (
+            "converted_bytes",
+            report.converted_bytes,
+            "Bytes of the chunks turned into stripes.",
+        ),
+        (
+            "superseded",
+            report.superseded,
+            "Conversions that lost to an update at the same time.",
+        ),
+        (
+            "postponed",
+            report.postponed,
+            "Conversions put off because a chain is full.",
+        ),
+        ("repaired", report.repaired, "Lost fragments written again."),
+        (
+            "rewritten",
+            report.rewritten,
+            "Stripes written anew because of a damaged or misplaced fragment.",
+        ),
+        (
+            "removed",
+            report.removed,
+            "Fragments of dead stripes removed.",
+        ),
+        (
+            "unrecoverable",
+            report.unrecoverable,
+            "Times that a stripe was found with more losses than parity.",
+        ),
+        (
+            "skipped",
+            report.skipped,
+            "Times that a chain was skipped because it was unavailable.",
+        ),
+        (
+            "failed",
+            report.failed,
+            "Chunks that failed for other reasons.",
+        ),
+    ];
+    let number = |(name, value, help)| Number {
+        name,
+        kind: Kind::Counter,
+        help,
+        value,
+    };
+    numbers.into_iter().map(number).collect()
+}
+
 fn describe(pass: &str, report: &Report) -> String {
     let mut line = format!("{pass}:");
-    for (name, count) in [
-        ("converted", report.converted),
-        ("converted_bytes", report.converted_bytes),
-        ("superseded", report.superseded),
-        ("postponed", report.postponed),
-        ("repaired", report.repaired),
-        ("rewritten", report.rewritten),
-        ("removed", report.removed),
-        ("unrecoverable", report.unrecoverable),
-        ("skipped", report.skipped),
-        ("failed", report.failed),
-    ] {
-        if count > 0 {
-            line += &format!(" {name}={count}");
+    for Number { name, value, .. } in numbers(report) {
+        if value > 0 {
+            line += &format!(" {name}={value}");
         }
     }
     if let Some(error) = report.errors.first() {
@@ -213,15 +260,34 @@ async fn once(options: &Options, out: &mut impl Write) -> Result<()> {
 async fn work(options: &Options, out: &mut impl Write) -> Result<()> {
     let start = Instant::now();
     let mut worker = connect(options, start.elapsed()).await?;
+    let passes = Arc::new(Passes::new("threefs_ec"));
+    let stale = Arc::new(AtomicBool::new(false));
+    let watched = (Arc::clone(&passes), Arc::clone(&stale));
+    let _metrics = metrics::serve(&crate::auth::security()?, move |out| {
+        let (passes, stale) = &watched;
+        out.metric(
+            "threefs_ec_routing_stale",
+            Kind::Gauge,
+            "1 while the managers do not answer, so that the worker uses old routing or waits.",
+            u8::from(stale.load(Ordering::Relaxed)),
+        );
+        passes.write(out);
+    })
+    .await?;
     writeln!(out, "running")?;
     out.flush()?;
     let mut trouble = None;
     loop {
         let mut wait = Duration::ZERO;
+        let begin = Instant::now();
         let problem = match worker.run_due(start.elapsed()).await {
             Ok(ran) => {
+                let alone = ran.maintained.is_some() != ran.converted.is_some();
+                let took = alone.then(|| begin.elapsed());
                 for (pass, report) in [("maintain", ran.maintained), ("convert", ran.converted)] {
-                    let report = report.unwrap_or_default();
+                    let Some(report) = report else { continue };
+                    let clean = report.failed + report.skipped + report.unrecoverable == 0;
+                    passes.finished(pass, took, numbers(&report), clean);
                     if report != Report::default() {
                         writeln!(out, "{}", describe(pass, &report))?;
                     }
@@ -234,6 +300,7 @@ async fn work(options: &Options, out: &mut impl Write) -> Result<()> {
                 Some(error)
             }
         };
+        stale.store(problem.is_some(), Ordering::Relaxed);
         if problem != trouble {
             match &problem {
                 Some(error) => eprintln!("no current routing: {error}"),

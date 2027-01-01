@@ -27,9 +27,10 @@ Create makes the authority of one cluster in a new directory AUTHORITY. Whoever
 has its key.pem can enter the cluster in any role, so keep it off the servers.
 
 Issue writes a certificate and its key to DIR, valid for DAYS (default 365).
-ROLE is manager, storage, meta, worker, client or admin. ID is the number that
-the process has in its own command. For a client or admin it is any number, best
-a different one for each machine or person. Copy DIR to the machine over a safe
+ROLE is manager, storage, meta, worker, client, admin or monitor, which can only
+read metrics. ID is the number that the process has in its own command. For a
+client, admin or monitor it is any number, best a different one for each machine
+or person. Copy DIR to the machine over a safe
 channel, and keep its key.pem private.
 
 To renew, issue into the same DIR again and copy its files. Running processes

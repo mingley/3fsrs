@@ -15,6 +15,7 @@ mod kvcache;
 mod local;
 mod management;
 mod meta;
+mod metrics;
 mod storage;
 
 use std::env;
@@ -48,6 +49,12 @@ COMMANDS:
 OPTIONS:
     -h, --help       Print this help message
     -V, --version    Print version information
+
+ENVIRONMENT:
+    THREEFS_METRICS_ADDR=ADDR    Serve Prometheus metrics on http://ADDR/metrics
+        while this process runs. ADDR is numeric, with a port. With a
+        certificate, this is https, asks for that of an admin or monitor, and
+        can be beyond the loopback interface.
 ";
 
 fn all_subsystems() -> [SubsystemInfo; 10] {

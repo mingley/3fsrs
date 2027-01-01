@@ -44,6 +44,7 @@ the primary.
 | `worker` | Files, chunks, read times, workers, routing |
 | `client` | Files, chunks, its session, routing |
 | `admin` | Everything that changes the cluster, and all that a client or worker may |
+| `monitor` | Nothing. It only reads [metrics](MONITORING.md), as `admin` can too |
 
 "Routing" includes the manager list, group records and configuration. Every
 role can read the configuration, so never put a secret there.
