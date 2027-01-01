@@ -250,14 +250,33 @@ enum State {
     Young(Bytes),
 }
 
-async fn work(c: Arc<Cluster>, id: usize) -> Result<BTreeMap<usize, State>> {
+/// What the race has covered so far. How much that is in a given number of
+/// steps depends on the machine, so the clients go on until it is enough.
+#[derive(Debug, Default)]
+struct Covered {
+    expired: AtomicU64,
+    /// How often the version floor rose.
+    forgotten: AtomicU64,
+}
+
+impl Covered {
+    fn enough(&self) -> bool {
+        self.expired.load(Ordering::SeqCst) > 20 && self.forgotten.load(Ordering::SeqCst) > 10
+    }
+}
+
+async fn work(c: Arc<Cluster>, id: usize, covered: Arc<Covered>) -> Result<BTreeMap<usize, State>> {
     let (old, young) = (
         client(&c, 10 + id as u128, LONG_AGO)?,
         client(&c, 20 + id as u128, NOW)?,
     );
     let mut states = BTreeMap::new();
     let mut seed = id as u64 + 1;
-    for n in 0..400 {
+    // The upper limit only matters if something is broken.
+    for n in 0..4_000 {
+        if n >= 400 && covered.enough() {
+            break;
+        }
         seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
         let (i, step) = ((seed >> 40) as usize % 12 * 3 + id, seed >> 33 & 7);
         let known = states.entry(i).or_insert(State::Gone);
@@ -290,10 +309,10 @@ async fn work(c: Arc<Cluster>, id: usize) -> Result<BTreeMap<usize, State>> {
 async fn collectors_clients_and_forgetting_race_without_losing_a_blob() -> Result<()> {
     let c = start("gc-forget-race").await?;
     let over = Arc::new(AtomicBool::new(false));
-    let expired = Arc::new(AtomicU64::new(0));
+    let covered = Arc::new(Covered::default());
     let mut collectors = tokio::task::JoinSet::new();
     for id in 0..2 {
-        let (client, over, expired) = (client(&c, 30 + id, NOW)?, over.clone(), expired.clone());
+        let (client, over, covered) = (client(&c, 30 + id, NOW)?, over.clone(), covered.clone());
         collectors.spawn(async move {
             let clock: WallClock = Arc::new(|| NOW);
             let it = CacheCollector::new(client, Unread, vec![CHAIN], expire(), 8, clock)?;
@@ -304,27 +323,27 @@ async fn collectors_clients_and_forgetting_race_without_losing_a_blob() -> Resul
                     ..
                 } = it.run().await;
                 assert_eq!(failures.count, 0, "{failures}");
-                expired.fetch_add(n, Ordering::SeqCst);
+                covered.expired.fetch_add(n, Ordering::SeqCst);
             }
             Ok::<_, threefs_core::ThreeFsError>(())
         });
     }
-    let (servers, done) = (c.clone(), over.clone());
+    let (servers, done, progress) = (c.clone(), over.clone(), covered.clone());
     collectors.spawn(async move {
-        let (mut last, mut rises) = (0, 0);
+        let mut last = 0;
         while !done.load(Ordering::SeqCst) {
             forget(&servers).await?;
             let now = floor(&servers).await?;
             assert!(now >= last);
-            rises += u32::from(now > last);
+            let rose = u64::from(now > last);
+            progress.forgotten.fetch_add(rose, Ordering::SeqCst);
             last = now;
         }
-        assert!(rises > 10, "removals were forgotten only {rises} times");
         Ok(())
     });
     let mut clients = tokio::task::JoinSet::new();
     for id in 0..3 {
-        clients.spawn(work(c.clone(), id));
+        clients.spawn(work(c.clone(), id, covered.clone()));
     }
     let mut states = BTreeMap::new();
     while let Some(done) = clients.join_next().await {
@@ -334,7 +353,7 @@ async fn collectors_clients_and_forgetting_race_without_losing_a_blob() -> Resul
     while let Some(done) = collectors.join_next().await {
         done.unwrap()?;
     }
-    assert!(expired.load(Ordering::SeqCst) > 20, "{expired:?}");
+    assert!(covered.enough(), "{covered:?}");
     let young = states.values().filter(|s| matches!(s, State::Young(_)));
     let clock: WallClock = Arc::new(|| NOW);
     let it = CacheCollector::new(
