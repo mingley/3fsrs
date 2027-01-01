@@ -89,9 +89,11 @@ impl Core {
         Ok(reply)
     }
 
-    /// Without one, no request here waits for the network.
-    pub fn has_successor(&self) -> bool {
-        self.next.is_some()
+    /// How many members a write goes to after this one. Without any, no request
+    /// here waits for the network.
+    pub fn successors(&self) -> usize {
+        let members = self.route.serving().chain(self.route.syncing());
+        members.skip_while(|m| m.node != self.node).skip(1).count()
     }
 
     /// Serve one replication or read request addressed to this version. The

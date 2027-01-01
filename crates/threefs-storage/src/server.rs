@@ -25,7 +25,7 @@ use threefs_proto::services::{
     StoragePeerService, StorageService, SyncFinished, TruncateChunk, Unreachable, UpdateTag,
     VersionsRead, WriteChunk,
 };
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -33,9 +33,10 @@ use crate::ChainRoute;
 use crate::comeback::{Closed, Comeback, Job, too_early};
 use crate::epoch::{Epoch, not_admitted, unavailable};
 use crate::health::Health;
-use crate::links::Links;
+use crate::links::{BUSY, Links};
 use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::reach::{Neighbours, Reach};
+use crate::relays::Relays;
 use crate::repair::Step;
 use crate::room;
 use crate::target::Target;
@@ -43,15 +44,6 @@ use crate::wire::{Reply, Request};
 use crate::{
     Content, EntryState, Guard, ListQuery, MAX_LIST_ROWS, Mutation, ReadRange, RequestId, value,
 };
-
-/// A forwarded write holds a server slot while it waits for another server,
-/// which may in turn wait for this one on behalf of another chain. Limit them
-/// to a part of the slots that idle connections leave, and refuse the excess
-/// at once. The other peer requests never wait for the network, so they
-/// always find a slot.
-fn max_relays(limits: ServerLimits) -> usize {
-    (limits.slots.saturating_sub(limits.connections) / 2).max(1)
-}
 
 const RETRY: Duration = Duration::from_millis(5);
 /// Between two looks at damaged chunks, and at those that need another one.
@@ -222,7 +214,7 @@ struct Node<M> {
     active: RwLock<BTreeMap<ChainId, Arc<Epoch>>>,
     heartbeats: tokio::sync::Mutex<()>,
     wake: Notify,
-    relays: Semaphore,
+    relays: Relays,
     closing: AtomicBool,
     /// Client calls in progress hold it shared, shutdown exclusively.
     calls: tokio::sync::RwLock<()>,
@@ -1033,9 +1025,9 @@ impl<M: Membership> Node<M> {
         }
         let (chain, version) = Request::address(&packet)?;
         let epoch = self.epoch(chain, Some(version))?;
-        let _relay = if Request::is_forward(&packet) && epoch.core.has_successor() {
-            let relay = self.relays.try_acquire();
-            Some(relay.map_err(|_| not_admitted("too many forwarded writes"))?)
+        let _place = if Request::is_forward(&packet) {
+            let place = self.relays.enter(epoch.core.successors());
+            Some(place.ok_or_else(|| not_admitted(BUSY))?)
         } else {
             None
         };
@@ -1349,7 +1341,7 @@ impl<M: Membership> StorageServer<M> {
             active: RwLock::default(),
             heartbeats: tokio::sync::Mutex::default(),
             wake: Notify::new(),
-            relays: Semaphore::new(max_relays(config.peer_limits)),
+            relays: Relays::new(config.peer_limits),
             closing: AtomicBool::new(false),
             calls: tokio::sync::RwLock::default(),
             updates: Mutex::default(),
