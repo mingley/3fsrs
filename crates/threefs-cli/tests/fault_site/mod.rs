@@ -677,6 +677,17 @@ impl Site {
             let change = format!(r#"{{"EnableTarget":{}}}"#, self.targets[index].id);
             self.run(&["mgmtd", "send", &self.managers], &change);
         }
+        // A chain may have no other replica, and then its data cannot be used
+        // before.
+        self.bring_all_back();
+    }
+
+    /// What an operator does about targets that wait.
+    fn bring_all_back(&self) {
+        let servers = self.targets.iter().map(|target| target.server);
+        for server in 0..=servers.max().unwrap() {
+            self.bring_back(server);
+        }
     }
 
     /// End all faults and wait until every replica serves again.
@@ -696,12 +707,8 @@ impl Site {
             let problems = String::from_utf8_lossy(&check.stdout).into_owned();
             assert!(start.elapsed() < limit, "does not heal: {problems}");
             if asked.elapsed() > Duration::from_secs(10) {
-                // What an operator does about a target that waits.
                 self.note(&format!("still not healed: {problems:?}"));
-                let servers = self.targets.iter().map(|target| target.server);
-                for server in 0..=servers.max().unwrap() {
-                    self.bring_back(server);
-                }
+                self.bring_all_back();
                 asked = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(200));
