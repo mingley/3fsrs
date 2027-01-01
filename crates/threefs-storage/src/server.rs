@@ -126,6 +126,17 @@ pub struct ChunkCounters {
     pub forgotten: u64,
 }
 
+/// Bytes on the disk of a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub capacity: u64,
+    pub free: u64,
+    /// Taken by chunks. What is neither this nor free is lost at the end of
+    /// regions.
+    pub used: u64,
+    pub log: u64,
+}
+
 /// What a hosted target is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetStatus {
@@ -137,6 +148,13 @@ pub struct TargetStatus {
     /// It leads a chain that refuses writes because a member is full.
     pub full: bool,
     pub chunks: ChunkCounters,
+    /// What the engine uses, until the disk is released. The file system below
+    /// may have less left.
+    pub usage: Option<Usage>,
+    /// It failed and only an operator can bring it back.
+    pub waiting: bool,
+    /// How often it came back without a restart of the server.
+    pub returns: u64,
     /// Why it is not in service, or not completely.
     pub trouble: Option<ThreeFsError>,
 }
@@ -1616,7 +1634,11 @@ impl<M: Membership> StorageServer<M> {
                 let live = epoch.as_ref().filter(|_| blocked.is_none());
                 let target = host.target.lock().unwrap().clone();
                 let closed = host.comeback.closed();
-                let trouble = match host.failure() {
+                let failure = host.failure();
+                let waiting = failure
+                    .as_ref()
+                    .is_some_and(|(_, lasting)| host.comeback.is_stuck(*lasting));
+                let trouble = match failure {
                     Some((error, lasting)) => {
                         let outlook = host.comeback.outlook(lasting);
                         let message = format!("{}, {outlook}", error.message());
@@ -1624,6 +1646,15 @@ impl<M: Membership> StorageServer<M> {
                     }
                     None => blocked.or_else(|| host.trouble.lock().unwrap().clone()),
                 };
+                let usage = target.as_ref().map(|t| {
+                    let space = t.engine.space();
+                    Usage {
+                        capacity: space.capacity,
+                        free: space.free,
+                        used: space.used,
+                        log: t.engine.log_stats().bytes,
+                    }
+                });
                 let chunks = target.map(|t| {
                     let (forgotten, tombstones) = t.graves.counts();
                     ChunkCounters {
@@ -1643,6 +1674,9 @@ impl<M: Membership> StorageServer<M> {
                     full: live.is_some_and(|e| e.is_head() && e.coordinator.room.is_full()),
                     chunks,
                     trouble,
+                    usage,
+                    waiting,
+                    returns: host.comeback.total(),
                 }
             })
             .collect()

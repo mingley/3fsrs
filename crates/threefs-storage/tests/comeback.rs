@@ -70,12 +70,18 @@ async fn an_operator_brings_back_a_target_of_any_role() -> Result<()> {
         assert_eq!(c.serving().len(), 2, "not by itself");
         assert!(trouble(&c, lost).contains("bad disk, waits for an operator"));
         assert!(is_free(&c, lost), "its files are closed");
+        let status = server.status().remove(0);
+        assert!(status.waiting && status.usage.is_none());
+        let returns = status.returns;
 
         server.reopen_target(id(lost))?;
         assert!(trouble(&c, lost).contains("about to return"));
         c.settle().await;
         assert_eq!(c.serving().len(), 3);
         assert_eq!(trouble(&c, lost), "");
+        let status = server.status().remove(0);
+        assert!(!status.waiting && status.usage.is_some());
+        assert_eq!(status.returns, returns + 1);
         c.check("k", Some(texts[n])).await;
         let address = server.addresses().0;
         let stale = read(address, old, "k").await.unwrap_err();

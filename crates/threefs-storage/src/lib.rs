@@ -51,12 +51,12 @@ pub use membership::{
 pub use qos::UserQosFairQueue;
 pub use replica::Replica;
 pub use route::LocalRoute;
-pub use server::{ChunkCounters, StorageConfig, StorageServer, TargetPath, TargetStatus};
+pub use server::{ChunkCounters, StorageConfig, StorageServer, TargetPath, TargetStatus, Usage};
 pub use target::{DEFAULT_LAYOUT, format_target};
 pub use value::{
     Content, Guard, MAX_DESCRIPTOR, MAX_RECEIPTS, MAX_VALUE, Mutation, RequestId, Versioned,
 };
-pub use wire::MAX_KEY;
+pub use wire::{MAX_KEY, peer_method_name};
 
 use threefs_core::{ImplementationState, SubsystemInfo};
 

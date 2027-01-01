@@ -56,6 +56,36 @@ const PATCH: u16 = 118;
 /// Those that it passes on to its successor.
 const RELAY_PATCH: u16 = 119;
 
+/// What logs and metrics call the private replication methods.
+#[must_use]
+pub fn peer_method_name(method: u16) -> Option<&'static str> {
+    Some(match method {
+        RAISE => "raise",
+        FORGET => "forget",
+        INSPECT => "inspect",
+        STAGE => "stage",
+        COMMIT => "commit",
+        INSTALL => "install",
+        SCAN => "scan",
+        VERIFY => "verify",
+        READ => "read",
+        PUBLISH => "publish",
+        SCRUB => "scrub",
+        FORWARD => "forward",
+        INSPECT_WRITE => "inspect_write",
+        READ_BATCH => "read_batch",
+        LIST => "list",
+        ASSESS => "assess",
+        RESTORE => "restore",
+        PREPARE => "prepare",
+        CONFIRM => "confirm",
+        OUTLINE => "outline",
+        PATCH => "patch",
+        RELAY_PATCH => "relay_patch",
+        _ => return None,
+    })
+}
+
 // Schema, count, the largest possible rows, and an inclusive cursor.
 const MAX_MANIFEST: usize = 3 + MAX_PAGE as usize * (2 + MAX_KEY + 4 + 32) + 2 + MAX_KEY;
 const _: () = assert!(MAX_MANIFEST <= threefs_proto::MAX_PAYLOAD_LEN);

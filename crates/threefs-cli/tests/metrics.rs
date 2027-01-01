@@ -204,6 +204,8 @@ fn every_daemon_shows_what_it_does() {
             1.0,
         ),
         ("threefs_storage_target_serves_writes{target=\"1\"}", 1.0),
+        ("threefs_storage_target_used_bytes{target=\"1\"}", 100_000.0),
+        ("threefs_storage_target_capacity_bytes{target=\"1\"}", 1e9),
         (
             &format!("threefs_rpc_server_{calls}\"replace_chunk\"}}"),
             1.0,
@@ -215,7 +217,7 @@ fn every_daemon_shows_what_it_does() {
     }
     // Replication is visible as calls of one server that the other answers.
     let text = head.scrape();
-    let peers = ["101", "109", "115", "119"];
+    let peers = ["forward", "relay_patch", "prepare", "stage"];
     let forwards = |text: &str, side: &str| {
         let prefix = format!("threefs_rpc_{side}_{calls}");
         let named = |line: &&str| {

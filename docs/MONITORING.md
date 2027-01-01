@@ -56,7 +56,7 @@ with the process.
 | `threefs_rpc_client_` | all | The same for requests made to others, with the time to wait for a connection. This is where a slow peer shows. |
 | `threefs_manager_` | managers | Whether it leads, its term and its commit index |
 | `threefs_cluster_` | the leading manager | Nodes, targets and chains by state, refused disks, routing version |
-| `threefs_storage_target_` | storage | By `target`: chain version, what it serves, whether it is full, damage, repairs, scrubs, tombstones |
+| `threefs_storage_target_` | storage | By `target`: chain version, what it serves, whether it waits for an operator, how often it returned, room, log size, damage, repairs, scrubs, tombstones |
 | `threefs_meta_` | metadata | Role, and what the background cleanup removed |
 | `threefs_ec_`, `threefs_gc_` | workers | By `pass`: results, time of the last complete one, and what it converted, repaired, evicted or removed |
 | `process_`, `threefs_build_info` | all | CPU, memory, open files (Linux only), start time, version |
@@ -73,7 +73,10 @@ Some are easy to misread:
 - **Durations** include failed requests. Routing requests of the managers wait
   for a change on purpose. Buckets double from 1 µs to 16.8 s, so a quantile can
   be off by up to a factor of two.
-- **Storage numbers** are up to half a second old.
+- **Room** is what the engine was formatted with. If the file system below is
+  smaller or shared, watch that as well. `full` takes both into account.
+- **Storage numbers** are up to half a second old. Room and log size are missing
+  while the target is closed.
 
 ## Cost
 
@@ -103,9 +106,6 @@ cargo test --release -p threefs-net --lib cost_of_one_call -- --ignored --nocapt
 
 ## Not covered
 
-- Free space on a storage target. Watch its file system until then.
-- Names of the private replication methods between storage servers, which show
-  as numbers from 98 to 119.
 - How far a replica that catches up, or a metadata backup, is behind. A chain
   stays `degraded` or `single_copy` until its replica has caught up.
 - Hit rates of caches, and the time of disk operations by themselves.

@@ -90,9 +90,17 @@ struct State {
     disabled: bool,
     /// Returns by itself so far.
     returns: u32,
+    /// Returns of any kind, for metrics.
+    total: u64,
     /// When it left, and when it came back before that.
     left: Option<u64>,
     back: Option<u64>,
+}
+
+impl State {
+    fn is_stuck(&self, lasting: bool) -> bool {
+        !self.disabled && !self.asked && (lasting || self.returns >= MAX_RETURNS)
+    }
 }
 
 pub(crate) enum Job {
@@ -189,6 +197,15 @@ impl Comeback {
         Ok(false)
     }
 
+    /// Whether a failed target stays out until an operator helps.
+    pub fn is_stuck(&self, lasting: bool) -> bool {
+        self.state.lock().unwrap().is_stuck(lasting)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.state.lock().unwrap().total
+    }
+
     /// What to expect, for an operator.
     pub fn outlook(&self, lasting: bool) -> &'static str {
         let state = self.state.lock().unwrap();
@@ -196,7 +213,7 @@ impl Comeback {
             "returns once it is enabled"
         } else if state.asked {
             "about to return"
-        } else if lasting || state.returns >= MAX_RETURNS {
+        } else if state.is_stuck(lasting) {
             "waits for an operator"
         } else {
             "returns by itself"
@@ -210,6 +227,7 @@ impl Comeback {
             true => 0,
             false => state.returns + 1,
         };
+        state.total += 1;
         state.disabled = false;
         state.closed = None;
         state.left = None;

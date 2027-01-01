@@ -11,12 +11,20 @@ use threefs_meta::{MetaRole, MetaStatus};
 use threefs_mgmtd::{Chain, RoutingInfo, Status};
 use threefs_net::Security;
 use threefs_net::metrics::{Exposition, Kind, MetricsServer};
+use threefs_proto::ServiceId;
 use threefs_proto::services::method_name;
-use threefs_storage::TargetStatus;
+use threefs_storage::{TargetStatus, peer_method_name};
 
 use Kind::{Counter, Gauge};
 
 const ADDRESS: &str = "THREEFS_METRICS_ADDR";
+
+fn name(service: ServiceId, method: u16) -> Option<&'static str> {
+    method_name(service, method).or_else(|| match service {
+        ServiceId::Storage => peer_method_name(method),
+        _ => None,
+    })
+}
 
 /// Serve metrics if the environment asks for it, until the result is dropped.
 /// `collect` adds what this kind of process knows about itself.
@@ -35,7 +43,7 @@ pub async fn serve(
     let addr: SocketAddr = addr
         .parse()
         .map_err(|_| wrong("expected a numeric address with a port"))?;
-    let server = MetricsServer::bind(addr, security, method_name, collect)
+    let server = MetricsServer::bind(addr, security, name, collect)
         .await
         .map_err(|error| ThreeFsError::new(error.code(), wrong(error.message()).message()))?;
     eprintln!("metrics on {}", server.local_addr());
@@ -179,7 +187,7 @@ pub fn storage(out: &mut Exposition, targets: &[TargetStatus]) {
         }
     }
     #[rustfmt::skip]
-    let numbers: [(&str, Kind, &str, Read); 11] = [
+    let numbers: [(&str, Kind, &str, Read); 17] = [
         (
             "serves_reads",
             Gauge,
@@ -204,6 +212,36 @@ pub fn storage(out: &mut Exposition, targets: &[TargetStatus]) {
             "1 if something keeps the target from serving completely. Standard error says what.",
             |t| Some(t.trouble.is_some().into()),
         ),
+        (
+            "waits_for_operator",
+            Gauge,
+            "1 if the target failed and will not return by itself.",
+            |t| Some(t.waiting.into()),
+        ),
+        (
+            "returns_total",
+            Counter,
+            "How often the target came back without a restart of its server.",
+            |t| Some(t.returns),
+        ),
+        (
+            "capacity_bytes",
+            Gauge,
+            "Room for chunks as formatted. The file system may have less.",
+            |t| t.usage.map(|u| u.capacity),
+        ),
+        (
+            "free_bytes",
+            Gauge,
+            "Room for more chunks as formatted.",
+            |t| t.usage.map(|u| u.free),
+        ),
+        ("used_bytes", Gauge, "Bytes taken by chunks.", |t| {
+            t.usage.map(|u| u.used)
+        }),
+        ("log_bytes", Gauge, "Size of the metadata log.", |t| {
+            t.usage.map(|u| u.log)
+        }),
         (
             "damaged_chunks_total",
             Counter,

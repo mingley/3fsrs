@@ -50,6 +50,17 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "The chain of target {{ $labels.target }} refuses new data"
+      - alert: ThreefsTargetSpaceLow
+        expr: threefs_storage_target_free_bytes / threefs_storage_target_capacity_bytes < 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Target {{ $labels.target }} has less than 10% left"
+      - alert: ThreefsTargetWaits
+        expr: threefs_storage_target_waits_for_operator == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "Target {{ $labels.target }} on {{ $labels.instance }} failed and will not return by itself"
       - alert: ThreefsTargetTrouble
         expr: threefs_storage_target_trouble == 1
         for: 10m
