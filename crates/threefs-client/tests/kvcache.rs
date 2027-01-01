@@ -161,6 +161,29 @@ fn a_write_cut_at_any_step_is_invisible_and_collected_after_the_grace_period() {
 }
 
 #[test]
+fn a_large_write_without_room_for_all_parts_leaves_none() {
+    run(async {
+        let store = Flaky::default();
+        let (_, clock) = manual_clock();
+        let client = client(&store, 1, &clock);
+        // Two parts arrive, the others fail. Then storage works again.
+        let (full, room) = (store.clone(), store.clone());
+        store.before(false, 2, move || {
+            full.0.cut.store(1, Ordering::Relaxed);
+            full.before(true, 0, move || room.0.cut.store(0, Ordering::Relaxed));
+        });
+        let key = BlobKey::root("large");
+        let write = WriteBlob::new(key.clone(), pattern(4 * MIB, 1));
+        let refused = client.write(std::slice::from_ref(&write)).await.remove(0);
+        assert_eq!(refused.unwrap_err().code(), StatusCode::TimedOut);
+        assert_eq!(store.0.cut.load(Ordering::Relaxed), 0);
+        assert_eq!(store.live(), 0);
+        assert!(matches!(put(&client, write).await, Written::Stored(_)));
+        assert!(get(&client, &key, 0).await.is_some());
+    });
+}
+
+#[test]
 fn a_large_write_that_outlives_its_parts_is_refused() {
     run(async {
         let store = Flaky::default();

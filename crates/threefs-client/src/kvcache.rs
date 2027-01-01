@@ -514,14 +514,19 @@ impl<S: ChunkStore> KvCacheClient<S> {
                 let id = self.table.part(&key.key, meta.stamp, chain, index);
                 tasks.push(Box::pin(self.store.put(at, id, part, Expect::Absent)));
             }
-            for outcome in join_all(self.config.concurrency, tasks).await {
-                // Collection finds the parts of an abandoned write by age.
-                if outcome? == Decision::Conflict {
-                    return Err(ThreeFsError::new(
-                        StatusCode::AlreadyExists,
-                        "stamp reused, check the client ID and clock",
-                    ));
-                }
+            let outcomes = join_all(self.config.concurrency, tasks).await;
+            if outcomes.contains(&Ok(Decision::Conflict)) {
+                // Some of these parts may belong to another blob.
+                return Err(ThreeFsError::new(
+                    StatusCode::AlreadyExists,
+                    "stamp reused, check the client ID and clock",
+                ));
+            }
+            if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+                // No head was sent, so nothing can name these parts. On a full
+                // disk they would keep others out until they are collected.
+                self.discard_parts(chain, &key.key, &meta).await;
+                return Err(error);
             }
         }
         for _ in 0..ATTEMPTS {
