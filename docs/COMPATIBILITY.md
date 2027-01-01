@@ -1,7 +1,7 @@
 # Compatibility between builds
 
 Servers, managers and clients of neighbouring builds work together, in both
-directions. That starts with the first build that has protocol numbers. Earlier
+directions. That starts with 824d693, the first build with today's greeting. Earlier
 ones cannot talk to it at all, see [Operations](OPERATIONS.md#upgrade).
 
 - [What operators can rely on](#what-operators-can-rely-on)
@@ -138,4 +138,5 @@ runs today's code, so it does not show bugs of the old one. Extend
 | Chains of three in all 8 mixes of numbers 1 and 2, with single and concurrent writes | All copies equal. Patches went exactly where both neighbours know them |
 | Three managers and three storage servers, upgraded one at a time and then taken back, one server of three killed each time, while a client of each number wrote and checked its data | No lost write, all copies equal |
 | A low number with certificates, in both protections | Same permissions |
-| Two real programs of different releases | Not yet, as this is the first build with numbers |
+| Two real programs, 824d693 and c4ca0dc, upgraded and taken back one process at a time under load | No failed call, no wrong data. Both have number 2, see [Operations](OPERATIONS.md#what-was-tried) |
+| Two real programs with different numbers | Not yet |

@@ -469,12 +469,15 @@ or release notes yet, so look in the commits for changes of stored formats. Such
 change can keep you from going back.
 
 Upgrade one host at a time in this order. Before each step `threefs mgmtd check $M`
-must say `healthy`.
+must say `healthy`. Wait five seconds after a restart before you ask, because the
+managers need a moment to notice it, and until then the answer is still `healthy`.
 
 1. Take an export, and keep the old program.
 2. **All managers**, the leader last:
    `sudo install threefs /usr/local/bin/ && sudo systemctl restart threefs-manager`.
-3. **Storage servers**: the same with `threefs-storage`, and wait for `check`.
+3. **Storage servers**: the same with `threefs-storage`, and wait for `check`. This
+   took under two seconds without writes, but up to a minute and a half or more while clients wrote.
+   See [What is missing](#what-is-missing).
 4. **Metadata servers**: backups first, then the primary. Wait for `meta show` to
    list all of them in between.
 5. Workers, then mounts. Restarting a mount fails for programs that use it.
@@ -483,15 +486,27 @@ must say `healthy`.
 with the old program. But they start with the new one after a crash. Managers
 therefore go first everywhere.
 
-**Builds from before f0d9351** cannot talk to later ones. They only report
-`TCP peer disconnected`. For this one step, and if an error says that a version is not
-supported: unmount everywhere, stop
+**Builds from before 824d693** cannot talk to later ones, in either direction. That
+includes f0d9351 and the builds after it, although they have protocol numbers too:
+the greeting of servers changed in 824d693. Commands of the other build then hang
+without a message, or report `TCP peer disconnected`. For this one step, and if an
+error says that a version is not supported: unmount everywhere, stop
 workers, metadata servers, storage servers and managers in this order, install, and
 start them in reverse.
 
-To go back, do the same steps with the old program. Take an export first, because an
-older manager may not be able to read what a newer one wrote. Going back was not tried
-here.
+**To go back**, do the same steps in the same order with the old program. Take an
+export first, because an older manager may not be able to read what a newer one
+wrote. This worked from c4ca0dc to 824d693. Both have the same protocol number and
+the same stored formats, so it says nothing about builds that differ in these. Going
+back to a build from before 824d693 needs the full stop above, and was not tried.
+
+To see what an upgrade does to programs, run a load on a mount meanwhile. It changes
+files, checks every byte, and reports failed and slow calls:
+
+```sh
+cargo run --release -p threefs-deploy --example steady_load -- /mnt/3fs/load 3
+touch /mnt/3fs/load/stop        # from another shell, to end it
+```
 
 ## Erasure coding
 
@@ -561,8 +576,12 @@ run cli fs read cluster:$M /greeting
 ## What is missing
 
 - Snapshots of files, and a backup of metadata and data of the same moment.
-- An upgrade between two released versions that was tried in practice. See
-  [Compatibility](COMPATIBILITY.md#what-was-tried) for what was.
+- An upgrade between two real builds with different protocol numbers or stored
+  formats. See [Compatibility](COMPATIBILITY.md#what-was-tried) for what was tried.
+- Quick recovery under load. A storage server that returns has to compare its chunks
+  with its neighbour's. A write to one of them in the meantime makes that start over,
+  so it took from 2 to over 90 seconds with about 250 file calls per second. With
+  more writes it may not end until they pause. The chain has one copy less meanwhile.
 - Starting a storage server while a disk hangs as it is opened. A missing or broken one
   does not matter.
 - Rebalancing after growth, and removing chains that were in use.
@@ -597,3 +616,4 @@ and writes over 0.5 seconds.
 | The commands under Containers, without certificates | A cluster that stores and returns a file in 13 seconds, after the build |
 | Metrics of all services except mounts, read by Prometheus with the example configuration | All five answered |
 | A fourth replica before one is removed, without certificates | Data intact |
+| Upgrade from 824d693 to c4ca0dc in the order above and back again, with a client of each build running `steady_load` | 56,038 calls, none failed, no wrong data, the slowest 0.52 seconds. All files were the same with any one storage server stopped. Storage servers took up to 54 seconds each to catch up |
