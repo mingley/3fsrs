@@ -100,8 +100,12 @@ impl std::io::Write for Sum {
 /// Tells apart two tables with the same version, which exist if somebody
 /// formats the managers again. Never zero, which means that it is unknown.
 pub(crate) fn checksum(routing: &RoutingInfo) -> u32 {
+    checksum_json(routing)
+}
+
+pub(crate) fn checksum_json(value: &impl serde::Serialize) -> u32 {
     let mut sum = std::io::BufWriter::with_capacity(16 << 10, Sum(0));
-    serde_json::to_writer(&mut sum, routing).expect("a routing table has a JSON form");
+    serde_json::to_writer(&mut sum, value).expect("a table has a JSON form");
     let sum = sum.into_inner().map_err(|e| e.into_error());
     sum.expect("summing does not fail").0.max(1)
 }

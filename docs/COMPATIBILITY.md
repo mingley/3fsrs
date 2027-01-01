@@ -101,7 +101,12 @@ number anyway to prevent that, and then the lengths serve no purpose.
    `protocol::STORED`. For managers, [`log.jsonl`](../crates/threefs-mgmtd/tests/log.jsonl)
    has an example of every command and a test compares what they lead to, as
    two builds must come to the same result. A new field needs a default that is
-   left out when written. Changing what an old command does needs a new command.
+   left out when written. Changing what an old command does needs a new command,
+   also if it only fills in a new field of the managers' state. Before the first
+   release this was not kept once: `EnableTarget` also records `enabled` since
+   0380e4e, so stop all managers from before it, then start the new build. One that
+   replays an old `EnableTarget` can still differ from one that has it in a snapshot,
+   until that target is disabled and enabled again.
 8. **Private storage methods** (96 to 119) relay bodies unread, so these never change.
    Add a method with a new number and set `needs` for it in `Request::packet`.
 9. **Permissions never depend on a number.** The table of roles and methods is the

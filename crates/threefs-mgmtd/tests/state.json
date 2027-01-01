@@ -1,50 +1,50 @@
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-VERSION_MISMATCH
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
-ok
+ok 57bbf31b
+ok c3175627
+ok 1d850b0c
+ok e9bb19ed
+ok 23c2c482
+ok 823d262c
+ok cadad955
+ok 6d3f65e7
+ok 5b50f6c6
+ok 0ce74b9e
+ok 8412c963
+ok 25da4d58
+VERSION_MISMATCH 25da4d58
+ok e8ab755c
+ok c213c1d9
+ok f128eb3b
+ok 47ba44b3
+ok d004d466
+ok da1c8af1
+ok 2bac4d08
+ok 5af4b542
+ok 95dfffb0
+ok 95dfffb0
+ok 53389753
+ok 31411059
+ok 9ea5dbf8
+ok c4ab7ffd
+ok 1b7f75db
+ok 084ab864
+ok cbbc49c0
+ok 185cace7
+ok 3ae4657b
+ok ab42235f
+ok 6c322d9a
+ok 0c33cc28
+ok 0c33cc28
+ok 3b1db5aa
+ok 5e3fdd5d
+ok ec325696
+ok e751bbed
+ok bace6505
+ok 8eace73c
+ok b866ff05
+ok db35551b
+ok d30d05f7
+ok 714454a2
+ok 5411876f
+ok 0762562a
+ok 2d59696f
 {"routing":{"version":4294967340,"nodes":{"1":{"online":true,"addr":"h1:1","peer_addr":"p1:1","incarnation":4294967304},"2":{"online":false,"addr":"h2:1","incarnation":4294967305},"3":{"online":true,"addr":"h3:1","incarnation":4294967306},"4":{"online":false,"addr":"h4:1","incarnation":4294967307},"6":{"online":false,"incarnation":0,"disabled":true},"7":{"online":true,"addr":"h7:1","incarnation":4294967331},"8":{"online":true,"addr":"h8:1","incarnation":4294967333},"9":{"online":true,"addr":"h9:1","incarnation":4294967335},"10":{"online":false,"addr":"h10:1","incarnation":4294967301}},"targets":{"11":{"node":1,"chain":1,"public":"Serving","local":"Online","disk":"disk 11"},"12":{"node":1,"chain":2,"public":"Serving","local":"Online","disk":"disk 12"},"21":{"node":2,"chain":1,"public":"Offline","local":"Offline","disk":"disk 21"},"22":{"node":2,"chain":2,"public":"Offline","local":"Offline","disk":"disk 22"},"31":{"node":3,"chain":1,"public":"Serving","local":"Online","disk":"disk 31"},"32":{"node":3,"chain":2,"public":"Serving","local":"Online","disk":"disk 32"},"41":{"node":4,"chain":null,"public":"Offline","local":"Offline","disk":"disk 41"},"71":{"node":7,"chain":4,"public":"Serving","local":"Online","disk":"disk 71"},"72":{"node":8,"chain":5,"public":"Serving","local":"Online","disk":"disk 72"},"73":{"node":9,"chain":6,"public":"Serving","local":"Online","disk":"disk 73"},"91":{"node":9,"chain":9,"public":"LastSrv","local":"Offline","disk":"disk 91","fault":"Missing"},"92":{"node":10,"chain":9,"public":"Offline","local":"Offline","disk":"disk 92"}},"chains":{"1":{"version":4,"targets":[31,11,21],"preferred":[31,11,21]},"2":{"version":2,"targets":[12,32,22],"preferred":[12,22,32]},"4":{"version":1,"targets":[71],"preferred":[71]},"5":{"version":1,"targets":[72],"preferred":[72]},"6":{"version":1,"targets":[73],"preferred":[73]},"9":{"version":1000005,"targets":[91,92],"preferred":[91,92]}},"tables":{"1":{"version":2,"chains":[2,1],"previous":{"1":[1,2]}},"2":{"version":1,"chains":[4,5,6]}},"mappings":{"2":{"cr":1,"cr_version":2,"ec":2,"ec_version":1,"cr_group_size":2,"encoding":{"k":2,"m":1,"word_size":8,"codec":"Vandermonde"}}},"retired":{"3":2}},"cluster":{"configs":{"storage":{"1":{"content":"a = 1","description":"first"}}},"universal":{"c":{"team":"x"}},"adopted":{"11":[1,3],"12":[2,1],"21":[1,3],"22":[2,1],"41":[3,1]},"groups":{"1":{"epoch":1,"primary":2,"members":{"2":"m2:1","3":"m3:1"}}}}}

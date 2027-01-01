@@ -3,7 +3,8 @@
 //! state, so neither the JSON of a command nor its effect may change.
 //!
 //! `tests/log.jsonl` holds commands as the first release wrote them, and
-//! `tests/state.json` what they lead to. To cover a new command, add it to the
+//! `tests/state.json` what they lead to: the outcome of each with a checksum of
+//! the state after it, then the last state. To cover a new command, add it to the
 //! end of the log and run this test with THREEFS_RECORD_LOG=1. Apart from that
 //! addition, the recorded files must not change.
 
@@ -11,6 +12,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::*;
+use crate::changes::checksum_json;
 use crate::consensus::{Member, Writes};
 
 struct Nowhere;
@@ -93,13 +95,17 @@ fn recorded_commands_keep_their_form_and_their_effect() {
         let operation: Operation = strict(line.as_bytes()).unwrap();
         assert_eq!(serde_json::to_string(&operation).unwrap(), line);
         let number = kind(&operation);
-        match inner.apply(operation) {
+        let outcome = match inner.apply(operation) {
             Ok(_) => {
                 kinds.insert(number);
-                results.push_str("ok\n");
+                "ok".to_owned()
             }
-            Err(error) => results.push_str(&format!("{}\n", error.code())),
-        }
+            Err(error) => error.code().to_string(),
+        };
+        // Later commands can hide a difference, such as in a target that is
+        // removed in the end.
+        let sum = checksum_json(&(&*inner.routing, &*inner.cluster));
+        results.push_str(&format!("{outcome} {sum:08x}\n"));
     }
     let state = encode_state(&inner.routing, &inner.cluster).unwrap();
     decode_state(&state).unwrap();
