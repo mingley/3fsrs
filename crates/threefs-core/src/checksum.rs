@@ -134,6 +134,11 @@ mod accelerated {
     }
 
     #[inline(never)]
+    pub fn fold64(bytes: &[u8]) -> u64 {
+        crc_fast::checksum(CrcAlgorithm::Crc64Nvme, bytes)
+    }
+
+    #[inline(never)]
     pub fn fold_extend(previous: u32, bytes: &[u8]) -> u32 {
         // The register holds the complement of a finalized checksum.
         let mut digest =
@@ -152,6 +157,59 @@ mod accelerated {
             None
         }
     }
+}
+
+// The reflected polynomial of CRC-64/NVME, for the same table method as above.
+static TABLE64: [[u64; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut remainder = byte as u64;
+        let mut n = 0;
+        while n < 8 {
+            let mut bits = 8;
+            while bits > 0 {
+                let feedback = if remainder & 1 != 0 {
+                    0x9a6c_9329_ac4b_c9b5
+                } else {
+                    0
+                };
+                remainder = (remainder >> 1) ^ feedback;
+                bits -= 1;
+            }
+            table[n][byte] = remainder;
+            n += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// CRC-64/NVME of a byte slice. It tells contents apart where 32 bits are too
+/// few, as long as nobody makes them collide on purpose.
+#[must_use]
+pub fn crc64(bytes: &[u8]) -> u64 {
+    #[cfg(all(
+        feature = "accelerated-crc",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if accelerated::can_fold() {
+        return accelerated::fold64(bytes);
+    }
+    portable64(bytes)
+}
+
+fn portable64(bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut crc = !0;
+    for word in words {
+        let mixed = (crc ^ u64::from_le_bytes(*word)).to_le_bytes();
+        crc = (0..8).fold(0, |sum, n| sum ^ TABLE64[7 - n][usize::from(mixed[n])]);
+    }
+    for byte in rest {
+        crc = (crc >> 8) ^ TABLE64[0][usize::from(crc as u8 ^ byte)];
+    }
+    !crc
 }
 
 fn portable(previous: u32, bytes: &[u8]) -> u32 {
@@ -374,6 +432,19 @@ mod tests {
             let n = 1_u64 << k;
             let almost = crc32c_combine(first, 0, n - 1);
             assert_eq!(crc32c_combine(first, 0, n), crc32c_combine(almost, 0, 1));
+        }
+    }
+
+    #[test]
+    fn crc64_agrees_with_its_definition_on_every_path() {
+        assert_eq!(crc64(b""), 0);
+        assert_eq!(portable64(b"123456789"), 0xae8b_1486_0a79_9888);
+        let bytes: Vec<u8> = (0..5000_u32).map(|n| (n * n / 7) as u8).collect();
+        for len in (0..300).chain([1023, 4096, 4999]) {
+            for offset in [0, 1] {
+                let bytes = &bytes[offset..offset + len];
+                assert_eq!(crc64(bytes), portable64(bytes), "{len}+{offset}");
+            }
         }
     }
 }

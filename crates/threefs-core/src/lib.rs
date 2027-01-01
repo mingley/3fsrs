@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 
 mod checksum;
-pub use checksum::{Checksum, Crc32c, crc32c, crc32c_combine, crc32c_extend};
+pub use checksum::{Checksum, Crc32c, crc32c, crc32c_combine, crc32c_extend, crc64};
 
 /// Pinned upstream `deepseek-ai/3FS` branch used as the architectural reference.
 pub const UPSTREAM_BRANCH: &str = "vnext";

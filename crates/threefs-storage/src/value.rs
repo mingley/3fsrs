@@ -15,6 +15,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use threefs_core::{
     ChannelId, ChannelSeqNum, ChunkVer, ClientId, FeatureFlags, Result, StatusCode, ThreeFsError,
+    crc64,
 };
 
 use crate::cache::INLINE_BYTES;
@@ -146,12 +147,35 @@ impl Versioned {
     }
 }
 
+fn digest_data(hash: &mut Sha256, data: &[u8], whole: bool) {
+    if whole {
+        hash.update(data);
+    } else {
+        hash.update((data.len() as u64).to_be_bytes());
+        hash.update(crc64(data).to_be_bytes());
+    }
+}
+
 impl Mutation {
     // Tags and fixed-width arguments distinguish operations even when they
     // happen to produce identical bytes. Transport flags do not change intent.
     // An unguarded mutation hashes exactly as it did before guards existed.
     // Guard tags are distinct from all operation tags, which come first there.
+    //
+    // This finds clients that reuse a number for something else by mistake. One
+    // that does it on purpose only fools itself. So of data, a fast checksum and
+    // the length are enough. Hashing 512 KiB took a sixth of a replicated write.
     fn digest(&self, guard: Guard) -> [u8; 32] {
+        self.hash(guard, false)
+    }
+
+    /// Whether a receipt is for this very request. Builds of protocol 1 and the
+    /// first of protocol 2 hashed all data.
+    fn matches(&self, guard: Guard, receipt: &[u8]) -> bool {
+        receipt == self.digest(guard) || receipt == self.hash(guard, true)
+    }
+
+    fn hash(&self, guard: Guard, whole: bool) -> [u8; 32] {
         let mut hash = Sha256::new();
         match guard {
             Guard::Any => {}
@@ -163,9 +187,9 @@ impl Mutation {
         }
         match self {
             Self::Write { offset, data } => {
-                hash.update([1]);
+                hash.update([if whole { 1 } else { 10 }]);
                 hash.update(offset.to_be_bytes());
-                hash.update(data);
+                digest_data(&mut hash, data, whole);
             }
             Self::Truncate(len) => {
                 hash.update([2]);
@@ -181,8 +205,8 @@ impl Mutation {
                 hash.update(len.to_be_bytes());
             }
             Self::Put(data) => {
-                hash.update([5]);
-                hash.update(data);
+                hash.update([if whole { 5 } else { 11 }]);
+                digest_data(&mut hash, data, whole);
             }
             Self::Seal(descriptor) => {
                 hash.update([6]);
@@ -579,7 +603,7 @@ fn plan(
             match rows.binary_search_by_key(&request.key(), |r| receipt(r).0.key()) {
                 Ok(index) => {
                     let (prior, version, expected) = receipt(&rows[index]);
-                    if request.sequence == prior.sequence && expected == op.digest(guard) {
+                    if request.sequence == prior.sequence && op.matches(guard, expected) {
                         return Ok(Outcome::Duplicate(version));
                     }
                     if request.sequence <= prior.sequence {
@@ -1428,5 +1452,41 @@ mod tests {
         }
         assert!(patches > 30, "{patches}");
         Ok(())
+    }
+
+    #[test]
+    fn a_request_is_recognized_by_its_contents_and_by_older_receipts() {
+        let data = |text: &'static str| Bytes::from_static(text.as_bytes());
+        let write = |offset, text| Mutation::Write {
+            offset,
+            data: data(text),
+        };
+        let all = [
+            write(0, "a"),
+            write(1, "a"),
+            write(0, "b"),
+            write(0, "ab"),
+            write(0, ""),
+            Mutation::Put(data("a")),
+            Mutation::Put(data("b")),
+            Mutation::Seal(data("a")),
+            Mutation::Remove,
+        ];
+        let guards = [Guard::Any, Guard::Absent, Guard::Version(ChunkVer(1))];
+        let requests: Vec<_> = all
+            .iter()
+            .flat_map(|op| guards.map(|guard| (op, guard)))
+            .collect();
+        for (n, (op, guard)) in requests.iter().enumerate() {
+            for (m, (other, theirs)) in requests.iter().enumerate() {
+                for whole in [false, true] {
+                    let receipt = other.hash(*theirs, whole);
+                    assert_eq!(op.matches(*guard, &receipt), n == m, "{op:?} {other:?}");
+                }
+            }
+        }
+        // What those builds stored.
+        let old = Sha256::digest(b"\x01\0\0\0\0a");
+        assert!(write(0, "a").matches(Guard::Any, &old));
     }
 }

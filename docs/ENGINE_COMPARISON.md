@@ -261,6 +261,29 @@ All three replicas share one disk and four processors here. On separate hosts,
 waiting makes up more of a write, so sending ahead should help more. That was not
 measured.
 
+### A checksum instead of a hash over the data
+
+Each write leaves a receipt with a digest of the request, to find a client that
+uses a request number twice for different things. That was SHA-256 over all data, a
+sixth of the processor time of a 512 KiB write. Now data counts with its length
+and CRC-64. That is enough against mistakes, and nobody gains from deceiving
+their own receipts. Older receipts are still recognized.
+
+Writes per second with `chain_load`, medians of seven alternating one-second runs,
+ranges in parentheses. In memory, syncs are free, so that shows the cost of
+everything but the disk.
+
+| Where | Value | Callers | Before | Now | Ratio |
+|---|---|---:|---:|---:|---:|
+| memory | 64 KiB | 16 | 7,118 (6,752–7,382) | 7,557 (7,498–7,627) | 1.06 |
+| memory | 512 KiB | 1 | 671 (613–685) | 858 (851–883) | 1.28 |
+| memory | 512 KiB | 16 | 1,804 (1,725–1,867) | 2,060 (2,012–2,154) | 1.14 |
+| disk | 64 KiB | 16 | 4,145 (4,007–4,324) | 4,315 (4,246–4,736) | 1.04 |
+| disk | 512 KiB | 1 | 403 (370–411) | 468 (446–526) | 1.16 |
+| disk | 512 KiB | 16 | 1,079 (1,034–1,102) | 1,132 (1,080–1,168) | 1.05 |
+
+The disk ranges with 16 callers overlap.
+
 ## Reproduce
 
 ```sh
