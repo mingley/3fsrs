@@ -311,6 +311,13 @@ async fn a_question_to_one_replica_goes_nowhere_else() -> Result<()> {
     }
     drop(setup.servers.remove(1));
     let gone = route.serving().nth(1).expect("three members");
+    // Its open connections end a moment after the drop.
+    let end = tokio::time::Instant::now() + BUDGET;
+    while setup.client.ask(gone, &request, BUDGET).await.is_ok() {
+        assert!(tokio::time::Instant::now() < end, "still answers");
+        tokio::task::yield_now().await;
+    }
+    setup.fail([]);
     let refused = setup.client.ask(gone, &request, BUDGET).await;
     assert_eq!(code(refused), Some(Unavailable));
     assert!(setup.seen().is_empty());
