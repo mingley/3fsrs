@@ -783,6 +783,8 @@ async fn random(seed: u64) -> Result<()> {
         }
     }
     c.expire().await;
+    // From here on nothing may fail, even if a disk is slow.
+    PEER_TIMEOUT.store(10_000, Ordering::SeqCst);
     for node in 1..=3 {
         c.start_with(forgetting(&c, node)).await?;
     }

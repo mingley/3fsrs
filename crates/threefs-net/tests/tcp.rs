@@ -36,18 +36,19 @@ async fn raw_peer() -> Result<(TcpTransport, TcpStream)> {
 }
 
 const HELLO: [u8; 8] = *b"3FHI\x01\x01\x00\x00";
+const ANSWER: [u8; 8] = *b"3FOK\x01\x01\x00\x00";
 
 /// Exchange greetings by hand.
-async fn greet(mut socket: TcpStream) -> Result<TcpStream> {
-    socket.write_all(&HELLO).await?;
+async fn greet(mut socket: TcpStream, own: [u8; 8], other: [u8; 8]) -> Result<TcpStream> {
+    socket.write_all(&own).await?;
     let mut hello = [0; 8];
     socket.read_exact(&mut hello).await?;
-    assert_eq!(&hello[..4], &HELLO[..4]);
+    assert_eq!(&hello[..4], &other[..4]);
     Ok(socket)
 }
 
 async fn accept_raw(listener: &TcpListener) -> Result<TcpStream> {
-    greet(listener.accept().await?.0).await
+    greet(listener.accept().await?.0, ANSWER, HELLO).await
 }
 
 async fn read_packet(socket: &mut TcpStream) -> Result<MessagePacket> {
@@ -243,7 +244,12 @@ async fn server_handles_fragmented_and_coalesced_frames() -> Result<()> {
         Ok(msg.response(msg.payload.clone()))
     })
     .await?;
-    let mut socket = greet(TcpStream::connect(server.local_addr()).await?).await?;
+    let mut socket = greet(
+        TcpStream::connect(server.local_addr()).await?,
+        HELLO,
+        ANSWER,
+    )
+    .await?;
     let a = request(vec![1; 256 * 1024]);
     let mut b = request("other");
     b.header.request_id += 1;
@@ -342,7 +348,12 @@ async fn blocked_responses_keep_the_server_receiving_and_are_not_cut_off() -> Re
         }
     })
     .await?;
-    let mut socket = greet(TcpStream::connect(server.local_addr()).await?).await?;
+    let mut socket = greet(
+        TcpStream::connect(server.local_addr()).await?,
+        HELLO,
+        ANSWER,
+    )
+    .await?;
     // Two maximum responses exceed the socket buffers while nobody reads.
     for _ in 0..2 {
         socket.write_all(&request("large").encode()?).await?;
@@ -526,7 +537,12 @@ async fn messages_that_the_peer_cannot_understand_are_not_sent() -> Result<()> {
 #[tokio::test]
 async fn a_server_checks_the_needed_protocol_itself() -> Result<()> {
     let server = TcpServer::bind(loopback(), |_| async { panic!("must not be called") }).await?;
-    let mut socket = greet(TcpStream::connect(server.local_addr()).await?).await?;
+    let mut socket = greet(
+        TcpStream::connect(server.local_addr()).await?,
+        HELLO,
+        ANSWER,
+    )
+    .await?;
     let mut new = request("");
     new.header.needs = 2;
     socket.write_all(&new.encode()?).await?;
@@ -545,7 +561,7 @@ async fn strangers_and_unsupported_builds_are_told_so() -> Result<()> {
     timeout(TEST_TIMEOUT, socket.read_to_end(&mut all))
         .await
         .unwrap()?;
-    assert_eq!(&all[..4], b"3FHI");
+    assert_eq!(&all[..4], b"3FOK");
     assert_eq!(all.len(), 8);
     // A build without numbers starts with a frame.
     let mut socket = TcpStream::connect(server.local_addr()).await?;
@@ -559,7 +575,7 @@ async fn strangers_and_unsupported_builds_are_told_so() -> Result<()> {
     let connect = TcpTransport::connect(CLIENT, PEER, listener.local_addr()?);
     let later = async {
         let mut socket = listener.accept().await?.0;
-        socket.write_all(b"3FHI\xff\xfe\0\0").await?;
+        socket.write_all(b"3FOK\xff\xfe\0\0").await?;
         Ok::<_, ThreeFsError>(socket)
     };
     let (refused, _socket) = tokio::join!(connect, later);

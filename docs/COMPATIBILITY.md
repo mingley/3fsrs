@@ -42,7 +42,8 @@ number added and the oldest one that is still supported.
 ([`hello.rs`](../crates/threefs-net/src/hello.rs)). Both then use the lower of
 the two numbers. This costs a round trip for each new connection, and nothing for
 each call. With certificates the exchange is inside TLS, so nobody in between can
-change it, also if plain frames follow.
+change it, also if plain frames follow. The server's greeting differs from the
+client's, so that two clients which the system connected to each other notice.
 
 **Messages.** The first byte of a body is the protocol number whose format it has. A
 sender uses the lowest one that can express the message. A message that does not
