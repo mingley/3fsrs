@@ -31,6 +31,10 @@ each, a file of 6 GiB filled them up without a failed write: 7,767 chunks became
 stripes and 4,521 became copies. After the file was removed and the worker had run,
 new chunks were striped again.
 
+**When a replicated chain is full**, the worker cannot cancel a stripe that was left
+unfinished, because that rewrites its key. The fragments of such stripes stay until
+something on the chain is removed, which works on full disks too.
+
 ## Stripes
 
 A key stays on its replicated chain for good. Its value is either data or, once

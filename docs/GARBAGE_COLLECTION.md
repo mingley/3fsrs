@@ -236,6 +236,15 @@ limit.
 - Storage servers that forget removals during a pass. In one test another client
   removes, replaces and recreates blobs between their listing and their removal.
   In another, two collectors, three clients and constant forgetting race.
+- Full disks: `full_disks_give_all_their_space_back` in
+  [reclaim.rs](../crates/threefs-cli/tests/reclaim.rs), run with `--ignored`. Files
+  and cached blobs fill six storage servers in separate processes until writes are
+  refused, while the erasure coding worker and the collectors run. Then
+  everything is removed, three times over. All data read back exactly, each round
+  had room for as much as the first (1.0 GiB), and every replica had all its space
+  back 80 to 86 s after the removals. Storage remembers removals for a minute there.
+  An audit with its own reading of the key formats finds any chunk without an
+  owner, any stripe that lacks a fragment and any difference between replicas.
 - Striped blobs on durable chains. The fragments go once their keys are evicted.
 
 Eleven deliberate defects, such as asking only one replica, ignoring a restart or

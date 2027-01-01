@@ -12,10 +12,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use threefs_chunk::EngineConfig;
 use threefs_client::fs::RemoteMeta;
 use threefs_client::{Cluster, ClusterConfig, FsClient, FsConfig, NetworkStore};
-use threefs_core::{ChainId, Gid, Result, Uid, UserInfo};
-use threefs_storage::ManagedMembership;
+use threefs_core::{ChainId, Gid, Result, TargetId, Uid, UserInfo};
+use threefs_storage::{ManagedMembership, format_target};
 
 const LIMIT: Duration = Duration::from_secs(60);
 pub const SERVERS: usize = 6;
@@ -24,6 +25,17 @@ pub const FRAGMENTS: u32 = 11;
 
 pub type Store = Arc<NetworkStore<ManagedMembership>>;
 pub type Files = FsClient<RemoteMeta, Store>;
+
+/// What the storage targets are like.
+#[derive(Debug, Clone, Copy)]
+pub struct Targets {
+    /// The largest chunk of the replicated ones, with its header.
+    pub slot: u32,
+    /// Size of each, about.
+    pub bytes: u64,
+    /// How long removals are remembered.
+    pub forget_minutes: u32,
+}
 
 pub struct Site {
     program: PathBuf,
@@ -52,6 +64,23 @@ fn free_addresses<const N: usize>() -> [String; N] {
 impl Site {
     /// `root` must not exist. It is removed in the end.
     pub fn new(program: &Path, root: PathBuf, chunk: u32) -> Self {
+        // A short header comes on top.
+        let slot = (chunk + 512).next_multiple_of(4096);
+        let targets = Targets {
+            slot,
+            bytes: 4 << 30,
+            forget_minutes: 60,
+        };
+        Self::with_targets(program, root, chunk, targets)
+    }
+
+    /// Files have chunks of `chunk` bytes.
+    pub fn with_targets(program: &Path, root: PathBuf, chunk: u32, targets: Targets) -> Self {
+        let Targets {
+            slot,
+            bytes,
+            forget_minutes,
+        } = targets;
         fs::create_dir(&root).unwrap();
         let [managers, metadata] = free_addresses();
         let mut site = Self {
@@ -68,30 +97,26 @@ impl Site {
         // Started last, but it has its place already.
         site.servers.push(None);
         site.commands.push(Vec::new());
-        // A short header comes on top.
-        let max = |bytes: u32| ((bytes + 512).next_multiple_of(4096) / 1024).to_string();
         for server in 0..SERVERS {
             // Copy c of chain n is on server n + c.
             let mut targets = Vec::new();
             for copy in 0..3 {
                 let chain = (server + SERVERS - copy) % SERVERS + 1;
-                targets.push((copy * 10 + chain, max(chunk)));
+                targets.push((copy * 10 + chain, slot));
             }
-            targets.push((100 + server, max(chunk / 4)));
+            targets.push((100 + server, (slot / 4 + 512).next_multiple_of(4096)));
             let mut run = vec!["storage".to_owned(), "run".to_owned(), managers.clone()];
             run.extend(["77".to_owned(), (server + 1).to_string()]);
             for (target, max) in targets {
                 let dir = site.dir(&format!("target{target}"));
-                let id = target.to_string();
-                let size = ["--max-chunk-kib", &max, "--gib", "4"];
-                site.eventually(
-                    &[&["storage", "format", &dir, "77", &id], &size[..]].concat(),
-                    b"",
-                );
-                run.push(format!("{id}={dir}"));
+                let id = TargetId(target as u64);
+                let layout = EngineConfig::with_capacity(max, bytes).unwrap();
+                format_target(Path::new(&dir), 77, id, layout).unwrap();
+                run.push(format!("{target}={dir}"));
             }
             let [client, peer] = free_addresses();
             run.extend(["--client".to_owned(), client, "--peer".to_owned(), peer]);
+            run.extend(["--forget-minutes".to_owned(), forget_minutes.to_string()]);
             site.serve(&run.iter().map(String::as_str).collect::<Vec<_>>());
         }
         for chain in 1..=SERVERS {
