@@ -89,9 +89,9 @@ impl<S: RouteSource> AccessTimes for ReplicaTimes<S> {
     }
 }
 
-/// Merged over all replicas.
+/// The last use of a blob, merged over all replicas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Access {
+pub struct Access {
     /// The blob was not used after this time. Never earlier than the truth.
     pub last: u64,
     /// Reads that some replica remembers.
@@ -100,8 +100,11 @@ pub(crate) struct Access {
     pub observed: bool,
 }
 
-/// Any replica may have served the latest read.
-pub(crate) async fn merge(
+/// When each of `blobs` was last used, in the same order. They all have to be
+/// on `chain`, and be no more than one listing returns
+/// ([`threefs_storage::MAX_LIST_ROWS`]). Any replica may have served the latest
+/// read, so this fails if one of them does not answer.
+pub async fn last_uses(
     times: &impl AccessTimes,
     chain: ChainId,
     blobs: &[Listed],

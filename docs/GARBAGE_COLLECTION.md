@@ -8,6 +8,10 @@
 | `FileCollector` | File chunks whose inode no longer exists |
 | `BlobCollector` | Dead BlobKV chunks and old deletion markers, by calling the [client's maintenance](CACHE_CLIENTS.md) |
 
+`CacheCollector::measure` reports the same statistics of a table as an eviction
+pass, but removes nothing, not even abandoned parts. `last_uses` gives the last
+use of listed blobs, merged over all replicas.
+
 `GcWorker` runs any number of them side by side, pauses between passes and keeps
 the latest report of each. Deleted files, directories and expired sessions are
 not its business. The [metadata service](METADATA.md) collects those itself.

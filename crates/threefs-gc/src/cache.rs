@@ -17,7 +17,7 @@ use threefs_client::kvcache::Listed;
 use threefs_client::{ChunkStore, KvCacheClient, WallClock};
 use threefs_core::{ChainId, ChunkId, Result};
 
-use crate::access::{Access, AccessTimes, merge};
+use crate::access::{Access, AccessTimes, last_uses};
 use crate::stats::{Cut, Hottest, TableStats};
 use crate::{Failures, PAGE, Task, check_chains, invalid, join_all};
 
@@ -79,6 +79,8 @@ struct Pass {
 /// Which blobs a pass over the chains removes.
 #[derive(Clone, Copy)]
 enum Mode<'a> {
+    /// None at all.
+    Measure,
     Expire,
     Shrink(&'a Mutex<Cut>),
 }
@@ -146,6 +148,16 @@ impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
         report
     }
 
+    /// How the table is used, without removing anything, not even abandoned
+    /// parts. Of the rules, only `recency` and `hottest` matter. Chains that
+    /// failed are missing from the statistics, in whole or in part.
+    pub async fn measure(&self) -> (TableStats, Failures) {
+        let mut report = CacheReport::default();
+        let now = (self.clock)();
+        let stats = self.sweep(Mode::Measure, now, &mut report).await;
+        (stats, report.failures)
+    }
+
     async fn sweep(&self, mode: Mode<'_>, now: u64, report: &mut CacheReport) -> TableStats {
         let pass = Mutex::new(Pass {
             stats: TableStats::default(),
@@ -190,7 +202,7 @@ impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
             }
             let uses = match self.rules.recency {
                 _ if page.items.is_empty() => Vec::new(),
-                Recency::Read => merge(&self.times, chain, &page.items).await?,
+                Recency::Read => last_uses(&self.times, chain, &page.items).await?,
                 Recency::Created => page
                     .items
                     .iter()
@@ -211,6 +223,7 @@ impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
                 match fate {
                     Ok(Fate::Removed) => {
                         match mode {
+                            Mode::Measure => unreachable!("measuring removes nothing"),
                             Mode::Expire => done.expired += 1,
                             Mode::Shrink(_) => done.evicted += 1,
                         }
@@ -231,6 +244,7 @@ impl<S: ChunkStore, A: AccessTimes> CacheCollector<S, A> {
     async fn settle(&self, blob: &Listed, used: Access, mode: Mode<'_>, now: u64) -> Result<Fate> {
         let idle = now.saturating_sub(used.last);
         let goes = match mode {
+            Mode::Measure => false,
             Mode::Expire => {
                 exceeds(
                     now.saturating_sub(blob.meta.created_micros()),

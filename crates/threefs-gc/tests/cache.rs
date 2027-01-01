@@ -11,9 +11,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use support::{Flaky, Rng, chains, immediately, manual_clock, pattern, run};
 use threefs_client::kvcache::{BlobKey, Listed, WriteBlob, Written};
-use threefs_client::{KvCacheClient, KvCacheConfig, Placement, Spread, WallClock};
+use threefs_client::{
+    ChunkStore, Decision, KvCacheClient, KvCacheConfig, Placement, Spread, WallClock,
+};
 use threefs_core::{ChainId, ClientId, NodeId, Result, StatusCode, ThreeFsError};
-use threefs_gc::{AccessTimes, CacheCollector, CacheReport, CacheRules, NotTracked, Read, Recency};
+use threefs_gc::{
+    AccessTimes, CacheCollector, CacheReport, CacheRules, NotTracked, Read, Recency, last_uses,
+};
+use threefs_storage::ReadRange;
 
 const SECOND: u64 = 1_000_000;
 const CHAINS: std::ops::RangeInclusive<u32> = 1..=5;
@@ -182,6 +187,84 @@ fn a_read_on_any_replica_keeps_a_blob() {
         assert_eq!(it.collect(idle(100)).await.expired, 0);
         it.advance(1);
         assert_eq!(it.collect(idle(100)).await.expired, 3);
+        assert_eq!(it.store.live(), 0);
+    });
+}
+
+#[test]
+fn measuring_removes_nothing() {
+    run(async {
+        let it = Setup::new();
+        for i in 0..12 {
+            put(&it.client, i, 100).await;
+        }
+        // Two blobs with parts of their own, one of them without its head.
+        put(&it.client, 12, 5_000_000).await;
+        put(&it.client, 13, 5_000_000).await;
+        let chain = ChainId(1);
+        let mut orphaned = false;
+        for chain in chains(CHAINS) {
+            for blob in it.client.list(chain, None, 100).await.unwrap().items {
+                if blob.key.key == name(13) {
+                    let head = ReadRange {
+                        id: blob.head().clone(),
+                        offset: 0,
+                        len: 1,
+                    };
+                    let found = it.store.read(chain, vec![head]).await.unwrap().remove(0);
+                    let version = found.unwrap().version;
+                    let removed = it.store.remove(chain, blob.head().clone(), version).await;
+                    assert!(matches!(removed, Ok(Decision::Applied(_))));
+                    orphaned = true;
+                }
+            }
+        }
+        assert!(orphaned);
+        let now = it.advance(1_000);
+        it.times.read(REPLICAS[1], &name(3), now);
+        it.times.read(REPLICAS[2], &name(3), now - SECOND);
+        let live = it.store.live();
+        // Every one of these rules would empty the table.
+        let rules = CacheRules {
+            max_age: Some(Duration::from_secs(1)),
+            max_idle: Some(Duration::from_secs(1)),
+            max_bytes: Some(0),
+            hottest: 1,
+            ..CacheRules::default()
+        };
+        let collector = |times| {
+            let (client, clock) = (it.client.clone(), it.clock.clone());
+            CacheCollector::new(client, times, chains(CHAINS), rules, 4, clock).unwrap()
+        };
+        let (stats, failures) = collector(it.times.clone()).measure().await;
+        assert_eq!(failures.count, 0, "{failures}");
+        assert_eq!((stats.blobs, stats.bytes), (13, 1_200 + 5_000_000));
+        assert_eq!((stats.newest, stats.reuse.count()), (Some(now), 1));
+        assert_eq!(
+            (&stats.hottest[0].root, stats.hottest[0].reads),
+            (&name(3), 2)
+        );
+        assert_eq!(it.store.live(), live);
+
+        let page = it.client.list(chain, None, 100).await.unwrap().items;
+        let uses = last_uses(&it.times, chain, &page).await.unwrap();
+        for (blob, used) in page.iter().zip(&uses) {
+            let read = blob.key.key == name(3);
+            assert_eq!(
+                (used.reads, used.observed),
+                (if read { 2 } else { 0 }, read)
+            );
+        }
+        it.times.edit(REPLICAS[0], |replica| replica.down = true);
+        assert!(last_uses(&it.times, chain, &page).await.is_err());
+        let (_, failures) = collector(it.times.clone()).measure().await;
+        assert!(failures.count > 0);
+        it.times.edit(REPLICAS[0], |replica| replica.down = false);
+
+        // The same rules do remove all that, including the abandoned parts.
+        let report = it.collect(rules).await;
+        assert_eq!((report.expired, report.failures.count), (13, 0));
+        assert!(report.parts > 0);
         assert_eq!(it.store.live(), 0);
     });
 }
