@@ -236,6 +236,24 @@ const PREPARE: Duration = Duration::from_secs(3);
 /// Chains that are asked for their free space at the same time.
 const SPACES: usize = 32;
 
+tokio::task_local! {
+    /// When the running operation gives up. Each of its steps repeats by
+    /// itself, and together they may not take longer.
+    static END: Instant;
+}
+
+/// Run an operation with a common end for all its steps.
+async fn bounded<T>(limit: Duration, operation: impl Future<Output = T>) -> T {
+    END.scope(Instant::now() + time_left(limit), operation)
+        .await
+}
+
+/// How long a step may repeat, at most `limit`.
+pub(crate) fn time_left(limit: Duration) -> Duration {
+    END.try_with(|end| end.saturating_duration_since(Instant::now()))
+        .map_or(limit, |left| left.min(limit))
+}
+
 /// A pause that grows, up to a point in time.
 struct Patience {
     end: Instant,
@@ -245,7 +263,7 @@ struct Patience {
 impl Patience {
     fn new(limit: Duration) -> Self {
         Self {
-            end: Instant::now() + limit,
+            end: Instant::now() + time_left(limit),
             pause: Duration::from_millis(1),
         }
     }
@@ -570,13 +588,16 @@ impl<B: Coordinators> Group<B> {
     }
 
     async fn page(&self, chain: ChainId, query: &ListQuery) -> Result<ListPage> {
-        let mut rotation = self.rotation(chain)?;
-        loop {
-            match self.backend.list(chain, rotation.turn, query).await {
-                Err(error) if Self::is_transient(&error) => rotation.advance(error).await?,
-                result => return result,
+        bounded(self.retry_for, async {
+            let mut rotation = self.rotation(chain)?;
+            loop {
+                match self.backend.list(chain, rotation.turn, query).await {
+                    Err(error) if Self::is_transient(&error) => rotation.advance(error).await?,
+                    result => return result,
+                }
             }
-        }
+        })
+        .await
     }
 
     fn rotation(&self, chain: ChainId) -> Result<Rotation> {
@@ -706,31 +727,7 @@ impl<B: Coordinators> Chains for Group<B> {
 
 impl<B: Coordinators> ChunkStore for ChainStore<B> {
     async fn read(&self, chain: ChainId, ranges: Vec<ReadRange>) -> Result<Vec<Option<Versioned>>> {
-        let found = self.group().read(chain, &ranges).await?;
-        let mut values = Vec::with_capacity(found.len());
-        let mut striped: Vec<Task<'_, _>> = Vec::new();
-        for (index, found) in found.into_iter().enumerate() {
-            let version = found.version;
-            values.push(match found.content {
-                Content::Absent => None,
-                Content::Data(data) => Some(Versioned { version, data }),
-                Content::Sealed(_) => {
-                    let range = &ranges[index];
-                    striped.push(Box::pin(async move {
-                        let ReadRange { id, offset, len } = range;
-                        let value = self.values.read_range(chain, id, *offset, *len).await;
-                        (index, value)
-                    }));
-                    None
-                }
-            });
-        }
-        for (index, value) in join_all(STRIPES, striped).await {
-            let value = value?;
-            let version = value.version;
-            values[index] = value.data.map(|data| Versioned { version, data });
-        }
-        Ok(values)
+        bounded(self.group().retry_for, self.fetch(chain, ranges)).await
     }
 
     async fn put(
@@ -740,13 +737,14 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
         data: Bytes,
         expect: Expect,
     ) -> Result<Decision> {
-        self.guarded(chain, id, expect, Mutation::Put(data)).await
+        let put = self.guarded(chain, id, expect, Mutation::Put(data));
+        bounded(self.group().retry_for, put).await
     }
 
     async fn remove(&self, chain: ChainId, id: ChunkId, version: ChunkVer) -> Result<Decision> {
         let expect = Expect::Version(version);
-        let op = Mutation::Remove;
-        self.guarded(chain, id, expect, op).await
+        let remove = self.guarded(chain, id, expect, Mutation::Remove);
+        bounded(self.group().retry_for, remove).await
     }
 
     // Only the IDs matter here, not whether the values are intact.
@@ -780,6 +778,38 @@ impl<B: Coordinators> ChunkStore for ChainStore<B> {
 }
 
 impl<B: Coordinators> ChainStore<B> {
+    async fn fetch(
+        &self,
+        chain: ChainId,
+        ranges: Vec<ReadRange>,
+    ) -> Result<Vec<Option<Versioned>>> {
+        let found = self.group().read(chain, &ranges).await?;
+        let mut values = Vec::with_capacity(found.len());
+        let mut striped: Vec<Task<'_, _>> = Vec::new();
+        for (index, found) in found.into_iter().enumerate() {
+            let version = found.version;
+            values.push(match found.content {
+                Content::Absent => None,
+                Content::Data(data) => Some(Versioned { version, data }),
+                Content::Sealed(_) => {
+                    let range = &ranges[index];
+                    striped.push(Box::pin(async move {
+                        let ReadRange { id, offset, len } = range;
+                        let value = self.values.read_range(chain, id, *offset, *len).await;
+                        (index, value)
+                    }));
+                    None
+                }
+            });
+        }
+        for (index, value) in join_all(STRIPES, striped).await {
+            let value = value?;
+            let version = value.version;
+            values[index] = value.data.map(|data| Versioned { version, data });
+        }
+        Ok(values)
+    }
+
     async fn rows(
         &self,
         chain: ChainId,
@@ -812,23 +842,29 @@ impl<B: Coordinators> ChainStore<B> {
 
 impl<B: Coordinators> FileStore for ChainStore<B> {
     async fn write(&self, chain: ChainId, id: ChunkId, offset: u32, data: Bytes) -> Result<()> {
-        self.edit(chain, &id, Mutation::Write { offset, data })
-            .await
+        let write = self.edit(chain, &id, Mutation::Write { offset, data });
+        bounded(self.group().retry_for, write).await
     }
 
     async fn write_full(&self, chain: ChainId, id: ChunkId, data: Bytes) -> Result<()> {
-        if self.stripe(chain, &id, &data).await? {
-            return Ok(());
-        }
-        self.write(chain, id, 0, data).await
+        bounded(self.group().retry_for, async {
+            if self.stripe(chain, &id, &data).await? {
+                return Ok(());
+            }
+            let write = Mutation::Write { offset: 0, data };
+            self.edit(chain, &id, write).await
+        })
+        .await
     }
 
     async fn resize(&self, chain: ChainId, id: ChunkId, len: u32) -> Result<()> {
-        self.edit(chain, &id, Mutation::Resize(len)).await
+        let resize = self.edit(chain, &id, Mutation::Resize(len));
+        bounded(self.group().retry_for, resize).await
     }
 
     async fn discard(&self, chain: ChainId, id: ChunkId) -> Result<()> {
-        match self.edit(chain, &id, Mutation::Remove).await {
+        let remove = self.edit(chain, &id, Mutation::Remove);
+        match bounded(self.group().retry_for, remove).await {
             Err(error) if error.code() == StatusCode::NotFound => Ok(()),
             result => result,
         }

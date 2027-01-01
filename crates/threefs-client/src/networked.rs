@@ -17,7 +17,7 @@ use threefs_storage::{
 };
 
 use crate::codec::{corrupt, invalid};
-use crate::replicated::{ChainStore, Coordinators, Failed};
+use crate::replicated::{ChainStore, Coordinators, Failed, time_left};
 
 /// A [`ChainStore`] over the storage servers of a cluster.
 pub type NetworkStore<R> = ChainStore<Servers<R>>;
@@ -31,7 +31,8 @@ pub struct Servers<R> {
 }
 
 impl<R: RouteSource> ChainStore<Servers<R>> {
-    /// Every operation follows failovers for about `retry_for`.
+    /// Every operation on a chunk follows failovers for about `retry_for`, and
+    /// so does every page of a listing.
     pub fn new(client: Arc<StorageClient<R>>, retry_for: Duration) -> Self {
         let servers = Servers {
             client,
@@ -96,7 +97,11 @@ impl<R: RouteSource> Coordinators for Servers<R> {
                 })
                 .collect(),
         };
-        let values = self.client.call(request, self.budget).await?.values;
+        let values = self
+            .client
+            .call(request, time_left(self.budget))
+            .await?
+            .values;
         if values.len() != ranges.len() {
             return Err(corrupt("wrong number of values in a reply"));
         }
@@ -121,7 +126,7 @@ impl<R: RouteSource> Coordinators for Servers<R> {
             reverse: query.reverse,
             peek: query.peek,
         };
-        let page = self.client.call(request, self.budget).await?;
+        let page = self.client.call(request, time_left(self.budget)).await?;
         // A caller that follows the cursor has to reach the end.
         let ahead = |from: Option<&ChunkId>, to: &ChunkId| {
             from.is_none_or(|from| if query.reverse { to < from } else { to > from })
@@ -197,7 +202,7 @@ impl<R: RouteSource> Coordinators for Servers<R> {
             guard: ChunkGuard::Version(version),
             change,
         };
-        let result = self.client.call(request, self.budget).await;
+        let result = self.client.call(request, time_left(self.budget)).await;
         result.map(|reply| reply.version).map_err(|error| Failed {
             // The storage client promises this.
             harmless: error.code() != StatusCode::TimedOut,
@@ -211,5 +216,76 @@ fn at(chain: ChainId) -> threefs_proto::services::ChainEpoch {
     threefs_proto::services::ChainEpoch {
         chain,
         version: threefs_core::ChainVersion(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    use threefs_core::{ChainVersion, NodeId, PublicTargetState, RoutingInfoVersion, TargetId};
+    use threefs_storage::{ChainRoute, ClientConfig, Member, Snapshot};
+
+    use super::*;
+    use crate::ChunkStore;
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    /// A server that takes requests without an answer, and later no routing.
+    struct Failing {
+        server: TcpListener,
+        silent_until: Instant,
+    }
+
+    impl RouteSource for Failing {
+        async fn snapshot(&self) -> Result<Arc<Snapshot>> {
+            if Instant::now() > self.silent_until {
+                return Err(ThreeFsError::new(StatusCode::Unavailable, "no manager"));
+            }
+            let address = self.server.local_addr()?;
+            let member = Member {
+                target: TargetId(1),
+                node: NodeId(1),
+                state: PublicTargetState::Serving,
+                disabled: false,
+                enabled: RoutingInfoVersion(0),
+                client: address,
+                peer: address,
+            };
+            let route = ChainRoute {
+                version: ChainVersion(1),
+                members: vec![member],
+            };
+            Ok(Arc::new(Snapshot {
+                cluster: 1,
+                version: RoutingInfoVersion(1),
+                chains: BTreeMap::from([(ChainId(1), route)]),
+            }))
+        }
+    }
+
+    /// Each attempt with a lost reply starts another call, and the last one
+    /// must not have the whole time again.
+    #[tokio::test]
+    async fn an_update_keeps_its_time_limit() {
+        let start = Instant::now();
+        let source = Arc::new(Failing {
+            server: TcpListener::bind("127.0.0.1:0").unwrap(),
+            silent_until: start + LIMIT * 3 / 4,
+        });
+        let config = ClientConfig {
+            attempt: Duration::from_millis(100),
+            ..ClientConfig::default()
+        };
+        let client = Arc::new(StorageClient::new(source, config).unwrap());
+        let store = NetworkStore::new(client, LIMIT);
+        let id = ChunkId::new(b"key");
+        let removed = store.remove(ChainId(1), id, ChunkVer(7)).await;
+        assert!(removed.is_err());
+        let took = start.elapsed();
+        assert!(took > LIMIT * 3 / 4, "{took:?}");
+        assert!(took < LIMIT * 3 / 2, "{took:?}");
     }
 }
