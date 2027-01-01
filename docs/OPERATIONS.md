@@ -146,7 +146,7 @@ storage servers run, put their targets on chains:
 threefs mgmtd show $M | threefs-deploy chains > commands
 cat commands
 while read -r line; do echo "$line" | threefs mgmtd send $M || break; done < commands
-threefs mgmtd check $M      # prints nothing when all is well
+threefs mgmtd check $M      # healthy: 4 chains serve
 ```
 
 `threefs-deploy` changes nothing itself. It keeps the replicas of a chain on
@@ -203,8 +203,9 @@ journalctl -u 'threefs-*' -p warning --since today
 journalctl -u threefs-storage -n 20
 ```
 
-`check` prints nothing when all is well, and always exits with 0, so look at its
-output. It does not know about managers and metadata servers. A missing line in
+`check` prints `healthy` and exits with 0 when all is well. It exits with 1 if a node,
+disk or chain does not work, and with 2 if it could not find out, so scripts can wait
+for it. Spare targets are listed but are no problem. It does not know about managers and metadata servers. A missing line in
 `meta show` is a server that does not take part. Storage servers log damaged
 chunks, which they restore from another replica by themselves.
 
@@ -276,7 +277,7 @@ the example, disk 1 of node 2 held target 201.
    sudo systemctl restart threefs-storage
    ```
 
-4. Fill the chain again, and wait until `check` prints nothing:
+4. Fill the chain again, and wait until `check` says `healthy`:
 
    ```sh
    threefs mgmtd show $M | threefs-deploy refill > commands
@@ -351,7 +352,7 @@ hosts, but the number of its chains never shrinks.
 
 To only restart a host for maintenance, stop `threefs-storage` first. It hands
 over within a second or so, where a crash would stall writes for ten. Afterwards,
-wait until `check` prints nothing before you go on to the next host.
+wait until `check` says `healthy` before you go on to the next host.
 
 ## Back up and restore
 
@@ -401,7 +402,7 @@ There is no promise yet that two versions work together. Read the commits betwee
 them. Changes of stored formats or messages can force a full stop.
 
 If they are compatible, upgrade one host at a time in this order. Before each step
-`threefs mgmtd check $M` must print nothing.
+`threefs mgmtd check $M` must say `healthy`.
 
 1. Take an export, and keep the old program.
 2. **All managers**, the leader last:
@@ -415,9 +416,10 @@ If they are compatible, upgrade one host at a time in this order. Before each st
 with the old program. But they start with the new one after a crash. Managers
 therefore go first everywhere.
 
-From 24becf2 to d90819f this order worked with a mount in use. A storage server
-of the old version that restarts after the managers were upgraded reports
-`truncated RPC bytes` and stays out until it is upgraded too. So do not pause halfway.
+Managers understand storage servers of older builds from 24becf2 on, so old ones can
+restart while you upgrade. The reverse does not hold: a new storage server may be
+refused by old managers. Builds from d90819f until just before 1c59430 cannot be
+mixed with any others. See [Upgrades](MANAGEMENT.md#upgrades).
 
 If versions are not compatible: unmount everywhere, stop workers, metadata servers,
 storage servers and managers in this order, install, and start them in reverse.
@@ -513,7 +515,7 @@ and writes over 0.5 seconds.
 | Change of the metadata list | No slow write |
 | Restart of all managers and five of six storage servers, one host at a time | No slow write |
 | Mount process killed | Back within four seconds, data intact |
-| Upgrade from 24becf2 to d90819f in the order above | Worked. Every other order left storage servers out |
+| Upgrade from 24becf2 to d90819f in the order above | Worked. Storage servers of the other version could not start meanwhile, which 1c59430 corrects for old servers and new managers |
 | All managers lost, import of an export from before the last changes | All chains served within 15 seconds |
 | Metadata restored from a copy | Refused, as described |
 | Erasure-coding tables and mapping, and their growth | Accepted. No data was striped in this trial |
