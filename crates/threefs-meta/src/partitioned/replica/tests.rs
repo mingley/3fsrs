@@ -426,8 +426,8 @@ async fn backups_answer_reads_with_the_latest_commit() {
 
 /// The managers were set up anew, but the copies come from before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_forgotten_view_stops_the_copies() {
-    let group = Group::new(2, 4, 1 << 30);
+async fn a_forgotten_view_stops_the_copies_until_a_recovery() {
+    let mut group = Group::new(3, 4, 1 << 30);
     for node in group.nodes.clone() {
         group.start(node).await;
     }
@@ -438,15 +438,63 @@ async fn a_forgotten_view_stops_the_copies() {
     for node in group.nodes.clone() {
         group.crash(node);
     }
-    *group.register.0.lock().unwrap() = View {
-        epoch: 1,
-        primary: NodeId(1),
-        members: vec![NodeId(1)],
+    let fails = async |group: &Group, node| {
+        group.start(node).await;
+        let mut failure = group.members.lock().unwrap()[&node].failure();
+        let error = failure.wait_for(Option::is_some).await.unwrap().clone();
+        assert_eq!(error.unwrap().code(), StatusCode::VersionMismatch);
+        group.crash(node);
     };
-    group.start(NodeId(1)).await;
-    let mut failure = group.members.lock().unwrap()[&NodeId(1)].failure();
-    let error = failure.wait_for(Option::is_some).await.unwrap().clone();
-    assert_eq!(error.unwrap().code(), StatusCode::VersionMismatch);
+    let record = |primary| View {
+        epoch: 1,
+        primary,
+        members: vec![primary],
+    };
+    *group.register.0.lock().unwrap() = record(NodeId(1));
+    fails(&group, NodeId(1)).await;
+
+    // Someone names a server without data. It must not overwrite the others.
+    let (old, new) = ([NodeId(1), NodeId(2)], NodeId(3));
+    group.directories.insert(new, Directory::new());
+    *group.register.0.lock().unwrap() = record(new);
+    group.start(new).await;
+    while group.register.view().await.unwrap().epoch < 2 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    for node in old {
+        // Its log can be as old as the new one. Make it clearly older.
+        group.crash(new);
+        *group.register.0.lock().unwrap() = record(new);
+        fails(&group, node).await;
+    }
+
+    let end = async |node| loop {
+        match log_end(&group.directories[&node].0, Some(77)) {
+            Err(error) if error.code() == StatusCode::Unavailable => {
+                sleep(Duration::from_millis(5)).await;
+            }
+            end => break end.unwrap(),
+        }
+    };
+    let (first, second) = (end(old[0]).await, end(old[1]).await);
+    let error = log_end(&group.directories[&old[0]].0, Some(78)).unwrap_err();
+    assert_eq!(error.code(), StatusCode::InvalidArgument);
+    let empty = log_end(&Directory::new().0, Some(77)).unwrap_err();
+    assert_eq!(empty.code(), StatusCode::NotFound);
+    let (best, node) = (first, old[0]).max((second, old[1]));
+    let view = recovered_view(node, best);
+    assert!(view.epoch > best.epoch && view.epoch as u32 == 1);
+    let again = LogEnd {
+        epoch: view.epoch + 5,
+        position: 9,
+    };
+    assert!(recovered_view(node, again).epoch > again.epoch);
+    *group.register.0.lock().unwrap() = view;
+    for node in group.nodes.clone() {
+        group.start(node).await;
+    }
+    let dump = group.settle().await;
+    assert_eq!(dump, [(b"key".to_vec(), b"1".to_vec())]);
 }
 
 /// Append to lists through whatever claims to be primary.

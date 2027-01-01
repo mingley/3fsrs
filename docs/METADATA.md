@@ -125,9 +125,25 @@ The [replicated managers](MANAGEMENT.md) keep the view of a cluster's metadata
 servers. `threefs meta format` records the first primary, once, and `threefs meta
 run` starts each server. A change of the view takes a majority of the managers.
 Without one, the current primary goes on, but nobody can take over from it, and
-it cannot drop a failed backup. If the managers are set up anew, their record
-starts at epoch 1 again. Copies from before then refuse to start, because reused
-epochs could make different histories look the same.
+it cannot drop a failed backup.
+
+### When the managers forget
+
+If the managers are set up anew or restored from an old state, their record is
+missing or older than the copies. Copies then refuse to start, and refuse the log
+of a primary with an older epoch. So a server without data that is named by
+mistake cannot overwrite them while its epoch is lower than theirs.
+
+1. Give the managers the same chain tables as before. Files refer to the version
+   of the table that placed them, and would point to other chains otherwise.
+2. Stop all metadata servers, and run `threefs meta inspect DIR` for each. The
+   greatest epoch, and then the greatest position, has every confirmed change.
+3. Run `threefs meta recover MANAGERS ID=ADDR DIR` on that machine.
+4. Start all servers. The others copy what they lack.
+
+The new epoch contains the current time in its upper half. It therefore is
+higher than all earlier ones, and differs even if someone recovers from one copy
+and later from another that does not know of the first attempt.
 
 ## Tests
 
@@ -141,7 +157,7 @@ epochs could make different histories look the same.
 | Reads from backups | Half of the clients in the failover test also read from backups. Leaving out the question before a read, or the wait after it, makes the checker fail. A unit test covers logs that differ |
 | An isolated primary stops in time | It fails reads before another replica serves |
 | A lost disk is noticed | A backup that returns empty never becomes primary |
-| A forgotten view is noticed | Copies refuse a record that is older than their own log |
+| A forgotten view is noticed | Copies refuse a record that is older than their own log, and an empty server that it names cannot overwrite them. After a recovery all data is there. Also with three servers and real managers |
 | Servers with real managers | Three servers over TCP replace a stopped primary, take it back as a backup, and record every change of the view |
 | Damage is detected | Corruption before the last batch must fail the open |
 | POSIX behaviour | Path and link resolution, permissions, sticky and set-ID bits, immutable files, rename rules, open-unlinked files, listings in pages |

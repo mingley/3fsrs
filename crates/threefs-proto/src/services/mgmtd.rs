@@ -199,7 +199,8 @@ message! { GetGroup { cluster: u64, group: u64 } }
 message! { GroupReply { view: Option<GroupView> } }
 message! {
     /// Store a view if the current epoch is exactly one less, or if there is
-    /// none and this one has epoch 1.
+    /// none and this one has epoch 1. Recovery from a lost record may skip to
+    /// an epoch whose low 32 bits are 1 and whose high 32 bits are greater.
     ReplaceGroup { cluster: u64, group: u64, view: GroupView }
 }
 message! { GroupReplaced { replaced: bool } }

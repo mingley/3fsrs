@@ -44,7 +44,7 @@ use tokio::time::{sleep, timeout};
 
 use super::follower::Follower;
 use super::log::{Batch, Peer, Pin, Quorum, Reader, Shared};
-use super::{LogOptions, PartitionedKv, invalid};
+use super::{LogOptions, PartitionedKv, Tables, invalid, log};
 
 /// Most log or snapshot bytes per message.
 const PART: usize = 2 << 20;
@@ -290,13 +290,16 @@ impl<A: Arbiter, N: ReplicaNetwork> Replica<A, N> {
             blocking(move || open(&root, &options)).await??
         };
         let reader = follower.reader();
+        let (_, logged) = follower.end()?;
         let inner = Arc::new(Inner {
             root: root.to_owned(),
             arbiter,
             network,
             role: Mutex::new(Role::Following(Box::new(follower))),
             term: Mutex::new(Term {
-                epoch: 0,
+                // A primary with a lower one belongs to another history, and
+                // must not replace this copy.
+                epoch: logged,
                 primary: None,
                 ended: false,
                 // It may have made a promise just before it stopped.
@@ -370,6 +373,48 @@ fn changing() -> ThreeFsError {
         StatusCode::Unavailable,
         "this metadata replica changes its role",
     )
+}
+
+/// The end of the log of a copy. Of several copies, the greatest has every
+/// confirmed commit, if it was in the last view or is as long as one that was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LogEnd {
+    pub epoch: u64,
+    pub position: u64,
+}
+
+/// Check and read the copy of a replica that is not running. `NotFound` if
+/// there is none, and `InvalidArgument` if it belongs to another `group`.
+pub fn log_end(root: &Path, group: Option<u64>) -> Result<LogEnd> {
+    if !root.join("identity").try_exists()? {
+        return Err(ThreeFsError::new(
+            StatusCode::NotFound,
+            "the directory has no copy of the metadata",
+        ));
+    }
+    let lock = log::lock(root)?;
+    let tables = Tables::new(1)?;
+    let journal = log::Journal::recover(root, lock, group, &tables, LogOptions::default())?;
+    Ok(LogEnd {
+        epoch: journal.epochs.last(),
+        position: journal.last,
+    })
+}
+
+/// The view that makes this copy the primary of a group whose arbiter forgot
+/// it. Only offer it to an arbiter with a lower epoch than the copy.
+///
+/// Its epoch must be new even if someone recovers again, from another copy
+/// that does not know of this attempt. It therefore contains the time.
+#[must_use]
+pub fn recovered_view(node: NodeId, end: LogEnd) -> View {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let seconds = now.map_or(0, |time| time.as_secs());
+    View {
+        epoch: seconds.max((end.epoch >> 32) + 1) << 32 | 1,
+        primary: node,
+        members: vec![node],
+    }
 }
 
 fn open(root: &Path, options: &ReplicaOptions) -> Result<Follower> {
@@ -614,7 +659,7 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
     async fn take_over(self: &Arc<Self>, deferred: &mut u64) -> Option<View> {
         let id = self.options.node;
         let view = self.arbiter.view().await.ok()?;
-        {
+        let outdated = {
             let mut term = self.term();
             if view.epoch > term.epoch {
                 term.epoch = view.epoch;
@@ -622,23 +667,29 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
                 // The new primary gets time to show up.
                 term.granted = Instant::now();
             }
-            if !view.members.contains(&id) || view.epoch < term.epoch {
+            let outdated = view.epoch < term.epoch;
+            if !outdated && !view.members.contains(&id) {
                 return None;
             }
             // Nobody else can be active while the view still names this one.
-            if view.primary != id {
+            if !outdated && view.primary != id {
                 if term.granted.elapsed() < self.options.grace() {
                     return None;
                 }
                 term.ended = true;
             }
-        }
+            outdated
+        };
         let inner = Arc::clone(self);
         let end = blocking(move || match &*inner.role.lock().expect("role lock") {
             Role::Following(follower) => follower.end(),
             _ => Err(invalid("not a backup")),
         });
         let end = end.await.ok()?.ok()?;
+        if outdated && end.1 <= view.epoch {
+            // A primary of a later view was faster than the arbiter's answer.
+            return None;
+        }
         // Every primary logs something first, except if it stops right away.
         if end.0 == 0 && view.primary != id {
             return None;
@@ -657,7 +708,8 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
             if end.1 > view.epoch {
                 self.fail(&ThreeFsError::new(
                     StatusCode::VersionMismatch,
-                    "the recorded metadata view is older than this copy",
+                    "the recorded metadata view is older than this copy, \
+                     see threefs meta recover",
                 ));
             }
             return None;

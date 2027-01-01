@@ -16,7 +16,7 @@ use threefs_core::{
 };
 use threefs_meta::{
     Arbiter, ChainTables, FixedChains, LogOptions, MetaServer, MetaStore, NoStorage, PartitionedKv,
-    Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View,
+    Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View, log_end, recovered_view,
 };
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
 use threefs_net::Role;
@@ -29,6 +29,8 @@ Usage: threefs meta format MANAGERS ID=ADDR
        threefs meta run ID DIR SERVERS MANAGERS TABLE [STRIPE [CHUNK]]
                         [--removal-delay SECONDS]
        threefs meta show MANAGERS
+       threefs meta inspect DIR
+       threefs meta recover MANAGERS ID=ADDR DIR
        threefs meta serve DIR ADDR CHAINS [STRIPE [CHUNK]]
 
 Serve file system metadata from DIR on ADDR, such as 127.0.0.1:7000. New files
@@ -46,6 +48,14 @@ MANAGERS is a comma-separated list of manager addresses. They record who is
 primary. Format makes that record, once in the life of a cluster, and names the
 server that starts first. Its TABLE must exist by then. Show prints the primary
 and the active copies.
+
+If the managers lost that record, because they were formatted anew or restored
+from an old state, servers with data refuse to start. Do not use format then.
+First give the managers the same chain tables as before, as files refer to
+their versions. Stop all metadata servers and run inspect on each DIR. The
+greatest epoch, and among equal ones the greatest position, has every confirmed
+change. Recover on that machine makes its server the primary. The others then
+copy from it when they start.
 
 Serve is a single copy for local development, and assumes a table 1 of CHAINS
 chains that never changes.
@@ -156,7 +166,8 @@ struct ManagedView {
 fn no_view() -> ThreeFsError {
     ThreeFsError::new(
         StatusCode::NotFound,
-        "the managers have no record of a metadata primary, see threefs meta format",
+        "the managers have no record of a metadata primary. Use threefs meta format for a new \
+         cluster, and threefs meta recover if there is metadata already",
     )
 }
 
@@ -217,6 +228,46 @@ async fn format(managers: &str, first: &str, out: &mut impl Write) -> Result<()>
         ));
     }
     writeln!(out, "metadata server {} starts as primary", node.0)?;
+    Ok(())
+}
+
+/// Replace a record that is older than the copy in `dir`.
+async fn recover(managers: &str, first: &str, dir: &Path, out: &mut impl Write) -> Result<()> {
+    let (node, addr) = server(first)?;
+    let client = connect(managers).await?;
+    let end = log_end(dir, Some(client.cluster()))?;
+    let recorded = client.group(GROUP, BUDGET).await?;
+    let recorded = recorded.map_or(0, |view| view.epoch);
+    if recorded >= end.epoch {
+        return Err(ThreeFsError::new(
+            StatusCode::AlreadyExists,
+            format!(
+                "nothing to recover: the managers know epoch {recorded}, and this copy ends in {}",
+                end.epoch
+            ),
+        ));
+    }
+    let view = recovered_view(node, end);
+    let members = vec![GroupMember {
+        node,
+        addr: addr.to_string(),
+    }];
+    let view = GroupView {
+        epoch: view.epoch,
+        primary: node,
+        members,
+    };
+    if !client.replace_group(GROUP, view, BUDGET).await? {
+        return Err(ThreeFsError::new(
+            StatusCode::TransactionConflict,
+            "the record of the metadata servers changed meanwhile",
+        ));
+    }
+    writeln!(
+        out,
+        "metadata server {} starts as primary from epoch={} position={}",
+        node.0, end.epoch, end.position
+    )?;
     Ok(())
 }
 
@@ -398,6 +449,15 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             server(first)?;
             return runtime()?.block_on(format(managers, first, out));
         }
+        [op, dir] if op == "inspect" => {
+            let end = log_end(Path::new(dir), None)?;
+            writeln!(out, "epoch={} position={}", end.epoch, end.position)?;
+            return Ok(());
+        }
+        [op, managers, first, dir] if op == "recover" => {
+            server(first)?;
+            return runtime()?.block_on(recover(managers, first, Path::new(dir), out));
+        }
         [op, managers] if op == "show" => return runtime()?.block_on(show(managers, out)),
         _ => {}
     }
@@ -438,7 +498,7 @@ mod tests {
         Command, ManagerServer, ReplicaConfig, ServerOptions, SteadyClock, initial_snapshot,
     };
     use threefs_proto::services::{
-        Caller, MakeDirectory, PathAt, RegisterNode, RegisterTarget, RpcRequest,
+        Caller, MakeDirectory, PathAt, RegisterNode, RegisterTarget, RpcRequest, StatPath,
     };
 
     use super::*;
@@ -470,6 +530,8 @@ mod tests {
             "format 127.0.0.1:9",
             "format 127.0.0.1:9 127.0.0.1:1",
             "show",
+            "recover 127.0.0.1:9 1=127.0.0.1:1",
+            "recover 127.0.0.1:9 127.0.0.1:1 dir",
             "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay",
             "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay soon",
             "serve dir 127.0.0.1:0 4 --removal-delay 1",
@@ -527,8 +589,7 @@ mod tests {
         (server, addr.to_string())
     }
 
-    /// Create a directory on whichever server is primary, and return that.
-    async fn mkdir(peers: &TcpPeers, servers: u32, number: u32) -> u32 {
+    fn request_of(number: u32) -> MakeDirectory {
         let caller = Caller {
             uid: Uid(0),
             gid: Gid(0),
@@ -536,14 +597,19 @@ mod tests {
             client: ClientId(1),
             request: number.into(),
         };
-        let request = MakeDirectory {
+        MakeDirectory {
             caller,
             path: PathAt::root(format!("/{number}")),
             mode: 0o755,
             recursive: false,
             layout: None,
             blobs: false,
-        };
+        }
+    }
+
+    /// Create a directory on whichever server is primary, and return that.
+    async fn mkdir(peers: &TcpPeers, servers: u32, number: u32) -> u32 {
+        let request = request_of(number);
         let deadline = tokio::time::Instant::now() + BUDGET;
         while tokio::time::Instant::now() < deadline {
             for node in 1..=servers {
@@ -601,7 +667,7 @@ mod tests {
         // Neither the table nor the record of the primary exists yet.
         let error = launch(1).await.err().unwrap();
         assert_eq!(error.code(), StatusCode::NotFound);
-        let grow = async |chains: u32| {
+        let grow = async |client: &ManagerClient, chains: u32| {
             let chain = Command::SetChain {
                 id: ChainId(chains),
                 targets: vec![TargetId(chains.into())],
@@ -611,7 +677,7 @@ mod tests {
             let change = Command::SetTable { id: table, chains };
             client.apply(&change, BUDGET).await.unwrap();
         };
-        grow(1).await;
+        grow(&client, 1).await;
         let error = launch(1).await.err().unwrap();
         assert_eq!(error.code(), StatusCode::NotFound);
         let mut out = Vec::new();
@@ -665,7 +731,7 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out.matches("backup").count(), 2, "{out}");
 
-        grow(2).await;
+        grow(&client, 2).await;
         let changed = async {
             while chains.table(table) != Some((ChainTableVersion(2), 2)) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -676,6 +742,55 @@ mod tests {
         drop(server);
         tokio::time::sleep(REFRESH + REFRESH / 2).await;
         assert_eq!(chains.table(table), Some((ChainTableVersion(2), 2)));
+        drop(running);
+
+        // New managers know neither the tables nor the metadata servers.
+        let (_server, addr) = manager(&dir.join("new manager")).await;
+        let client = connect(&addr).await.unwrap();
+        client.call(&join, BUDGET).await.unwrap();
+        for chains in 1..=2 {
+            grow(&client, chains).await;
+        }
+        let first = dir.join("1");
+        let mut out = Vec::new();
+        let released = async {
+            while log_end(&first, None).is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(BUDGET, released).await.unwrap();
+        recover(&addr, &servers[0], &first, &mut out).await.unwrap();
+        let error = recover(&addr, &servers[0], &first, &mut out).await;
+        assert_eq!(error.unwrap_err().code(), StatusCode::AlreadyExists);
+        let mut running = Vec::new();
+        for id in 1..=3 {
+            let dir = dir.join(id.to_string());
+            let line = args(&format!("run {id} {} {list} {addr} 3", dir.display()));
+            running.push(start(parse(&line).unwrap()).await.unwrap());
+        }
+        mkdir(&peers, 3, 1000).await;
+        // The first directory is from before.
+        let mut caller = request_of(1).caller;
+        caller.request = 0;
+        let stat = StatPath {
+            caller,
+            path: PathAt::root("/1"),
+            follow: true,
+        };
+        let found = async {
+            loop {
+                for node in 1..=3 {
+                    let packet = stat.encode_request(1).unwrap();
+                    if let Ok(reply) = peers.call(NodeId(node), packet).await
+                        && StatPath::decode_response(1, &reply).is_ok()
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(BUDGET, found).await.unwrap();
         drop(running);
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::remove_dir_all(dir).unwrap();

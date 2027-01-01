@@ -94,7 +94,8 @@ pub enum ClusterChange {
         remove: Vec<String>,
     },
     /// Fails with `VersionMismatch` unless the current epoch, zero without a
-    /// group, is one less than the new one.
+    /// group, is one less than the new one. A recovery from lost records also
+    /// works: its low 32 bits are 1, and its high ones exceed the current ones.
     SetGroup { id: u64, group: Group },
 }
 
@@ -160,7 +161,10 @@ impl ClusterState {
             ClusterChange::SetGroup { id, group } => {
                 group.validate()?;
                 let current = next.groups.get(&id).map_or(0, |group| group.epoch);
-                if current.checked_add(1) != Some(group.epoch) {
+                // After a recovery from data that is newer than this record,
+                // epochs start from a higher number that was never in use.
+                let recovered = group.epoch as u32 == 1 && group.epoch >> 32 > current >> 32;
+                if current.checked_add(1) != Some(group.epoch) && !recovered {
                     return Err(ThreeFsError::new(
                         StatusCode::VersionMismatch,
                         format!("the current epoch of the group is {current}"),
@@ -307,6 +311,17 @@ mod tests {
         assert_eq!(repeated, StatusCode::VersionMismatch);
         let second = first.changed(group(2, 2, &[1, 2]))?;
         assert_eq!(second.groups[&1].primary, NodeId(2));
+
+        // A recovery skips epochs, once.
+        let recovery = |generation: u64| group(generation << 32 | 1, 1, &[1]);
+        empty.changed(recovery(7))?;
+        let third = second.changed(recovery(7))?;
+        assert_eq!(third.groups[&1].epoch, 7 << 32 | 1);
+        for epoch in [7 << 32 | 1, 6 << 32 | 1, 8 << 32, 8 << 32 | 2, 2] {
+            let refused = code(&third, group(epoch, 1, &[1]));
+            assert_eq!(refused, StatusCode::VersionMismatch);
+        }
+        third.changed(group(7 << 32 | 2, 1, &[1]))?;
 
         // The largest state fits in its share of a snapshot.
         let mut full = ClusterState::default();

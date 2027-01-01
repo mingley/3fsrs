@@ -44,7 +44,10 @@ mod tests;
 use backup::Backup;
 use log::Log;
 pub use log::LogOptions;
-pub use replica::{Arbiter, LocalArbiter, Replica, ReplicaNetwork, ReplicaOptions, TcpPeers, View};
+pub use replica::{
+    Arbiter, LocalArbiter, LogEnd, Replica, ReplicaNetwork, ReplicaOptions, TcpPeers, View,
+    log_end, recovered_view,
+};
 
 type Key = Box<[u8]>;
 
