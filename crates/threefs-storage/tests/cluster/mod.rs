@@ -355,14 +355,19 @@ impl Cluster {
         Self::with_layout(name, n, LAYOUT).await
     }
 
-    pub async fn with_layout(name: &str, n: u32, layout: EngineConfig) -> Result<Self> {
+    /// Nothing but the authority.
+    pub fn empty(name: &str) -> Self {
         let clock = ManualClock::default();
-        let mut cluster = Self {
+        Self {
             root: scratch(name),
             manager: Arc::new(Manager::new(clock.clone(), LEASE)),
             clock,
             servers: BTreeMap::new(),
-        };
+        }
+    }
+
+    pub async fn with_layout(name: &str, n: u32, layout: EngineConfig) -> Result<Self> {
+        let mut cluster = Self::empty(name);
         for node in 1..=n {
             format_target(&cluster.path(node), CLUSTER, TargetId(node.into()), layout)?;
             cluster.start(node).await?;
