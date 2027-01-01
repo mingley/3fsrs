@@ -1108,7 +1108,7 @@ mod tests {
     ];
 
     #[test]
-    fn images_from_before_guards_and_seals_read_retry_and_reproduce_exactly() -> Result<()> {
+    fn images_from_before_guards_and_seals_read_and_retry_as_ever() -> Result<()> {
         let steps = [
             (id(1, 2, 3), write(2, "abc"), Some("\0\0abc")),
             (id(1, 4, 1), Mutation::Truncate(4), Some("\0\0ab")),
@@ -1126,7 +1126,16 @@ mod tests {
                 bytes: bytes.into(),
             };
             assert_eq!(read(&old)?.as_deref(), value.map(str::as_bytes));
-            assert_eq!(update(previous.as_ref(), request, op.clone()), old);
+            let mut new = update(previous.as_ref(), request, op.clone());
+            if let Mutation::Write { .. } = op {
+                // Receipts for data have another digest now.
+                let digest = HEADER_LEN + ROW_LEN - 32..HEADER_LEN + ROW_LEN;
+                let mut bytes = new.bytes.to_vec();
+                assert_eq!(bytes[digest.clone()], op.digest(Guard::Any));
+                bytes[digest].copy_from_slice(&op.hash(Guard::Any, true));
+                new.bytes = bytes.into();
+            }
+            assert_eq!(new, old);
             assert_eq!(
                 apply(Some(&old), request, &op, FeatureFlags::DEFAULT)?,
                 Outcome::Duplicate(old.version)
