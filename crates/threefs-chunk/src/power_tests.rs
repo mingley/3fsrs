@@ -325,7 +325,11 @@ fn mutate(
                 }
             }
             0 if live.is_some() => {
-                step(trace, history, (None, None), || db.remove(&id(key)))?;
+                let listed = (id(key), ChunkVer(live.unwrap()));
+                step(trace, history, (None, None), || match rng.below(2) {
+                    0 => db.remove(&id(key)),
+                    _ => db.forget(&[listed]).map(|count| assert_eq!(count, 1)),
+                })?;
                 live = None;
             }
             1 | 2 => {

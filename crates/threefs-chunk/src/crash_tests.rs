@@ -39,6 +39,11 @@ fn key() -> ChunkId {
     ChunkId::new(b"subject")
 }
 
+/// Sorts before the subject.
+fn earlier() -> ChunkId {
+    ChunkId::new(b"earlier")
+}
+
 fn large() -> ChunkId {
     ChunkId::new(b"large")
 }
@@ -82,6 +87,10 @@ fn run_child(op: &str) -> ! {
         }
         "discard" => db.discard(&key(), ChunkVer(2)).unwrap(),
         "remove" => db.remove(&key()).unwrap(),
+        "forget" => {
+            let chunks = [(key(), ChunkVer(1)), (earlier(), ChunkVer(1))];
+            db.forget(&chunks).unwrap();
+        }
         "compact" => {
             db.compact_once().unwrap();
         }
@@ -111,6 +120,9 @@ fn prepare(root: &Path, op: &str) {
         db.remove(&key()).unwrap();
     }
     db.put(key(), ChunkVer(1), OLD).unwrap();
+    if op == "forget" {
+        db.put(earlier(), ChunkVer(1), OLD).unwrap();
+    }
     if op == "squeeze" {
         // Both regions belong to other classes. The larger slots are not a good
         // fit, but the small chunks can move there.
@@ -166,7 +178,7 @@ fn check_replay(root: &Path, op: &str, point: &str) {
             point,
             "wal_written" | "wal_synced" | "published" | "punched"
         );
-    let removed = matches!(op, "remove" | "deferred") && applied;
+    let removed = matches!(op, "remove" | "deferred" | "forget") && applied;
     let replaced = matches!(op, "put" | "commit" | "patch") && applied;
     let new = if op == "patch" { PATCHED } else { NEW };
     let staged = matches!(
@@ -220,10 +232,15 @@ fn check_replay(root: &Path, op: &str, point: &str) {
         return;
     } else {
         let layer = op == "patch" && applied;
-        assert_eq!(
-            db.used_slots(),
-            usize::from(!removed) + usize::from(staged || layer)
-        );
+        // Of several chunks, a torn record can leave the later ones.
+        let other = db.get(&earlier()).is_ok();
+        assert!(other == (op == "forget") || applied || point == "wal_partial");
+        assert!(!(other && removed));
+        let used = [!removed, staged, layer, other]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
+        assert_eq!(db.used_slots(), used);
     }
     let pending = db.handle_uncommitted_chunks(&[]);
     assert_eq!(pending.len(), usize::from(staged));
@@ -292,8 +309,8 @@ fn recovered_state_at_each_cut() {
         "rewrite_durable",
     ];
     for op in [
-        "put", "patch", "stage", "commit", "deferred", "discard", "remove", "compact", "squeeze",
-        "rewrite",
+        "put", "patch", "stage", "commit", "deferred", "discard", "remove", "forget", "compact",
+        "squeeze", "rewrite",
     ] {
         let baseline = scratch.0.join(op);
         prepare(&baseline, op);

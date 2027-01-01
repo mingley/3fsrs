@@ -867,6 +867,36 @@ impl ChunkEngine {
         self.publish(Record::Remove(id.clone()), None)
     }
 
+    /// Remove these chunks together, except for those that have a write in
+    /// progress or another version by now. Returns how many there were. A crash
+    /// can leave any number of them.
+    pub fn forget(&self, chunks: &[(ChunkId, ChunkVer)]) -> Result<usize> {
+        self.ensure_healthy()?;
+        let mut chunks: Vec<_> = chunks.iter().collect();
+        // Nobody else waits for one key while it owns another.
+        chunks.sort_unstable();
+        chunks.dedup_by_key(|(id, _)| id);
+        let _keys: Vec<_> = chunks.iter().map(|(id, _)| self.keys.lock(id)).collect();
+        let changes: Vec<_> = {
+            let index = self.metadata.index.read().unwrap();
+            let current = chunks.iter().filter(|(id, version)| {
+                let committed = index.committed.get(id);
+                committed.is_some_and(|chunk| chunk.meta.version == *version)
+                    && !index.pending.contains_key(id)
+            });
+            let remove = |(id, _): &&(ChunkId, ChunkVer)| Publication {
+                record: Record::Remove(id.clone()),
+                chunk: None,
+            };
+            current.map(remove).collect()
+        };
+        let count = changes.len();
+        if count > 0 {
+            self.log(changes)?;
+        }
+        Ok(count)
+    }
+
     /// Startup inventory. Resolve each entry using the authoritative chain
     /// decision. Reopening alone never promotes a staged write.
     pub fn handle_uncommitted_chunks(&self, prefix: &[u8]) -> Vec<ChunkMeta> {
