@@ -47,12 +47,11 @@ pub trait RpcRequest: Body {
     /// For a peer with this protocol number. Fails if the peer would
     /// misunderstand the message, and leaves out hints that it does not know.
     fn encode_request_for(&self, peer: u8, request_id: u64) -> Result<MessagePacket> {
-        let body = wire::encode(peer, Self::SINCE, self)?;
+        let (needs, payload) = wire::encode_payload(peer, Self::SINCE, self)?;
         let header = MessageHeader {
-            needs: body[0],
+            needs,
             ..MessageHeader::request(Self::SERVICE, Self::METHOD_ID, request_id)
         };
-        let payload = body.into();
         Ok(MessagePacket { header, payload })
     }
 
@@ -68,14 +67,14 @@ pub trait RpcRequest: Body {
         check_route::<Self>(request, false)?;
         match result {
             Ok(response) => {
-                let body = wire::encode(request.header.peer, Self::SINCE, &response)?;
+                let (needs, payload) =
+                    wire::encode_payload(request.header.peer, Self::SINCE, &response)?;
                 let header = MessageHeader {
                     is_response: true,
                     status: None,
-                    needs: body[0],
+                    needs,
                     ..request.header
                 };
-                let payload = body.into();
                 Ok(MessagePacket { header, payload })
             }
             Err(error) => Ok(request.error_response(&error)),
@@ -96,7 +95,7 @@ pub trait RpcRequest: Body {
 
 fn check_route<R: RpcRequest>(packet: &MessagePacket, response: bool) -> Result<()> {
     let h = &packet.header;
-    h.validate(packet.payload.as_bytes().len())?;
+    h.validate(packet.payload.len())?;
     if h.service != R::SERVICE || h.method_id != R::METHOD_ID {
         return Err(ThreeFsError::unimplemented("RPC route"));
     }

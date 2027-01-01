@@ -650,6 +650,13 @@ Any serving replica answers reads and asks the tail about dirty keys.
 can continue at another replica or chain version. `PreconditionFailed` and
 `ChecksumMismatch` reach the client as they are.
 
+**Hot reads.** A read of one value that is in the memory of a replica and has no
+write in progress is answered without a request to that replica, by the same
+rules. The reply refers to the cached bytes instead of copying them, unless it
+takes less than a quarter of a large value, and carries the CRC32C that was
+computed when the value was first read whole. So if those bytes go bad in memory,
+the client notices. [Measurements](ENGINE_COMPARISON.md#through-storage-servers-and-the-client).
+
 **Authority.** The [`Membership`](../crates/threefs-storage/src/membership.rs)
 trait is all a server knows of the management service. It states the promises
 that safety depends on. The important one is that a replica is removed from

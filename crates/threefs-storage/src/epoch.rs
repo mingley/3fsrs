@@ -5,6 +5,7 @@
 //! Closing is immediate and stops replies. Retiring additionally waits for
 //! disk work that was already admitted. Only then may a successor start.
 
+use std::slice::from_ref;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,12 +18,14 @@ use threefs_net::{Clock, Transport};
 use threefs_proto::MessagePacket;
 use tokio::sync::RwLock;
 
+use crate::batch::validate;
 use crate::forget::Disk;
 use crate::forward::{self, Successor};
 use crate::gates::KeyGates;
 use crate::links::{Links, Onward};
 use crate::membership::{ChainRoute, Lease};
 use crate::reconfigure::Feed;
+use crate::replica::Hot;
 use crate::session::{Gate, Members, serve_watched};
 use crate::target::Target;
 use crate::wire::{Reply, Request, Stamp, View};
@@ -385,6 +388,19 @@ impl Epoch {
         })?;
         self.check()?;
         Ok(version)
+    }
+
+    /// Read from one value in memory, by the rules of [`Self::read`]. `None` if
+    /// that has to do it.
+    pub fn hot(&self, range: &ReadRange) -> Option<Hot> {
+        let serving = self.core.role == PublicTargetState::Serving && self.joined();
+        if !serving || self.check().is_err() || validate(from_ref(range)).is_err() {
+            return None;
+        }
+        let members = self.core.gate.try_read().ok()?;
+        let hot = members.as_ref()?.get(&self.core.node)?.hot(range)?;
+        self.check().ok()?;
+        Some(hot)
     }
 
     pub async fn read(&self, ranges: &[ReadRange]) -> Result<Vec<Option<Bytes>>> {

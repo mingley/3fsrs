@@ -14,7 +14,7 @@ mod patch;
 mod ranges;
 mod survey;
 pub use patch::{Outline, Patch, PatchStep, Sums};
-pub use ranges::{BatchEncoder, ReadPart};
+pub use ranges::{BatchEncoder, ReadPart, SHARED_BYTES};
 pub use survey::{Held, MAX_SURVEY, SURVEY_BYTES, Survey};
 
 use std::collections::VecDeque;
@@ -25,7 +25,7 @@ use threefs_chunk::ChunkMeta;
 use threefs_core::{
     ChainId, ChainVersion, ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c,
 };
-use threefs_proto::{MessagePacket, RawPayload, ServiceId};
+use threefs_proto::{MessagePacket, PieceReader, RawPayload, ServiceId};
 
 use crate::replica::Kind;
 use crate::{ListPage, ListQuery};
@@ -280,6 +280,21 @@ fn invalid() -> ThreeFsError {
 }
 
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
+    check(packet, response)?;
+    schema(packet.payload.bytes().clone())
+}
+
+fn schema<B: Buf>(mut input: B) -> Result<B> {
+    if input.try_get_u8().map_err(|_| invalid())? != SCHEMA {
+        return Err(ThreeFsError::new(
+            StatusCode::VersionMismatch,
+            "unsupported storage RPC version",
+        ));
+    }
+    Ok(input)
+}
+
+fn check(packet: &MessagePacket, response: bool) -> Result<()> {
     let header = packet.header;
     if header.service != ServiceId::Storage
         || !(SURVEY..=RELAY_PATCH).contains(&header.method_id)
@@ -293,14 +308,7 @@ fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
         packet.encode_parts()?;
         packet.clone().into_result()?;
     }
-    let mut input = packet.payload.bytes().clone();
-    if input.try_get_u8().map_err(|_| invalid())? != SCHEMA {
-        return Err(ThreeFsError::new(
-            StatusCode::VersionMismatch,
-            "unsupported storage RPC version",
-        ));
-    }
-    Ok(input)
+    Ok(())
 }
 
 fn put_id(out: &mut BytesMut, id: Option<&ChunkId>) -> Result<()> {
@@ -984,9 +992,18 @@ impl Reply {
 
     /// The transport checks correlation against the outstanding request.
     pub fn decode(packet: &MessagePacket) -> Result<Self> {
+        if packet.header.method_id == READ_BATCH {
+            // Its data may be elsewhere.
+            check(packet, true)?;
+            let mut input = schema(PieceReader::new(&packet.payload))?;
+            let parts = ranges::decode_reply(&mut input)?;
+            return match input.has_remaining() {
+                true => Err(invalid()),
+                false => Ok(Self::Batch(parts)),
+            };
+        }
         let mut input = body(packet, true)?;
         let reply = match packet.header.method_id {
-            READ_BATCH => Self::Batch(ranges::decode_reply(&mut input)?),
             LIST => listing::decode_reply(&mut input)?,
             READ => match input.try_get_u8().map_err(|_| invalid())? {
                 0 => Self::Visible(None),

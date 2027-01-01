@@ -9,7 +9,7 @@ use threefs_core::{
     ThreeFsError, Uid,
 };
 
-use crate::{MAX_PAYLOAD_LEN, invalid, protocol, too_old};
+use crate::{MAX_PAYLOAD_LEN, RawPayload, invalid, protocol, too_old};
 
 #[cfg(test)]
 use super::golden::Seed;
@@ -40,12 +40,42 @@ pub enum Added {
 /// Collects a body in the format of one protocol number.
 pub struct Writer {
     bytes: BytesMut,
+    /// What comes before `bytes`, and its length.
+    done: Vec<Bytes>,
+    before: usize,
+    /// Refer to data of at least this length instead of copying it.
+    share: usize,
     format: u8,
     reader: u8,
     needs: u8,
 }
 
+/// Copying less than this costs no more than handling another piece.
+const SHARED: usize = 8 << 10;
+
 impl Writer {
+    fn size(&self) -> usize {
+        self.before + self.bytes.len()
+    }
+
+    fn into_payload(mut self) -> RawPayload {
+        if self.done.is_empty() {
+            return self.bytes.freeze().into();
+        }
+        self.done.push(self.bytes.freeze());
+        RawPayload::from_pieces(self.done)
+    }
+
+    fn put_data(&mut self, data: &Bytes) {
+        if data.len() < self.share {
+            self.bytes.extend_from_slice(data);
+            return;
+        }
+        let before = self.bytes.split().freeze();
+        self.before += before.len() + data.len();
+        self.done.extend([before, data.clone()]);
+    }
+
     /// Say that only peers with this protocol number understand the message.
     pub fn need(&mut self, number: u8) {
         self.needs = self.needs.max(number);
@@ -118,10 +148,35 @@ impl DerefMut for Reader {
 /// `reader` is the number of whoever reads this, and `since` the lowest one
 /// with which it makes sense.
 pub(super) fn encode(reader: u8, since: u8, message: &impl Body) -> Result<Bytes> {
+    let out = write(reader, since, message, usize::MAX)?;
+    Ok(out.bytes.freeze())
+}
+
+/// Like [`encode`], for sending it. Large data is not copied. Also returns the
+/// format.
+pub(super) fn encode_payload(
+    reader: u8,
+    since: u8,
+    message: &impl Body,
+) -> Result<(u8, RawPayload)> {
+    let out = write(reader, since, message, SHARED)?;
+    Ok((out.format, out.into_payload()))
+}
+
+/// Like [`encode_payload`], without copying anything.
+#[cfg(test)]
+pub(super) fn pieces(reader: u8, since: u8, message: &impl Body) -> Result<RawPayload> {
+    Ok(write(reader, since, message, 0)?.into_payload())
+}
+
+fn write(reader: u8, since: u8, message: &impl Body, share: usize) -> Result<Writer> {
     let mut format = since.max(FIRST);
     loop {
         let mut out = Writer {
             bytes: BytesMut::with_capacity(32),
+            done: Vec::new(),
+            before: 0,
+            share,
             format,
             reader,
             needs: format,
@@ -132,10 +187,10 @@ pub(super) fn encode(reader: u8, since: u8, message: &impl Body) -> Result<Bytes
             return Err(too_old(out.needs, reader));
         }
         if out.needs == format {
-            if out.len() > MAX_PAYLOAD_LEN {
+            if out.size() > MAX_PAYLOAD_LEN {
                 return Err(invalid("oversized RPC body"));
             }
-            return Ok(out.bytes.freeze());
+            return Ok(out);
         }
         format = out.needs;
     }
@@ -228,11 +283,11 @@ id!(
 
 impl Body for Bytes {
     fn write(&self, out: &mut Writer) -> Result<()> {
-        if self.len() > MAX_PAYLOAD_LEN.saturating_sub(out.len() + 4) {
+        if self.len() > MAX_PAYLOAD_LEN.saturating_sub(out.size() + 4) {
             return Err(invalid("oversized RPC bytes"));
         }
         out.put_u32(self.len() as u32);
-        out.extend_from_slice(self);
+        out.put_data(self);
         Ok(())
     }
 
@@ -298,7 +353,7 @@ impl Body for bool {
 
 impl Body for String {
     fn write(&self, out: &mut Writer) -> Result<()> {
-        if self.len() > MAX_PAYLOAD_LEN.saturating_sub(out.len() + 4) {
+        if self.len() > MAX_PAYLOAD_LEN.saturating_sub(out.size() + 4) {
             return Err(invalid("oversized RPC string"));
         }
         out.put_u32(self.len() as u32);
@@ -341,7 +396,7 @@ impl<T: Body> Body for Vec<T> {
         count.write(out)?;
         for item in self {
             item.write(out)?;
-            if out.len() > MAX_PAYLOAD_LEN {
+            if out.size() > MAX_PAYLOAD_LEN {
                 return Err(invalid("oversized RPC list"));
             }
         }

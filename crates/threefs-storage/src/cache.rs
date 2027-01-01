@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bytes::Bytes;
 use threefs_chunk::{BlockSums, Chunk};
@@ -34,6 +34,8 @@ pub(crate) const INLINE_BYTES: usize = 80 << 10;
 pub(crate) struct Cached {
     pub(crate) image: Image,
     reply: Option<RawPayload>,
+    /// The CRC32C of the value alone, once somebody has read all of it.
+    sum: Arc<OnceLock<u32>>,
 }
 
 impl Cached {
@@ -42,11 +44,21 @@ impl Cached {
         Ok(Self {
             image,
             reply: Some(reply),
+            sum: Arc::default(),
         })
     }
 
     pub(crate) fn plain(image: Image) -> Self {
-        Self { image, reply: None }
+        Self {
+            image,
+            reply: None,
+            sum: Arc::default(),
+        }
+    }
+
+    /// `data` is the whole value of this image.
+    pub(crate) fn sum(&self, data: &[u8]) -> u32 {
+        *self.sum.get_or_init(|| crc32c(data))
     }
 
     pub(crate) fn into_reply(self) -> Option<RawPayload> {
@@ -607,10 +619,7 @@ impl HotChunkCache {
         }
         let image = load(chunk)?;
         self.learn(chunk, &image);
-        let value = Cached {
-            image: image.clone(),
-            reply: None,
-        };
+        let value = Cached::plain(image.clone());
         self.insert(chunk, Resident::Full(value));
         Ok(image)
     }

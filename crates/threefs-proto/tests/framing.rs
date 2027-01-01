@@ -1,9 +1,9 @@
 //! Public wire contract, including malformed frames with valid checksums.
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use threefs_core::{StatusCode, ThreeFsError, crc32c};
 use threefs_proto::{
-    HEADER_LEN, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessageHeader, MessagePacket, RawPayload,
-    ServiceId, encode_frame,
+    HEADER_LEN, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessageHeader, MessagePacket, PieceReader,
+    RawPayload, ServiceId, encode_frame,
 };
 
 fn request(id: u64) -> MessagePacket {
@@ -68,6 +68,53 @@ fn cached_snapshots_share_bytes_across_distinct_correlations() {
             .unwrap()
             .is_compressed()
     );
+}
+
+#[test]
+fn a_payload_in_pieces_is_the_same_payload() {
+    let plain: Bytes = (0..10_000_u32).map(|i| (i * 7 % 251) as u8).collect();
+    for cuts in [
+        vec![],
+        vec![0, 0],
+        vec![1, 9_999],
+        vec![3_000, 3_004, 10_000],
+    ] {
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for &cut in cuts.iter().chain([&plain.len()]) {
+            pieces.push(plain.slice(start..cut));
+            start = cut;
+        }
+        let payload = RawPayload::from_pieces(pieces.clone());
+        assert_eq!((payload.len(), payload.wire_len()), (10_000, 10_000));
+        let whole = request(1).response(plain.clone());
+        let split = request(1).response(payload.clone());
+        assert_eq!(split.encode().unwrap(), whole.encode().unwrap());
+        assert_eq!(split, whole);
+
+        // Across the borders, and without copying within a piece.
+        let mut input = PieceReader::new(&payload);
+        assert_eq!(input.copy_to_bytes(3_001), plain[..3_001]);
+        assert_eq!(input.get_u32(), (&plain[3_001..]).get_u32());
+        input.advance(95);
+        let rest = input.copy_to_bytes(5_000);
+        assert_eq!(rest.as_ptr(), plain[3_100..].as_ptr());
+        assert_eq!(input.remaining(), 1_900);
+        assert!(input.copy_to_bytes(1_900) == plain[8_100..] && !input.has_remaining());
+
+        // A known checksum gives the same one, and a wrong one is noticed.
+        for (wrong, last) in [(0, pieces.last().unwrap()), (1, pieces.last().unwrap())] {
+            let mut known = RawPayload::from_pieces(pieces.clone());
+            known.know(last, crc32c(last) ^ wrong);
+            known.know(&Bytes::copy_from_slice(last), 77);
+            let frame = request(1).response(known).encode().unwrap();
+            let expected = wrong == 0 || last.is_empty();
+            assert_eq!(MessagePacket::decode(frame).is_ok(), expected);
+        }
+    }
+    let empty = request(1).response(RawPayload::from_pieces(vec![Bytes::new()]));
+    assert_eq!(empty, request(1).response(Bytes::new()));
+    assert_eq!(PieceReader::new(&empty.payload).remaining(), 0);
 }
 
 #[test]

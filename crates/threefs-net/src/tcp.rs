@@ -298,7 +298,7 @@ impl TcpTransport {
         mut packet: MessagePacket,
         deadline: Instant,
     ) -> Result<MessagePacket> {
-        let assigned = self.group.assign(packet.payload.wire_bytes().len())?;
+        let assigned = self.group.assign(packet.payload.wire_len())?;
         let connection = assigned.connection;
         let _slot = connection
             .slots
@@ -333,7 +333,7 @@ impl TcpTransport {
             .map_err(|_| disconnected())?;
         let mut response = reply.await.map_err(|_| disconnected())??;
         validate_response(&header, &response.header)?;
-        self.group.observe(response.payload.wire_bytes().len());
+        self.group.observe(response.payload.wire_len());
         response.header.request_id = original.request_id;
         response.header.trace_micros = original.trace_micros;
         response.into_result()
@@ -378,7 +378,9 @@ impl Transport for TcpTransport {
         if start >= deadline {
             return Err(expired());
         }
-        let call = MADE.start(&msg.header, msg.payload.as_bytes().len());
+        // Here rather than in the task that all callers share.
+        msg.payload.seal();
+        let call = MADE.start(&msg.header, msg.payload.len());
         // Include local admission and queueing in the caller's budget.
         let result = timeout_at(deadline, self.exchange(msg, deadline)).await;
         let end = Instant::now();
@@ -427,7 +429,7 @@ async fn drive_connection(
             }
             for Outgoing { packet, ticket } in batch.drain(..) {
                 // An invalid packet fails on its own, like an expired one.
-                match packet.encode_parts().map(|(header, _)| header) {
+                match packet.encode_header() {
                     Ok(header) => frames.push(header, packet, ticket),
                     Err(error) => waiters.lock().unwrap().fail(ticket.id, error),
                 }
@@ -726,7 +728,7 @@ where
                 // the checks either.
                 let allowed = request.header.check_peer(protocol).and_then(|()| peer.check(&request));
                 let caller = peer.identity();
-                let call = SERVED.start(&request.header, request.payload.as_bytes().len());
+                let call = SERVED.start(&request.header, request.payload.len());
                 jobs.spawn(async move {
                     let start = Instant::now();
                     let budget = match request.header.deadline_micros {
@@ -743,6 +745,7 @@ where
                         let deadline = start.checked_add(budget).unwrap_or(start + FOREVER);
                         let response = timeout_at(deadline, handler(caller, request.clone())).await.map_err(|_| expired())??;
                         validate_response(&request.header, &response.header)?;
+                        response.payload.seal();
                         Ok(response)
                     }.await;
                     call.finish(start.elapsed(), outcome(&reply));
@@ -753,11 +756,11 @@ where
             Some(job) = jobs.join_next(), if !jobs.is_empty() => {
                 let mut finished = Some(job);
                 while let Some(Ok((mut response, slot))) = finished {
-                    let header = match response.encode_parts().map(|(header, _)| header) {
+                    let header = match response.encode_header() {
                         Ok(header) => header,
                         Err(error) => {
                             response = response.error_response(&error);
-                            response.encode_parts()?.0
+                            response.encode_header()?
                         }
                     };
                     responses.push(header, response, slot);

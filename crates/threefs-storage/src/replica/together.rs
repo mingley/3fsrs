@@ -67,7 +67,7 @@ struct Added {
 impl Replica {
     /// Which others this request may join, if any.
     pub(crate) fn kind(packet: &MessagePacket) -> Option<Kind> {
-        if packet.payload.bytes().len() > SMALL {
+        if packet.payload.len() > SMALL {
             return None;
         }
         Request::joins(packet)

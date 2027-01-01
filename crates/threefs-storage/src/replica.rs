@@ -27,7 +27,7 @@ use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
     BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, MAX_SURVEY, Manifest, Outline, Patch,
-    PatchStep, ReadPart, Reply, Request, SURVEY_BYTES, Stamp, Summary, Survey, View,
+    PatchStep, ReadPart, Reply, Request, SHARED_BYTES, SURVEY_BYTES, Stamp, Summary, Survey, View,
 };
 use crate::{
     Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
@@ -194,6 +194,24 @@ pub struct Replica {
     shown: Shown,
     /// Takes complete images whatever it holds. Never read by clients.
     catching_up: bool,
+}
+
+/// An answer of [`Replica::hot`].
+pub(crate) struct Hot {
+    pub version: ChunkVer,
+    pub data: Bytes,
+    /// Of `data`, if it is known.
+    pub crc: Option<u32>,
+}
+
+/// A part of a value for a reply. A slow client must not keep much more in
+/// memory than it asked for. Small parts are copied into the reply anyway.
+fn part_of(value: &Bytes, range: Range<usize>) -> Bytes {
+    let part = value.slice(range);
+    if part.len() >= SHARED_BYTES && 4 * part.len() < value.len() {
+        return Bytes::copy_from_slice(&part);
+    }
+    part
 }
 
 /// Where the image of a clean key will come from.
@@ -609,6 +627,33 @@ impl Replica {
         self.resident(packet).transpose()
     }
 
+    /// Read from one live value in memory, or decline with `None`, which is
+    /// always safe. Follows the same rules as [`Request::ReadBatch`]. Never waits
+    /// for anyone.
+    pub(crate) fn hot(&self, range: &ReadRange) -> Option<Hot> {
+        let state = self.locks.try_shared(&range.id, || {
+            self.read_state(&range.id, self.settles(), |chunk| Ok(self.cache.hit(chunk)))
+        });
+        let Some(Ok(Some(ReadState::Visible(Some(cached), _)))) = state else {
+            return None;
+        };
+        let Ok(Versioned {
+            version,
+            content: Content::Data(value),
+        }) = value::open(&cached.image)
+        else {
+            return None;
+        };
+        let start = value.len().min(range.offset as usize);
+        let end = value.len().min(start + range.len as usize);
+        let whole = end - start == value.len() && value.len() >= SHARED_BYTES;
+        Some(Hot {
+            version,
+            crc: whole.then(|| cached.sum(&value)),
+            data: part_of(&value, start..end),
+        })
+    }
+
     fn resident(&self, packet: &MessagePacket) -> Result<Option<MessagePacket>> {
         let (chain, epoch, id, request) = Request::decode(packet)?;
         if (chain, epoch) != (self.chain, self.epoch) {
@@ -633,8 +678,9 @@ impl Replica {
                     .transpose();
             }
             Request::ReadBatch(ranges) => {
+                // A single large result is hardly ever copied.
                 let requested = ranges.iter().map(|r| r.len as usize).sum::<usize>();
-                if requested > INLINE_BYTES {
+                if requested > INLINE_BYTES && ranges.len() > 1 {
                     return Ok(None);
                 }
                 // Descriptors do not count towards the requested lengths.
@@ -916,7 +962,7 @@ impl Replica {
         &self,
         ranges: &[ReadRange],
         fetch: impl Fn(&ChunkId, &Range<usize>) -> Result<Option<ReadState<Body>>>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<RawPayload>> {
         let mut encoder = BatchEncoder::new(ranges)?;
         // The coordinator already groups keys. If a peer supplies interleaved
         // IDs, restore its order with compact copies. Never pin a full image
@@ -1000,7 +1046,7 @@ impl Replica {
                         if deferred.is_some() {
                             Bytes::copy_from_slice(&bytes[start..end])
                         } else {
-                            bytes.slice(start..end)
+                            part_of(bytes, start..end)
                         }
                     });
                     ReadPart::Clean { version, data }
@@ -1586,6 +1632,7 @@ mod tests {
         };
         let mut images: Vec<Option<Image>> = vec![None; 3];
         let mut values = vec![Bytes::new(); 3];
+        let mut hits = 0;
         for round in 0..40 {
             for k in 0..3 {
                 if round > 0 && below(3) > 0 {
@@ -1615,6 +1662,24 @@ mod tests {
                         range(below(3) as u8, below(400_000) as u32, len as u32)
                     })
                     .collect();
+                let whole = range(below(3) as u8, 0, crate::MAX_VALUE as u32);
+                for range in ranges.iter().chain([&whole]) {
+                    let k = usize::from(range.id.as_bytes()[0]);
+                    let Some(hot) = r.hot(range) else {
+                        continue;
+                    };
+                    hits += 1;
+                    let start = values[k].len().min(range.offset as usize);
+                    let end = values[k].len().min(start + range.len as usize);
+                    assert_eq!(Some(hot.version), images[k].as_ref().map(|i| i.version));
+                    assert_eq!(hot.data, values[k].slice(start..end));
+                    assert!(hot.crc.is_none_or(|crc| crc == crc32c(&hot.data)));
+                    assert_eq!(hot.crc.is_some(), range == &whole);
+                }
+                // For the next round.
+                if below(4) == 0 {
+                    send(&r, &whole.id, Request::ReadBatch(vec![whole.clone()]))?;
+                }
                 let packet =
                     Request::ReadBatch(ranges.clone()).packet(CHAIN, EPOCH, &ranges[0].id, 9)?;
                 let blocking = r.handle(packet.clone())?;
@@ -1651,7 +1716,7 @@ mod tests {
         small(0)?;
         r.cache.forget_images();
         let chunk = r.engine.get(&id)?;
-        let slot = u64::from(chunk.meta().position.slot) << 20;
+        let slot = r.engine.config().offset(chunk.meta().position);
         let extents = fs::File::options()
             .write(true)
             .open(disk.0.join("extents.bin"))?;
@@ -1666,6 +1731,7 @@ mod tests {
                 StatusCode::ChecksumMismatch
             );
         }
+        assert!(hits > 100, "{hits}");
         Ok(())
     }
 
@@ -1767,6 +1833,47 @@ mod tests {
                 StatusCode::ChecksumMismatch
             );
             assert_eq!(r.engine.used_slots(), 0);
+        }
+        Ok(())
+    }
+
+    /// What only the tail or nobody can answer is left to the usual way.
+    #[test]
+    fn only_a_settled_live_value_is_hot() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(false);
+        let id = ChunkId::new([1]);
+        let hot = || {
+            r.hot(&range(1, 0, 100))
+                .map(|hot| (hot.version.get(), hot.data))
+        };
+        assert_eq!(hot(), None);
+        let first = update(None, crate::Mutation::Put("one".into()));
+        send(&r, &id, Request::Stage(first.clone()))?;
+        assert_eq!(hot(), None);
+        send(&r, &id, Request::Commit(ChunkVer(1)))?;
+        assert_eq!(hot(), Some((1, "one".into())));
+        let held = r.locks.run(&id, false, || Ok(hot()))?;
+        assert_eq!(held, None, "waits for nobody");
+
+        let second = update(Some(&first), crate::Mutation::Put("two".into()));
+        send(&r, &id, Request::Stage(second.clone()))?;
+        assert_eq!(hot(), None, "a write is in progress");
+        // The last serving replica may answer, if it still has the old image.
+        r.settle();
+        assert!(hot().is_none_or(|hot| hot == (1, "one".into())));
+        send(&r, &id, Request::Commit(ChunkVer(2)))?;
+        assert_eq!(hot(), Some((2, "two".into())));
+
+        let mut last = second;
+        for (change, version) in [
+            (crate::Mutation::Seal("description".into()), 3),
+            (crate::Mutation::Remove, 4),
+        ] {
+            last = update(Some(&last), change);
+            send(&r, &id, Request::Stage(last.clone()))?;
+            send(&r, &id, Request::Commit(ChunkVer(version)))?;
+            assert_eq!(hot(), None);
         }
         Ok(())
     }

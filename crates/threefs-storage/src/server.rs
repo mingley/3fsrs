@@ -38,6 +38,7 @@ use crate::membership::{Claim, Lease, Membership, Registration, Snapshot};
 use crate::reach::{Neighbours, Reach};
 use crate::relays::Relays;
 use crate::repair::Step;
+use crate::replica::Hot;
 use crate::room;
 use crate::target::Target;
 use crate::wire::{Reply, Request};
@@ -1158,6 +1159,63 @@ fn ranges(ranges: Vec<ChunkRange>) -> Vec<ReadRange> {
 
 struct Client<M>(Arc<Node<M>>);
 
+impl<M: Membership> Client<M> {
+    /// Like [`StorageService::dispatch`]. Most reads are of one popular value,
+    /// whose checksum is known, so its bytes are not even looked at.
+    async fn serve(&self, packet: &MessagePacket) -> Result<MessagePacket> {
+        let (response, hot) = match packet.header.method_id {
+            ReadChunks::METHOD_ID => {
+                let request = ReadChunks::decode_request(packet)?;
+                let Some((_, hot)) = self.hot(&request.at, &request.ranges) else {
+                    let result = self.read_chunks(request).await;
+                    return ReadChunks::encode_response(packet, result);
+                };
+                let values = vec![Some(hot.data.clone())];
+                let result = Ok(ChunksRead { values });
+                (ReadChunks::encode_response(packet, result), hot)
+            }
+            ReadVersions::METHOD_ID => {
+                let request = ReadVersions::decode_request(packet)?;
+                let known = request.flags & !ReadVersions::BACKGROUND == 0;
+                let hot = self.hot(&request.at, &request.ranges);
+                let Some((epoch, hot)) = hot.filter(|_| known) else {
+                    let result = self.read_versions(request).await;
+                    return ReadVersions::encode_response(packet, result);
+                };
+                if request.flags & ReadVersions::BACKGROUND == 0 {
+                    let accesses = &epoch.core.target.accesses;
+                    accesses.record(request.ranges.iter().map(|range| &range.chunk));
+                }
+                let values = vec![ChunkVersion {
+                    version: hot.version,
+                    content: ChunkContent::Data(hot.data.clone()),
+                }];
+                let result = Ok(VersionsRead { values });
+                (ReadVersions::encode_response(packet, result), hot)
+            }
+            _ => return self.dispatch(packet).await,
+        };
+        let mut response = response?;
+        if let Some(crc) = hot.crc {
+            response.payload.know(&hot.data, crc);
+        }
+        Ok(response)
+    }
+
+    fn hot(&self, at: &ChainEpoch, ranges: &[ChunkRange]) -> Option<(Arc<Epoch>, Hot)> {
+        let [range] = ranges else {
+            return None;
+        };
+        let epoch = self.0.epoch(at.chain, Some(at.version)).ok()?;
+        let hot = epoch.hot(&ReadRange {
+            id: range.chunk.clone(),
+            offset: range.offset,
+            len: range.len,
+        })?;
+        Some((epoch, hot))
+    }
+}
+
 impl<M: Membership> StorageService for Client<M> {
     async fn query_chunk(&self, request: QueryChunk) -> Result<ChunkMetadata> {
         let epoch = self.0.epoch(request.chain, None)?;
@@ -1489,7 +1547,7 @@ impl<M: Membership> StorageServer<M> {
                 let node = Arc::clone(&service);
                 async move {
                     let _call = node.calls.read().await;
-                    Client(Arc::clone(&node)).dispatch(&packet).await
+                    Client(Arc::clone(&node)).serve(&packet).await
                 }
             },
         )

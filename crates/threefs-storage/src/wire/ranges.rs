@@ -6,6 +6,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use threefs_core::{ChunkId, ChunkVer, Result};
+use threefs_proto::RawPayload;
 
 use super::{MAX_KEY, SCHEMA, get_id, invalid, put_id};
 use crate::{MAX_BATCH_READS, MAX_DESCRIPTOR, MAX_VALUE, ReadRange, batch};
@@ -41,7 +42,7 @@ pub enum ReadPart {
     },
 }
 
-fn count(input: &mut Bytes) -> Result<usize> {
+fn count(input: &mut impl Buf) -> Result<usize> {
     let n = usize::from(input.try_get_u16().map_err(|_| invalid())?);
     if !(1..=MAX_BATCH_READS).contains(&n) {
         return Err(invalid());
@@ -96,18 +97,25 @@ pub(super) fn read_ranges(first: &[u8], input: &mut Bytes) -> Result<Vec<ReadRan
 /// A partial frame never leaves the replica, even if the last lookup fails.
 pub struct BatchEncoder<'a> {
     remaining: &'a [ReadRange],
+    /// What comes before `out`.
+    done: Vec<Bytes>,
     out: BytesMut,
 }
+
+/// Larger data is not copied into the reply.
+pub const SHARED_BYTES: usize = 8 << 10;
 
 impl<'a> BatchEncoder<'a> {
     pub fn new(ranges: &'a [ReadRange]) -> Result<Self> {
         batch::validate(ranges)?;
-        let payload: usize = ranges.iter().map(|r| r.len as usize).sum();
+        let copied = ranges.iter().map(|r| r.len as usize);
+        let payload: usize = copied.filter(|len| *len < SHARED_BYTES).sum();
         let mut out = BytesMut::with_capacity(3 + 9 * ranges.len() + payload);
         out.put_u8(SCHEMA);
         out.put_u16(ranges.len() as u16);
         Ok(Self {
             remaining: ranges,
+            done: Vec::new(),
             out,
         })
     }
@@ -156,21 +164,27 @@ impl<'a> BatchEncoder<'a> {
         }
         if let Some(data) = bytes {
             out.put_u32(data.len() as u32);
-            out.put_slice(data);
+            if data.len() < SHARED_BYTES {
+                out.put_slice(data);
+            } else {
+                self.done.extend([out.split().freeze(), data.clone()]);
+            }
         }
         self.remaining = rest;
         Ok(())
     }
 
-    pub fn finish(self) -> Result<Bytes> {
+    /// Most replies stay within the process, so nothing is checksummed yet.
+    pub fn finish(mut self) -> Result<RawPayload> {
         if !self.remaining.is_empty() {
             return Err(invalid());
         }
-        Ok(self.out.freeze())
+        self.done.push(self.out.freeze());
+        Ok(RawPayload::from_pieces(self.done))
     }
 }
 
-pub(super) fn decode_reply(input: &mut Bytes) -> Result<Vec<ReadPart>> {
+pub(super) fn decode_reply(input: &mut impl Buf) -> Result<Vec<ReadPart>> {
     let n = count(input)?;
     let mut parts = Vec::with_capacity(n);
     let mut remaining = MAX_VALUE;
@@ -191,23 +205,23 @@ pub(super) fn decode_reply(input: &mut Bytes) -> Result<Vec<ReadPart>> {
             DIRTY | DIRTY_FLOOR => ReadPart::Dirty(version),
             SEALED => {
                 let len = input.try_get_u32().map_err(|_| invalid())? as usize;
-                if len > MAX_DESCRIPTOR || len > input.len() {
+                if len > MAX_DESCRIPTOR || len > input.remaining() {
                     return Err(invalid());
                 }
                 ReadPart::Sealed {
                     version: version.ok_or_else(invalid)?,
-                    descriptor: input.split_to(len),
+                    descriptor: input.copy_to_bytes(len),
                 }
             }
             LIVE => {
                 let len = input.try_get_u32().map_err(|_| invalid())? as usize;
                 remaining = remaining.checked_sub(len).ok_or_else(invalid)?;
-                if len > input.len() {
+                if len > input.remaining() {
                     return Err(invalid());
                 }
                 ReadPart::Clean {
                     version,
-                    data: Some(input.split_to(len)),
+                    data: Some(input.copy_to_bytes(len)),
                 }
             }
             _ => ReadPart::Clean {

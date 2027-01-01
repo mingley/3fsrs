@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::iter::once;
 use std::pin::Pin;
 use std::task::Poll;
 
@@ -31,7 +32,7 @@ const MAX_SPARE_BUFFERS: usize = 7;
 /// one for a frame that fills at least a quarter of it.
 const MAX_SPARE_LARGE: usize = 2 * 1024 * 1024;
 const MAX_WASTE: usize = 4;
-/// Two slices per frame. This is far below every platform's vector limit.
+/// Usually two per frame. This is far below every platform's vector limit.
 const MAX_SLICES: usize = 64;
 
 pub(super) struct FrameReader {
@@ -261,26 +262,28 @@ impl<T> FrameWriter<T> {
             }
             retry = true;
             // Do not clear the entire array for a single frame.
-            let mut one = [IoSlice::new(&[]); 2];
+            let mut few = [IoSlice::new(&[]); 4];
             let mut many;
             let slices = if self.frames.len() == 1 {
-                &mut one[..]
+                &mut few[..]
             } else {
                 many = [IoSlice::new(&[]); MAX_SLICES];
                 &mut many[..]
             };
-            let mut count = 0;
             let mut skip = self.written;
-            for frame in self.frames.iter().take(MAX_SLICES / 2) {
-                for part in [&frame.header[..], frame.packet.payload.wire_bytes()] {
-                    let part = &part[skip.min(part.len())..];
-                    skip = skip.saturating_sub(HEADER_LEN);
-                    if !part.is_empty() {
-                        slices[count] = IoSlice::new(part);
-                        count += 1;
-                    }
-                }
-                skip = 0;
+            let parts = self.frames.iter().flat_map(|frame| {
+                let pieces = frame.packet.payload.wire_pieces();
+                once(&frame.header[..]).chain(pieces.iter().map(|piece| &piece[..]))
+            });
+            let parts = parts.filter_map(|part| {
+                let skipped = skip.min(part.len());
+                skip -= skipped;
+                Some(&part[skipped..]).filter(|left| !left.is_empty())
+            });
+            let mut count = 0;
+            for (slice, part) in slices.iter_mut().zip(parts) {
+                *slice = IoSlice::new(part);
+                count += 1;
             }
             Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..count])
         });
@@ -305,7 +308,7 @@ impl<T> FrameWriter<T> {
     fn advance(&mut self, bytes: usize) {
         self.written += bytes;
         while let Some(front) = self.frames.front() {
-            let len = HEADER_LEN + front.packet.payload.wire_bytes().len();
+            let len = HEADER_LEN + front.packet.payload.wire_len();
             if self.written < len {
                 break;
             }

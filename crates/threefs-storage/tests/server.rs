@@ -15,7 +15,7 @@ use threefs_net::{TcpTransport, Transport};
 use threefs_proto::services::{
     ChainEpoch, ChunkAccess, ChunkChange, ChunkContent, ChunkGuard, ChunkRange, ChunkRow,
     ChunkSummary, ChunkVersion, ExtendChunk, ListAccesses, ListChunks, QueryChunk, QueryEpoch,
-    ReadVersions, RemoveChunk, ReplaceChunk, TruncateChunk, WriteChunk,
+    ReadChunks, ReadVersions, RemoveChunk, ReplaceChunk, TruncateChunk, WriteChunk,
 };
 use threefs_proto::{MessagePacket, ServiceId};
 use threefs_storage::{StorageServer, format_target};
@@ -795,6 +795,62 @@ async fn eventually_written(c: &Cluster, head: u32, sequence: u64, data: &str) {
         }
     }
     panic!("the chain did not continue without the lost disk");
+}
+
+/// Large values come straight from memory the second time, and look the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_reads_of_large_values_return_the_same_bytes() -> Result<()> {
+    let layout = threefs_chunk::EngineConfig {
+        max_chunk: 1 << 20,
+        regions: 17,
+    };
+    let c = Cluster::with_layout("large", 3, layout).await?;
+    for (sequence, len) in (1..).zip([8191, 8192, 70_000, 600_000]) {
+        let value: Bytes = (0..len).map(|i: u32| (i * 31 % 253) as u8).collect();
+        let chunk = ChunkId::new(len.to_be_bytes());
+        let request = WriteChunk {
+            at: c.at(),
+            chunk: chunk.clone(),
+            tag: tag(1, sequence),
+            flags: 0,
+            offset: 0,
+            data: value.clone(),
+        };
+        let version = call(c.servers[&1].addresses().0, &request).await?.version;
+        for (offset, size) in [
+            (0, len),
+            (0, 1 << 20),
+            (5, len / 2),
+            (len - 9, 20),
+            (len, 1),
+        ] {
+            let end = len.min(offset + size);
+            let expected = value.slice(offset as usize..end as usize);
+            let ranges = vec![ChunkRange {
+                chunk: chunk.clone(),
+                offset,
+                len: size.min(threefs_storage::MAX_VALUE as u32),
+            }];
+            for round in 0..9 {
+                let server = c.servers[&(round % 3 + 1)].addresses().0;
+                let request = ReadChunks {
+                    at: c.at(),
+                    ranges: ranges.clone(),
+                };
+                let read = call(server, &request).await?;
+                assert!(read.values == [Some(expected.clone())]);
+                let request = ReadVersions {
+                    at: c.at(),
+                    flags: 0,
+                    ranges: ranges.clone(),
+                };
+                let content = ChunkContent::Data(expected.clone());
+                let read = call(server, &request).await?;
+                assert!(read.values == [ChunkVersion { version, content }]);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Each replica reports the client reads that it served itself, and keeps

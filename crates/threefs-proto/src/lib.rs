@@ -23,8 +23,14 @@
 pub mod protocol;
 pub mod services;
 
+use std::slice::from_ref;
+use std::sync::{Arc, OnceLock};
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use threefs_core::{ImplementationState, Result, StatusCode, SubsystemInfo, ThreeFsError, crc32c};
+use threefs_core::{
+    ImplementationState, Result, StatusCode, SubsystemInfo, ThreeFsError, crc32c, crc32c_combine,
+    crc32c_extend,
+};
 
 const MAGIC: &[u8; 4] = b"3FRS";
 pub const PROTOCOL_MAJOR_VERSION: u8 = 1;
@@ -159,25 +165,106 @@ impl MessageHeader {
 /// Immutable serialized content. Cloning shares the logical bytes and optional
 /// compressed bytes. Neither a new request ID nor a new deadline requires
 /// re-checksumming the body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RawPayload {
-    plain: Bytes,
+    plain: Plain,
     compressed: Option<Bytes>,
-    wire_crc: u32,
+}
+
+#[derive(Debug, Clone)]
+enum Plain {
+    Whole {
+        bytes: Bytes,
+        /// Of what goes over the wire.
+        crc: u32,
+    },
+    Parts(Arc<Parts>),
+}
+
+/// Pieces that follow each other. Most payloads in this form are sent as they
+/// are, or never leave the process. The rest is made when someone asks for it.
+#[derive(Debug)]
+struct Parts {
+    /// None of them is empty.
+    pieces: Vec<Bytes>,
+    /// What [`RawPayload::know`] was told, by position.
+    known: Vec<(usize, u32)>,
+    len: usize,
+    crc: OnceLock<u32>,
+    whole: OnceLock<Bytes>,
 }
 
 impl<T: Into<Bytes>> From<T> for RawPayload {
     fn from(value: T) -> Self {
-        let plain = value.into();
+        let bytes = value.into();
         Self {
-            wire_crc: crc32c(&plain),
-            plain,
+            plain: Plain::Whole {
+                crc: crc32c(&bytes),
+                bytes,
+            },
             compressed: None,
         }
     }
 }
 
+impl PartialEq for RawPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.compressed == other.compressed && self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for RawPayload {}
+
 impl RawPayload {
+    /// The concatenation of these pieces, without copying them. Its checksum is
+    /// not computed before [`Self::seal`].
+    #[must_use]
+    pub fn from_pieces(mut pieces: Vec<Bytes>) -> Self {
+        pieces.retain(|piece| !piece.is_empty());
+        Self {
+            plain: Plain::Parts(Arc::new(Parts {
+                len: pieces.iter().map(Bytes::len).sum(),
+                pieces,
+                known: Vec::new(),
+                crc: OnceLock::new(),
+                whole: OnceLock::new(),
+            })),
+            compressed: None,
+        }
+    }
+
+    /// Compute the checksum now, if it is not known yet. It is then shared by
+    /// all clones. Encoding a header does the same, maybe on a busier task.
+    pub fn seal(&self) -> u32 {
+        match &self.plain {
+            Plain::Whole { crc, .. } => *crc,
+            Plain::Parts(parts) => *parts.crc.get_or_init(|| {
+                let pieces = parts.pieces.iter().enumerate();
+                pieces.fold(0, |crc, (at, piece)| {
+                    match parts.known.iter().find(|(known, _)| *known == at) {
+                        Some((_, sum)) => crc32c_combine(crc, *sum, piece.len() as u64),
+                        None => crc32c_extend(crc, piece),
+                    }
+                })
+            }),
+        }
+    }
+
+    /// The CRC32C of `data` is already known. This saves [`Self::seal`] from
+    /// reading it, if this very memory is one of the pieces and nobody else has
+    /// this payload yet. The receiver would notice a wrong value.
+    pub fn know(&mut self, data: &Bytes, crc: u32) {
+        if let Plain::Parts(parts) = &mut self.plain
+            && let Some(parts) = Arc::get_mut(parts)
+            && let Some(at) = parts
+                .pieces
+                .iter()
+                .position(|piece| piece.as_ptr() == data.as_ptr() && piece.len() == data.len())
+        {
+            parts.known.push((at, crc));
+        }
+    }
+
     /// Prepare a reusable LZ4 block. Keep the original representation if the
     /// compressed block would not save any bytes.
     pub fn compressed(value: impl Into<Bytes>) -> Result<Self> {
@@ -190,8 +277,10 @@ impl RawPayload {
             return Ok(Self::from(plain));
         }
         Ok(Self {
-            wire_crc: crc32c(&compressed),
-            plain,
+            plain: Plain::Whole {
+                crc: crc32c(&compressed),
+                bytes: plain,
+            },
             compressed: Some(compressed.into()),
         })
     }
@@ -201,20 +290,61 @@ impl RawPayload {
         self.compressed.is_some()
     }
 
+    /// The logical bytes in one piece. This copies them the first time if they
+    /// are not.
     #[must_use]
     pub fn bytes(&self) -> &Bytes {
-        &self.plain
+        match &self.plain {
+            Plain::Whole { bytes, .. } => bytes,
+            Plain::Parts(parts) => match &parts.pieces[..] {
+                [one] => one,
+                pieces => parts.whole.get_or_init(|| pieces.concat().into()),
+            },
+        }
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.plain
+        self.bytes()
+    }
+
+    /// The logical bytes in the pieces in which they are at hand.
+    #[must_use]
+    pub fn pieces(&self) -> &[Bytes] {
+        match &self.plain {
+            Plain::Whole { bytes, .. } => from_ref(bytes),
+            Plain::Parts(parts) => &parts.pieces,
+        }
+    }
+
+    /// Number of logical bytes.
+    #[must_use]
+    #[allow(clippy::len_without_is_empty)] // nobody asks
+    pub fn len(&self) -> usize {
+        match &self.plain {
+            Plain::Whole { bytes, .. } => bytes.len(),
+            Plain::Parts(parts) => parts.len,
+        }
     }
 
     /// The representation that follows the header in a frame.
     #[must_use]
     pub fn wire_bytes(&self) -> &[u8] {
-        self.compressed.as_ref().unwrap_or(&self.plain)
+        self.compressed.as_ref().unwrap_or_else(|| self.bytes())
+    }
+
+    /// The same without copying anything.
+    #[must_use]
+    pub fn wire_pieces(&self) -> &[Bytes] {
+        match &self.compressed {
+            Some(wire) => from_ref(wire),
+            None => self.pieces(),
+        }
+    }
+
+    #[must_use]
+    pub fn wire_len(&self) -> usize {
+        self.compressed.as_ref().map_or(self.len(), Bytes::len)
     }
 
     fn decode(wire: Bytes, compressed: bool, len: usize, wire_crc: u32) -> Result<Self> {
@@ -229,9 +359,11 @@ impl RawPayload {
                 return Err(invalid("incorrect uncompressed RPC length"));
             }
             return Ok(Self {
-                plain: wire,
+                plain: Plain::Whole {
+                    bytes: wire,
+                    crc: wire_crc,
+                },
                 compressed: None,
-                wire_crc,
             });
         }
         // Version 1 only sends beneficial compression. Reject impossible LZ4
@@ -246,10 +378,72 @@ impl RawPayload {
             return Err(invalid("incorrect decompressed RPC length"));
         }
         Ok(Self {
-            plain: plain.into(),
+            plain: Plain::Whole {
+                bytes: plain.into(),
+                crc: wire_crc,
+            },
             compressed: Some(wire),
-            wire_crc,
         })
+    }
+}
+
+/// Reads a payload across its pieces. [`Buf::copy_to_bytes`] shares what lies
+/// within one of them.
+pub struct PieceReader {
+    /// Not empty unless this is the end.
+    front: Bytes,
+    rest: std::vec::IntoIter<Bytes>,
+    remaining: usize,
+}
+
+impl PieceReader {
+    #[must_use]
+    pub fn new(payload: &RawPayload) -> Self {
+        let mut rest = payload.pieces().to_vec().into_iter();
+        Self {
+            front: rest.next().unwrap_or_default(),
+            rest,
+            remaining: payload.len(),
+        }
+    }
+
+    fn settle(&mut self) {
+        if self.front.is_empty() {
+            self.front = self.rest.next().unwrap_or_default();
+        }
+    }
+}
+
+impl Buf for PieceReader {
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &self.front
+    }
+
+    fn advance(&mut self, mut count: usize) {
+        assert!(count <= self.remaining, "advanced past the end");
+        self.remaining -= count;
+        while count > 0 {
+            let step = count.min(self.front.len());
+            self.front.advance(step);
+            self.settle();
+            count -= step;
+        }
+    }
+
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        if len <= self.front.len() {
+            let bytes = self.front.split_to(len);
+            self.remaining -= len;
+            self.settle();
+            return bytes;
+        }
+        let mut bytes = BytesMut::with_capacity(len);
+        bytes.put(self.take(len));
+        bytes.freeze()
     }
 }
 
@@ -312,16 +506,21 @@ impl MessagePacket {
     /// Encode only the fixed-size header. The second slice can be passed
     /// directly to a vectored writer, even for cached compressed snapshots.
     pub fn encode_parts(&self) -> Result<([u8; HEADER_LEN], &[u8])> {
+        Ok((self.encode_header()?, self.payload.wire_bytes()))
+    }
+
+    /// Only the header. The [pieces](RawPayload::wire_pieces) of the payload
+    /// have to follow.
+    pub fn encode_header(&self) -> Result<[u8; HEADER_LEN]> {
         let h = self.header;
-        let wire = self.payload.wire_bytes();
-        let len = self.payload.as_bytes().len();
+        let len = self.payload.len();
         h.validate(len)?;
         if h.status.is_some() {
             self.diagnostic()?;
         }
         let mut header = [0; HEADER_LEN];
         let mut out = &mut header[..];
-        out.put_u32((HEADER_LEN - 4 + wire.len()) as u32);
+        out.put_u32((HEADER_LEN - 4 + self.payload.wire_len()) as u32);
         out.put_slice(MAGIC);
         out.put_u8(PROTOCOL_MAJOR_VERSION);
         out.put_u8(PROTOCOL_MINOR_VERSION);
@@ -339,18 +538,20 @@ impl MessagePacket {
         out.put_u64(h.trace_id);
         out.put_u64(h.trace_micros);
         out.put_u32(len as u32);
-        out.put_u32(self.payload.wire_crc);
+        out.put_u32(self.payload.seal());
         let checksum = crc32c(&header[..HEADER_LEN - 4]);
         header[HEADER_LEN - 4..].copy_from_slice(&checksum.to_be_bytes());
-        Ok((header, wire))
+        Ok(header)
     }
 
     /// Coalesce a packet for transports requiring a contiguous frame.
     pub fn encode(&self) -> Result<Bytes> {
-        let (header, body) = self.encode_parts()?;
-        let mut frame = BytesMut::with_capacity(HEADER_LEN + body.len());
+        let header = self.encode_header()?;
+        let mut frame = BytesMut::with_capacity(HEADER_LEN + self.payload.wire_len());
         frame.extend_from_slice(&header);
-        frame.extend_from_slice(body);
+        for piece in self.payload.wire_pieces() {
+            frame.extend_from_slice(piece);
+        }
         Ok(frame.freeze())
     }
 

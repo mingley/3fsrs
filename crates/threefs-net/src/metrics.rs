@@ -382,7 +382,7 @@ pub(crate) fn outcome(
     match result {
         Ok(packet) => match packet.header.status {
             Some(code) => Err(code),
-            None => Ok(packet.payload.as_bytes().len()),
+            None => Ok(packet.payload.len()),
         },
         Err(error) => Err(error.code()),
     }

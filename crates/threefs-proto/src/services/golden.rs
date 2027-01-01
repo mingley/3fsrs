@@ -77,6 +77,9 @@ fn add<T: Body>(name: &str, since: u8, out: &mut Messages) {
                 wire::encode(protocol::CURRENT, since, &value).unwrap(),
                 bytes
             );
+            // Referring to data instead of copying it changes nothing.
+            let pieces = wire::pieces(number, since, &value).unwrap();
+            assert_eq!(pieces.bytes(), &bytes);
             let read: T = wire::decode(&bytes).unwrap();
             assert_eq!(wire::encode(number, since, &read).unwrap(), bytes);
             if !seen.contains(&bytes) {

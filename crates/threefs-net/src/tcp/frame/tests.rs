@@ -2,7 +2,7 @@ use std::io;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use threefs_proto::{MAX_PAYLOAD_LEN, ServiceId};
+use threefs_proto::{MAX_PAYLOAD_LEN, RawPayload, ServiceId};
 use tokio::io::AsyncWriteExt;
 
 use super::*;
@@ -75,6 +75,17 @@ impl AsyncWrite for Trickle {
 async fn short_writes_never_lose_or_repeat_bytes_across_frames() -> Result<()> {
     // More frames than one vectored write takes, some without a payload.
     let packets: Vec<_> = (0..40).map(|i| packet(i, i as usize % 4 * 50)).collect();
+    // Some in pieces, one of them in more than one write takes.
+    let in_pieces = |(i, mut packet): (usize, MessagePacket)| {
+        let size = [1000, 7, if i == 9 { 1 } else { 20 }][i % 3];
+        let bytes = packet.payload.bytes().clone();
+        let pieces = bytes.chunks(size).map(|piece| bytes.slice_ref(piece));
+        packet.payload = RawPayload::from_pieces(pieces.collect());
+        packet
+    };
+    let mut packets = packets;
+    packets[9] = packet(9, 150);
+    let packets: Vec<_> = packets.into_iter().enumerate().map(in_pieces).collect();
     let mut expected = Vec::new();
     for packet in &packets {
         expected.extend_from_slice(&packet.encode()?);

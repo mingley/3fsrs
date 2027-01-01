@@ -333,6 +333,72 @@ less processor time with 64 callers, so they share too. Writes above 96 KiB do n
 One thread would then copy and checksum megabytes in a row, and there was no
 measurable gain.
 
+## Through storage servers and the client
+
+`chain_load` has neither storage servers nor the client in its way.
+[`networked_load`](../crates/threefs-storage/examples/networked_load.rs) goes
+through both: a `StorageClient` in one process, and three servers in another,
+over loopback TCP on the same four processors. Where the time of the servers went
+in revision `7723f17`, in percent of their processor time, in memory:
+
+| Operation | Callers | Own code, tokio | Copies, user space | Copies, sockets | CRC | TCP | Switches, wakeups | Spin locks (wakeups or TCP) | Allocation | Page cache | Other kernel |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| read 4 KiB | 64 | 30 | 8 | 3 | 2 | 14 | 14 | 6 | 14 | 1 | 8 |
+| read 64 KiB | 64 | 16 | 17 | 11 | 5 | 16 | 7 | 14 | 8 | 0 | 6 |
+| read 512 KiB | 16 | 9 | 33 | 11 | 6 | 12 | 9 | 10 | 3 | 0 | 6 |
+| write 4 KiB | 64 | 35 | 5 | 2 | 1 | 10 | 17 | 8 | 11 | 4 | 7 |
+| write 64 KiB | 16 | 21 | 8 | 8 | 6 | 8 | 16 | 8 | 7 | 12 | 8 |
+| write 512 KiB | 16 | 10 | 10 | 15 | 13 | 8 | 9 | 6 | 3 | 20 | 7 |
+| write 4 KiB, disk | 64 | 30 | 4 | 2 | 2 | 10 | 18 | 9 | 8 | 8 | 11 |
+
+A server copied every value it read twice, once into the reply of its own replica
+and once into the reply to the client, and computed a CRC over each copy. Large
+values also took a thread, because of the copies. Now a payload can consist of
+several pieces of memory that go out with one system call, so data is only referred
+to. A single value that is in memory is answered at once, and the CRC of a whole
+one is remembered with it, so that its bytes are not even looked at. The bytes on
+the wire are the same.
+
+Reads of 64 keys per second, medians of seven alternating one-second runs, with
+ranges in parentheses. Processor time is that of the servers for one read.
+
+| Value | Callers | Before, ops/s | Now, ops/s | Ratio | p99 before, us | p99 now, us | CPU before, us | now, us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 20,410 (19,812–21,420) | 21,543 (20,820–22,250) | 1.06 | 78 | 74 | 27 | 24 |
+| 4 KiB | 16 | 94,836 (92,331–96,429) | 109,150 (104,448–114,613) | 1.15 | 476 | 419 | 18 | 13 |
+| 4 KiB | 64 | 129,914 (124,889–131,616) | 144,601 (142,267–146,702) | 1.11 | 1,384 | 1,233 | 15 | 12 |
+| 64 KiB | 1 | 13,196 (12,515–13,695) | 15,032 (14,454–15,528) | 1.14 | 114 | 100 | 45 | 35 |
+| 64 KiB | 16 | 45,809 (45,411–46,639) | 55,452 (54,401–56,039) | 1.21 | 1,044 | 853 | 36 | 24 |
+| 64 KiB | 64 | 49,476 (48,564–50,657) | 58,832 (57,240–61,008) | 1.19 | 3,478 | 3,171 | 42 | 29 |
+| 512 KiB | 1 | 1,609 (1,551–1,765) | 5,241 (4,226–5,496) | 3.26 | 869 | 270 | 422 | 122 |
+| 512 KiB | 16 | 7,118 (6,997–7,267) | 10,946 (10,715–11,174) | 1.54 | 5,240 | 4,087 | 348 | 154 |
+| 512 KiB | 64 | 6,539 (6,315–6,689) | 11,129 (10,927–11,463) | 1.70 | 21,617 | 13,210 | 372 | 141 |
+
+With four chains the gains are the same (1.11, 1.22 and 1.50 for 4 KiB with 64
+callers and for the others with 16). With 400 values of 512 KiB, more than the cache
+of a replica holds, they are 1.40 in memory and 1.51 on disk, and with 4,000 of 64
+KiB 1.10 (five to seven runs). Writes and patches did not change, in memory or on
+disk: medians differ by up to 5% in both directions. One case, 64 KiB from one
+caller, seemed to lose 16%. In 15 more rounds, the difference was no larger than
+between two copies of the old program. Clients spend 10 to 20% less processor time
+on a 512 KiB write, as they no longer copy it either.
+
+Tried and dropped:
+
+- Leaving out only the copies. That gave 1.3 to 2.2 at 512 KiB but nothing at 64
+  KiB, because the CRC was then the first to fetch the value from main memory and
+  took as long as the copy had.
+- Growing the receive buffer of a large frame in one step instead of three. 512 KiB
+  writes from 16 callers gained 4% with overlapping ranges. It would weaken the limit
+  on memory that a peer can claim by announcing a length.
+- Checksumming the reply that is kept with a cached image only when it is sent.
+  No measurable gain.
+
+What is left of a 512 KiB write is mostly the kernel: sockets, the page cache and
+syncs. For small writes it is the number of steps, each a wakeup and a few
+allocations: 17 system calls and 2.5 switches for a 4 KiB write at three replicas
+with 64 callers, and 64 and 17 with one.
+
 ## Reproduce
 
 ```sh
@@ -343,6 +409,10 @@ cargo build --release --locked -p threefs-chunk --example engine_load
 target/release/examples/engine_load DIRECTORY 65536 16 128 500 buffered
 bench/upstream/target/release/upstream-engine-load DIRECTORY 65536 16 128 500 buffered
 ```
+
+For the client and three servers, `networked_load 1 read 65536 16` from
+`threefs-storage` takes seconds, the operation, bytes and callers, then chains and
+keys if wanted. TMPDIR chooses the disk.
 
 For the log, `log_bench DIRECTORY 10000 400000 64` takes live keys, overwrites and
 threads.
