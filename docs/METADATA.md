@@ -10,8 +10,8 @@ partitions.
 Do we need a separate database for metadata? No. One process with partitions
 gives correct transactions at a high rate, and it can replicate its log itself.
 What it needs from outside is a small register that says who is primary. The
-price is that all metadata has to fit in the memory of one server, where
-FoundationDB spreads it over many. Every operation goes through the
+price is that every server holds all metadata on its disk, where FoundationDB
+spreads it over many. Memory only has to hold what is in use. Every operation goes through the
 `TransactionalKv` trait, so another store can replace this one without a change
 to the POSIX code.
 
@@ -38,9 +38,40 @@ to the POSIX code.
 - **Retries are recognized.** A repeated creation finds its request ID in the
   entry. Removal, rename and truncation keep a record for ten minutes.
 
+- **Memory first, then sorted files.** See [below](#more-metadata-than-memory).
+
 A batch in the log carries its own offset, the store's identity and a CRC. A
 torn last batch is dropped at open. Damage before it is an error, never a
 silent loss.
+
+## More metadata than memory
+
+While everything fits into memory, every read is answered from there and nothing
+waits for a disk. Above the limit, `--memory MIB` or half of the machine's
+memory, a server gives up whole partitions, the least read ones first. Their
+entries then come from disk through a cache of 8 KiB blocks.
+
+- **Snapshots are incremental.** A snapshot writes the keys that changed since
+  the last one into one sorted file, and drops the log before it. It follows
+  each 256 MiB of log, whatever the size of the store. Before, it wrote
+  everything each time.
+- **Files are merged in the background,** the newest of similar size together.
+  Their number grows with the logarithm of the data. A Bloom filter for each
+  file lets most lookups read one block.
+- **What is in memory and not in a file** is only what changed since the last
+  snapshot. An entry leaves memory after the file that has it is on disk and
+  listed.
+- **Conflicts** are found without the old versions. A transaction remembers how
+  far its partition was when it read, and fails if what it read changed since
+  then, or if an entry left memory that could have.
+- **Another replica** gets the files as they are, in one stream.
+
+Filters and indexes stay in memory, about 1 to 2 percent of the data. Changes
+since the last snapshot also do, on top of the limit.
+
+Alternatives: RocksDB would be C++. Existing Rust stores would bring a second log
+and a second sync for each commit, or a tree that writes in place. Here the
+files never change, and the one log stays the only thing that a commit waits for.
 
 ## Files that are deleted while open
 
@@ -153,10 +184,13 @@ and later from another that does not know of the first attempt.
 | --- | --- |
 | Strict serializability with 1, 8 and 256 partitions | Concurrent list-append transactions. A checker rebuilds the dependency graph with real-time order and rejects any cycle |
 | The same across power loss | 12 seeds with 6 crashes each. A crash loses the sync, keeps random pages of the last batch, or keeps a prefix |
-| The same across failovers | Three replicas and six clients that also use replaced primaries. Random crashes, one-way partitions, lost and late messages, late or unanswered view changes, and torn log writes. At the end all copies must be equal. In 144 more fault schedules none of these checks failed |
+| The same across failovers | Three replicas and six clients that also use replaced primaries. Random crashes, one-way partitions, lost and late messages, late or unanswered view changes, and torn log writes. At the end all copies must be equal. The search with more seeds found three faults that the fixed seeds did not, see below |
 | Reads from backups | Half of the clients in the failover test also read from backups. Leaving out the question before a read, or the wait after it, makes the checker fail. A unit test covers logs that differ |
 | An isolated primary stops in time | It fails reads before another replica serves |
 | A lost disk is noticed | A backup that returns empty never becomes primary |
+| More metadata than memory | Random transactions with scans against a sorted map, with limits down to zero. The failover and power loss tests use random limits too |
+| An interrupted snapshot or merge | It stops at each step that changes a file, and then goes on or opens again. Nothing is lost, and no file is left over |
+| A copied snapshot | It can hold parts of later commits. The receiver answers nothing, and cannot be primary, before it has the rest |
 | A forgotten view is noticed | Copies refuse a record that is older than their own log, and an empty server that it names cannot overwrite them. After a recovery all data is there. Also with three servers and real managers |
 | Servers with real managers | Three servers over TCP replace a stopped primary, take it back as a backup, and record every change of the view |
 | Damage is detected | Corruption before the last batch must fail the open |
@@ -170,6 +204,20 @@ Removing the check of point reads, the check of range reads, or the wait for
 durability each made the serializability tests fail. So did confirming commits
 before the backups have them. Ignoring the lease, or taking over without the
 grace period, failed the test of the isolated primary.
+
+The memory limit came with 15 deliberate mistakes, such as forgetting the keys of
+a failed snapshot. Five of them passed at first and led to more tests. Now each
+makes a test fail. Running the failover test with more seeds then found three
+real faults, each in one of several hundred schedules:
+
+- A backup that had received a snapshot did not save some later changes, and
+  fell back to older values once they left memory. This was new.
+- A backup could answer from a snapshot that held only a part of a commit. This
+  was possible before as well.
+- A first primary that stopped twice before its first log entry took its empty
+  directory for a lost disk.
+
+With all three fixed, about 4,100 schedules ran without a failure.
 
 ## Experiment: 256 partitions against 1
 
@@ -252,6 +300,32 @@ The result holds where it should:
   4 cores.
 - One busy directory is still one partition, and gains nothing. It takes about
   100,000 durable creations per second.
+
+## Results with more metadata than memory
+
+`meta_big` fills a store with 10 million files in 10,000 directories, and runs 64
+clients in the server's process on 4 vCPUs. `hot` uses 1% of the directories. The
+files take 1.9 GiB on disk, and 4.0 GiB of tables in memory. Operations per
+second with median and p99 latency:
+
+| Limit | `stat`, hot | `stat`, any file | List 100, any directory | Create, any directory |
+| --- | ---: | ---: | ---: | ---: |
+| Everything fits | 859 k, 4 µs, 12 µs | 558 k, 7 µs, 21 µs | 25.7 k, 143 µs, 307 µs | 156 k, 336 µs, 1.2 ms |
+| 1024 MiB | 406 k, 9 µs, 25 µs | 165 k, 21 µs, 150 µs | 13.9 k, 309 µs, 510 µs | 121 k, 413 µs, 2.3 ms |
+| 256 MiB | 353 k, 11 µs, 26 µs | 146 k, 25 µs, 65 µs | 11.1 k, 369 µs, 489 µs | 107 k, 449 µs, 3.2 ms |
+| 256 MiB, 1.3 GiB with the kernel's cache | 323 k, 11 µs, 28 µs | 36 k, 1.6 ms, 5.9 ms | 8.1 k, 477 µs, 68 ms | 99 k, 491 µs, 3.2 ms |
+
+In the second and third row the kernel still had the files in its own cache. The
+last row limits that as well, so most reads of any file reach the virtual disk.
+These are single runs of 8 seconds, with a noise of about 20%.
+
+A start takes 7.8 s when everything is loaded, and 0.5 s with 256 MiB. The
+process used 250 MiB after that start, and 850 to 900 MiB after the creations.
+
+When everything fits, this costs little. Against the version before, over three
+alternating rounds with 64 clients, listings were 3 to 5 percent slower, and
+other operations within noise. In shorter runs, before the first snapshot, listings
+were up to 17 percent slower.
 
 ## Cost of replication
 
@@ -351,7 +425,7 @@ is for is not measured: many storage servers behind one metadata primary.
 ## No cache directory for metadata
 
 DeepSeek's service coordinates caches that its servers keep in front of
-FoundationDB. Here every server has all metadata in memory, and a backup confirms
+FoundationDB. Here every server has all metadata itself, and a backup confirms
 with the primary that its copy is current. There is no cache to coordinate.
 Reports of open files are kept by the primary.
 
@@ -365,8 +439,11 @@ Reports of open files are kept by the primary.
 - One primary makes all changes. More servers add safety and faster reads, not
   faster changes. The file client [spreads its reads](FILE_CLIENT.md#metadata-from-every-server)
   while the primary is busy.
-- All metadata has to fit in memory. A file with a short name takes
-  about 550 bytes, so 64 GiB hold roughly 120 million files.
+- Every server has all metadata on its disk, about 200 bytes for a file with a
+  short name. In memory it takes about 420 bytes, and up to 550 with what the
+  allocator adds. What does not fit is slower, see above.
+- A partition is in memory as a whole or not at all. One very large directory
+  cannot be there in part, only its most used blocks.
 - `threefs meta run` places new files by the cluster's current chain table. It
   keeps the last known one while no manager answers.
 - `threefs meta run` removes the data of deleted files, 64 files at a time. Files

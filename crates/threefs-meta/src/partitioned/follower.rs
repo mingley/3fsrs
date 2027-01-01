@@ -10,8 +10,8 @@ use std::thread::JoinHandle;
 use threefs_core::{Result, StatusCode, ThreeFsError};
 
 use super::backup::Backup;
-use super::checkpoint::View;
 use super::log::{self, Batch, Journal, Log, Quorum};
+use super::tables::View;
 use super::{LogOptions, PartitionedKv, Tables, invalid};
 
 const INCOMING: &str = "incoming";
@@ -35,7 +35,7 @@ struct Incoming {
 
 struct Snapshotting {
     cancel: Arc<AtomicBool>,
-    thread: JoinHandle<Result<u64>>,
+    thread: JoinHandle<Result<()>>,
 }
 
 /// Batches reach the tables only after the disk, so the two always agree.
@@ -47,7 +47,6 @@ pub(super) struct Follower {
     backup: Arc<Backup>,
     options: LogOptions,
     logged: u64,
-    checkpoint_after: u64,
     snapshotting: Option<Snapshotting>,
     incoming: Option<Incoming>,
 }
@@ -63,13 +62,16 @@ impl Follower {
         partitions: usize,
         options: LogOptions,
     ) -> Result<Self> {
-        let tables = Arc::new(Tables::new(partitions)?);
+        let tables = Arc::new(Tables::new(partitions, options.memory_bytes)?);
         let lock = log::lock(root)?;
         let journal = Journal::recover(root, lock, Some(group), &tables, options)?;
         Ok(Self {
             root: root.to_owned(),
-            checkpoint_after: journal.checkpoint_after(&options),
-            backup: Arc::new(Backup::new(journal.last, journal.epochs.clone())),
+            backup: Arc::new(Backup::new(
+                journal.last,
+                journal.whole,
+                journal.epochs.clone(),
+            )),
             journal: Some(journal),
             tables,
             options,
@@ -160,25 +162,25 @@ impl Follower {
     }
 
     fn snapshot_when_due(&mut self, journal: &mut Journal) -> Result<()> {
-        if let Some(running) = self.snapshotting.take_if(|s| s.thread.is_finished())
-            && let Ok(Ok(bytes)) = running.thread.join()
-        {
-            self.checkpoint_after = self.options.checkpoint_bytes.max(bytes);
+        if let Some(running) = self.snapshotting.take_if(|s| s.thread.is_finished()) {
+            // The log keeps everything until the next one succeeds.
+            let _ = running.thread.join();
         }
-        if self.logged < self.checkpoint_after || self.snapshotting.is_some() {
+        if self.logged < self.options.checkpoint_bytes || self.snapshotting.is_some() {
             return Ok(());
         }
         self.logged = 0;
         journal.rotate()?;
         let cancel = Arc::new(AtomicBool::new(false));
-        let (root, store, position) = (self.root.clone(), journal.store, journal.last);
+        let (root, lock) = (self.root.clone(), Arc::clone(journal.lock()));
+        let position = journal.last;
         let epoch = journal.epochs.at(position).ok_or_else(broken)?;
         let (tables, stop) = (Arc::clone(&self.tables), Arc::clone(&cancel));
         let thread = std::thread::Builder::new()
             .name("meta-checkpoint".into())
             .spawn(move || {
-                let tables = View::Changing(&tables);
-                log::snapshot(&root, store, position, epoch, &tables, |_| {
+                let (view, end) = (View::Changing(&tables), (position, epoch));
+                log::snapshot(&root, &lock, &tables, view, end, |_| {
                     if stop.load(Ordering::Relaxed) {
                         return Err(broken());
                     }
@@ -193,6 +195,14 @@ impl Follower {
         if let Some(running) = self.snapshotting.take() {
             running.cancel.store(true, Ordering::Relaxed);
             let _ = running.thread.join();
+        }
+    }
+
+    /// Stop everything that writes files in the background.
+    fn rest(&mut self) {
+        self.stop_snapshot();
+        if let Some(levels) = self.tables.levels() {
+            levels.pause();
         }
     }
 
@@ -224,15 +234,18 @@ impl Follower {
         }
         incoming.file.sync_all()?;
         self.incoming = None;
-        self.stop_snapshot();
+        self.rest();
         let journal = self.journal.take().ok_or_else(broken)?;
-        let tables = Arc::new(Tables::new(self.tables.partitions.len())?);
+        let tables = Arc::new(Tables::new(self.tables.len(), self.tables.memory())?);
         let journal = journal.replace(&path, position, &tables, self.options)?;
         self.logged = 0;
-        self.checkpoint_after = journal.checkpoint_after(&self.options);
         self.tables = tables;
         self.backup.close();
-        self.backup = Arc::new(Backup::new(journal.last, journal.epochs.clone()));
+        self.backup = Arc::new(Backup::new(
+            journal.last,
+            journal.whole,
+            journal.epochs.clone(),
+        ));
         self.journal = Some(journal);
         Ok(())
     }
@@ -265,7 +278,7 @@ impl Follower {
 
 impl Drop for Follower {
     fn drop(&mut self) {
-        self.stop_snapshot();
+        self.rest();
         self.backup.close();
         if self.incoming.take().is_some() {
             let _ = fs::remove_file(self.root.join(INCOMING));

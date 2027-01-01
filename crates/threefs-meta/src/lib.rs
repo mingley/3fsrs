@@ -20,8 +20,8 @@ mod store;
 
 pub use kv::{KeyValue, MAX_KEY, MAX_TRANSACTION, MAX_VALUE, Transaction, TransactionalKv};
 pub use partitioned::{
-    Arbiter, LocalArbiter, LogEnd, LogOptions, PartitionedKv, PartitionedTransaction, Replica,
-    ReplicaNetwork, ReplicaOptions, TcpPeers, View, log_end, recovered_view,
+    Arbiter, KvStatus, LocalArbiter, LogEnd, LogOptions, PartitionedKv, PartitionedTransaction,
+    Replica, ReplicaNetwork, ReplicaOptions, TcpPeers, View, log_end, recovered_view,
 };
 pub use server::{MetaRole, MetaServer, MetaStatus};
 pub use store::{

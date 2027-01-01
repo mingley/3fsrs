@@ -39,6 +39,8 @@ use bytes::{Buf, Bytes};
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError, crc32c};
 use tokio::sync::{oneshot, watch};
 
+use super::levels::{Archive, Levels};
+use super::tables::View;
 use super::{Key, Tables, Write, checkpoint};
 
 const MAGIC: &[u8; 8] = b"3FMLOG\0\x02";
@@ -63,12 +65,24 @@ const MAX: u8 = 3;
 #[derive(Debug, Clone, Copy)]
 pub struct LogOptions {
     /// Snapshot the store once this many bytes were logged since the last
-    /// snapshot, or as many as that snapshot had if that is more. Replay work
-    /// at open is thereby at most proportional to the data.
+    /// snapshot. The open has to replay about as much.
     pub checkpoint_bytes: u64,
     /// Zero-fill the log this far ahead. Later syncs then do not have to
     /// journal a change of the file's size or extents.
     pub preallocate_bytes: u64,
+    /// How much data to keep in memory. What was changed since the last
+    /// snapshot, and 1% to 2% of everything else, come on top.
+    pub memory_bytes: u64,
+}
+
+/// Half of the machine's memory, or 4 GiB if that is unknown.
+fn default_memory() -> u64 {
+    let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total = info.lines().find_map(|line| {
+        let size = line.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?;
+        size.trim().parse::<u64>().ok()
+    });
+    total.map_or(4 << 30, |kilobytes| kilobytes << 9)
 }
 
 impl Default for LogOptions {
@@ -76,6 +90,7 @@ impl Default for LogOptions {
         Self {
             checkpoint_bytes: 256 << 20,
             preallocate_bytes: 8 << 20,
+            memory_bytes: default_memory(),
         }
     }
 }
@@ -332,10 +347,25 @@ pub(super) struct Journal {
     segment: Segment,
     pub(super) last: u64,
     pub(super) epochs: Epochs,
-    snapshot: checkpoint::Loaded,
+    snapshot: u64,
+    /// The snapshot can contain parts of the commits up to here. They are only
+    /// complete with this much of the log.
+    pub(super) whole: u64,
     lock: Arc<File>,
     fault: Faults,
 }
+
+/// A copy that stopped between a snapshot and the log that belongs to it.
+pub(super) fn incomplete() -> ThreeFsError {
+    ThreeFsError::new(
+        StatusCode::Unavailable,
+        "this metadata copy is incomplete, and has to get the rest from another one",
+    )
+}
+
+/// Exists from the first attempt to become primary of a new group until there
+/// is something in the log.
+const CLAIMED: &str = "claimed";
 
 /// Its presence means that a replacement of all files did not finish.
 const REPLACING: &str = "replacing";
@@ -354,7 +384,7 @@ pub(super) fn lock(root: &Path) -> Result<Arc<File>> {
 }
 
 fn remove_data(root: &Path) -> Result<()> {
-    for prefix in ["log", "checkpoint"] {
+    for prefix in ["log", "checkpoint", "run"] {
         for (_, path) in numbered(root, prefix)? {
             fs::remove_file(path)?;
         }
@@ -379,7 +409,15 @@ impl Journal {
             fs::remove_file(root.join(REPLACING))?;
             sync_directory(root)?;
         }
-        let snapshot = checkpoint::load(root, store, tables)?;
+        let _ = fs::remove_file(root.join("snapshot.new"));
+        let (levels, snapshot) = Levels::open(root, store)?;
+        let levels = Arc::new(levels);
+        tables.attach(Arc::clone(&levels))?;
+        if let Some(path) = &snapshot.old {
+            checkpoint::load(path, store, snapshot.position, |key, entry| {
+                tables.restore(key, entry);
+            })?;
+        }
         let segments = numbered(root, "log")?;
         // Segments up to the snapshot are only left if their removal was
         // interrupted. The snapshot covers them.
@@ -400,6 +438,12 @@ impl Journal {
         if segments.is_empty() && snapshot.position > 0 || next <= snapshot.position {
             return Err(corrupt(&segment_path(root, snapshot.position + 1), 0));
         }
+        levels.clean()?;
+        if next > 1 {
+            let _ = fs::remove_file(root.join(CLAIMED));
+        }
+        let whole = levels.last().max(snapshot.position);
+        tables.opened(whole, next - 1);
         Ok(Self {
             root: root.to_owned(),
             store,
@@ -407,13 +451,14 @@ impl Journal {
             segment: Segment::create(root, next)?,
             last: next - 1,
             epochs,
-            snapshot,
+            snapshot: snapshot.position,
+            whole,
             lock,
             fault: Faults::default(),
         })
     }
 
-    /// Replace all data with a complete snapshot file, and recover from that.
+    /// Replace all data with a complete archive, and recover from that.
     /// An interruption leaves an empty store.
     pub(super) fn replace(
         self,
@@ -428,16 +473,16 @@ impl Journal {
         File::create(root.join(REPLACING))?.sync_all()?;
         sync_directory(&root)?;
         remove_data(&root)?;
-        fs::rename(file, checkpoint::path(&root, position))?;
+        Levels::adopt(&root, store, file, position)?;
         Segment::create(&root, position + 1)?;
         fs::remove_file(root.join(REPLACING))?;
         sync_directory(&root)?;
         Self::recover(&root, lock, Some(store), tables, options)
     }
 
-    /// Bytes of log after which the next snapshot is due.
-    pub(super) fn checkpoint_after(&self, options: &LogOptions) -> u64 {
-        options.checkpoint_bytes.max(self.snapshot.bytes)
+    /// Shared with threads that must end before the store opens again.
+    pub(super) fn lock(&self) -> &Arc<File> {
+        &self.lock
     }
 
     pub(super) fn append(&mut self, batch: &Batch) -> Result<()> {
@@ -462,17 +507,29 @@ impl Journal {
     }
 }
 
-/// Write out the tables and drop the log through `position`, where a segment
-/// ends. `settle` as in [`checkpoint::store`].
+/// Whether an empty store has never had anything, rather than lost it. Call
+/// this with `new` before the first change of a group's view.
+pub(super) fn is_new(root: &Path, new: bool) -> Result<bool> {
+    let path = root.join(CLAIMED);
+    if new {
+        File::create(&path)?.sync_all()?;
+        sync_directory(root)?;
+    }
+    Ok(path.try_exists()?)
+}
+
+/// Write out what changed, and drop the log through `position`, where a segment
+/// ends. `settle` as in [`Tables::snapshot`]. `lock` is for a merge that this
+/// can start.
 pub(super) fn snapshot(
     root: &Path,
-    store: u64,
-    position: u64,
-    epoch: u64,
-    tables: &checkpoint::View<'_>,
+    lock: &Arc<File>,
+    tables: &Tables,
+    view: View<'_>,
+    (position, epoch): (u64, u64),
     settle: impl Fn(bool) -> Result<()>,
-) -> Result<u64> {
-    let bytes = checkpoint::store(root, store, position, epoch, tables, settle)?;
+) -> Result<()> {
+    tables.snapshot(view, position, epoch, settle)?;
     for (first, path) in numbered(root, "log")? {
         if first <= position {
             fs::remove_file(path)?;
@@ -484,7 +541,10 @@ pub(super) fn snapshot(
         }
     }
     sync_directory(root)?;
-    Ok(bytes)
+    if let Some(levels) = tables.levels() {
+        levels.merge_when_due(lock);
+    }
+    Ok(())
 }
 
 /// Reads batches back from the segments, also while they grow.
@@ -746,7 +806,6 @@ struct Pending {
     rotated: u64,
     /// Bytes logged since the last checkpoint began.
     logged: u64,
-    checkpoint_after: u64,
     stop: bool,
 }
 
@@ -763,6 +822,8 @@ pub(super) struct Shared {
     root: PathBuf,
     store: u64,
     options: LogOptions,
+    /// Taken until all files are closed.
+    lock: Mutex<Option<Arc<File>>>,
     pending: Mutex<Pending>,
     /// Wakes the writer.
     work: Condvar,
@@ -977,14 +1038,19 @@ impl Shared {
 
     /// The newest snapshot, after writing one if there is none. The log after
     /// it is on disk too while the pin exists.
-    pub(super) fn latest(&self, _pin: &Pin, tables: &Tables) -> Result<(u64, PathBuf)> {
-        if let Some(found) = numbered(&self.root, "checkpoint")?.pop() {
+    pub(super) fn latest(&self, _pin: &Pin, tables: &Tables) -> Result<Archive> {
+        let levels = tables.levels().ok_or_else(failed)?;
+        // The one from a time as a backup can contain commits that are still
+        // not confirmed. Another replica would take them for confirmed, even
+        // if they never are. A new one waits for them, or is exact.
+        if let Some(found) = levels.archive()
+            && found.last <= self.durable_position()
+        {
             return Ok(found);
         }
         checkpoint(self, tables, true)?;
-        numbered(&self.root, "checkpoint")?
-            .pop()
-            .ok_or_else(|| super::invalid("the log is empty"))
+        let archive = levels.archive();
+        archive.ok_or_else(|| super::invalid("the log is empty"))
     }
 }
 
@@ -1031,7 +1097,7 @@ fn write_batches(shared: &Shared, mut journal: Journal) -> Result<()> {
             let (body, left) = split(&mut pending);
             let size = (HEADER + body.len()).next_multiple_of(BLOCK) as u64;
             pending.logged += size;
-            if pending.logged >= pending.checkpoint_after {
+            if pending.logged >= shared.options.checkpoint_bytes {
                 shared.changed.notify_all();
             }
             let batch = Batch {
@@ -1071,6 +1137,12 @@ fn write_batches(shared: &Shared, mut journal: Journal) -> Result<()> {
 }
 
 impl Log {
+    /// Epoch and last confirmed position.
+    pub(super) fn position(&self) -> (u64, u64) {
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        (epoch, self.shared.durable_position())
+    }
+
     pub(super) fn open(root: &Path, tables: Arc<Tables>, options: LogOptions) -> Result<Self> {
         let journal = Journal::recover(root, lock(root)?, None, &tables, options)?;
         let epoch = journal.epochs.last();
@@ -1086,6 +1158,9 @@ impl Log {
         mut quorum: Option<Quorum>,
     ) -> Result<Self> {
         let last = journal.last;
+        if journal.whole > last {
+            return Err(incomplete());
+        }
         if let Some(quorum) = &mut quorum {
             quorum.synced = last;
         }
@@ -1098,10 +1173,10 @@ impl Log {
             root: journal.root.clone(),
             store: journal.store,
             options,
+            lock: Mutex::new(Some(Arc::clone(&journal.lock))),
             pending: Mutex::new(Pending {
                 last,
-                rotated: journal.snapshot.position,
-                checkpoint_after: journal.checkpoint_after(&options),
+                rotated: journal.snapshot,
                 ..Pending::default()
             }),
             work: Condvar::new(),
@@ -1125,7 +1200,6 @@ impl Log {
             #[cfg(test)]
             fault: Arc::clone(&journal.fault),
         });
-        let lock = Arc::clone(&journal.lock);
         let writer = std::thread::Builder::new().name("meta-log".into()).spawn({
             let shared = Arc::clone(&shared);
             move || {
@@ -1138,10 +1212,7 @@ impl Log {
             .name("meta-checkpoint".into())
             .spawn({
                 let (shared, tables) = (Arc::clone(&shared), Arc::clone(&tables));
-                move || {
-                    checkpoint_when_due(&shared, &tables);
-                    drop(lock);
-                }
+                move || checkpoint_when_due(&shared, &tables)
             })?;
         Ok(Self {
             shared,
@@ -1259,6 +1330,12 @@ impl Log {
         for thread in std::mem::take(&mut *self.threads.lock().expect("threads lock")) {
             let _ = thread.join();
         }
+        // One on another thread can have begun before.
+        let _last = self.shared.checkpoint.lock().expect("checkpoint lock");
+        if let Some(levels) = self.tables.levels() {
+            levels.pause();
+        }
+        self.shared.lock.lock().expect("file lock").take();
     }
 
     #[cfg(test)]
@@ -1270,7 +1347,10 @@ impl Log {
 fn checkpoint_when_due(shared: &Shared, tables: &Tables) {
     loop {
         let mut pending = shared.pending();
-        while pending.logged < pending.checkpoint_after && !pending.stop && shared.check().is_ok() {
+        while pending.logged < shared.options.checkpoint_bytes
+            && !pending.stop
+            && shared.check().is_ok()
+        {
             pending = shared.changed.wait(pending).expect("log lock");
         }
         if pending.stop || shared.check().is_err() {
@@ -1300,6 +1380,8 @@ fn checkpoint_when_due(shared: &Shared, tables: &Tables) {
 /// the epoch of its position tells whether it belongs to a log.
 fn checkpoint(shared: &Shared, tables: &Tables, pinned: bool) -> Result<()> {
     let _one = shared.checkpoint.lock().expect("checkpoint lock");
+    let lock = shared.lock.lock().expect("file lock").clone();
+    let lock = lock.ok_or_else(failed)?;
     if !pinned && shared.pins.load(Ordering::SeqCst) > 0 {
         return Err(ThreeFsError::new(
             StatusCode::Unavailable,
@@ -1310,9 +1392,9 @@ fn checkpoint(shared: &Shared, tables: &Tables, pinned: bool) -> Result<()> {
     let _thaw = Thaw(&shared.frozen);
     let view = if exact {
         shared.frozen.store(true, Ordering::Release);
-        checkpoint::View::frozen(tables)
+        View::frozen(tables)
     } else {
-        checkpoint::View::Changing(tables)
+        View::Changing(tables)
     };
     let position = {
         let mut pending = shared.pending();
@@ -1334,7 +1416,8 @@ fn checkpoint(shared: &Shared, tables: &Tables, pinned: bool) -> Result<()> {
         None => Some(shared.epoch.load(Ordering::Acquire)),
     };
     let epoch = epoch.ok_or_else(failed)?;
-    let bytes = snapshot(&shared.root, shared.store, position, epoch, &view, |read| {
+    let end = (position, epoch);
+    snapshot(&shared.root, &lock, tables, view, end, |read| {
         shared.check()?;
         if !read || exact {
             return Ok(());
@@ -1349,9 +1432,7 @@ fn checkpoint(shared: &Shared, tables: &Tables, pinned: bool) -> Result<()> {
             std::thread::sleep(Duration::from_micros(200));
         }
         Ok(())
-    })?;
-    shared.pending().checkpoint_after = shared.options.checkpoint_bytes.max(bytes);
-    Ok(())
+    })
 }
 
 struct Thaw<'a>(&'a AtomicBool);

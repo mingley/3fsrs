@@ -28,16 +28,17 @@ use tokio::runtime::Builder;
 const USAGE: &str = "\
 Usage: threefs meta format MANAGERS ID=ADDR
        threefs meta run ID DIR SERVERS MANAGERS TABLE [STRIPE [CHUNK]]
-                        [--removal-delay SECONDS]
+                        [--removal-delay SECONDS] [--memory MIB]
        threefs meta show MANAGERS
        threefs meta inspect DIR
        threefs meta recover MANAGERS ID=ADDR DIR
-       threefs meta serve DIR ADDR CHAINS [STRIPE [CHUNK]]
+       threefs meta serve DIR ADDR CHAINS [STRIPE [CHUNK]] [--memory MIB]
 
 Serve file system metadata from DIR on ADDR, such as 127.0.0.1:7000. New files
 use up to STRIPE chains of a chain table, and chunks of CHUNK bytes. An existing
-DIR keeps its default table, stripe and chunk size. One process serves a DIR,
-and holds all of its metadata in memory.
+DIR keeps its default table, stripe and chunk size. One process serves a DIR.
+Metadata stays in memory up to MIB, or half of the machine's memory. What does
+not fit is read from DIR when needed, so DIR should be on a fast disk.
 
 Run is one of several servers that hold the same metadata. SERVERS lists all of
 them as ID=ADDR, separated by commas, the same for each. A change counts once
@@ -305,6 +306,7 @@ struct Serve<'a> {
     stripe: Option<u32>,
     chunk: u32,
     removal_delay: Option<Duration>,
+    memory: Option<u64>,
 }
 
 fn cluster<'a>(node: &str, servers: &str, managers: &'a str, table: &str) -> Result<Source<'a>> {
@@ -326,14 +328,21 @@ fn cluster<'a>(node: &str, servers: &str, managers: &'a str, table: &str) -> Res
     })
 }
 
-fn parse(args: &[String]) -> Result<Serve<'_>> {
-    let (args, removal_delay) = match args {
-        [rest @ .., flag, seconds] if flag == "--removal-delay" => {
-            let delay = Duration::from_secs(number::<u32>(seconds, "SECONDS")?.into());
-            (rest, Some(delay))
+fn parse(mut args: &[String]) -> Result<Serve<'_>> {
+    let (mut removal_delay, mut memory) = (None, None);
+    while let [rest @ .., flag, value] = args {
+        match flag.as_str() {
+            "--removal-delay" if removal_delay.is_none() => {
+                let seconds: u32 = number(value, "SECONDS")?;
+                removal_delay = Some(Duration::from_secs(seconds.into()));
+            }
+            "--memory" if memory.is_none() => {
+                memory = Some(u64::from(number::<u32>(value, "MIB")?) << 20);
+            }
+            _ => break,
         }
-        _ => (args, None),
-    };
+        args = rest;
+    }
     let (dir, source, rest) = match args {
         [op, dir, addr, chains, rest @ ..] if op == "serve" => {
             let source = Source::Fixed(number(addr, "ADDR")?, number(chains, "CHAINS")?);
@@ -359,12 +368,19 @@ fn parse(args: &[String]) -> Result<Serve<'_>> {
         stripe: stripe.transpose()?,
         chunk: chunk.transpose()?.unwrap_or(DEFAULT_CHUNK),
         removal_delay,
+        memory,
     };
     serve.layout(TABLE, 1)?;
     Ok(serve)
 }
 
 impl Serve<'_> {
+    fn log(&self) -> LogOptions {
+        let mut log = LogOptions::default();
+        log.memory_bytes = self.memory.unwrap_or(log.memory_bytes);
+        log
+    }
+
     fn layout(&self, table: ChainTableId, chains: u32) -> Result<Layout> {
         let stripe = self.stripe.unwrap_or(chains.min(16));
         let layout = Layout::template(table, self.chunk, stripe);
@@ -384,7 +400,7 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
                 version: ChainTableVersion(1),
                 chains: *chains,
             };
-            let kv = PartitionedKv::open(Path::new(serve.dir), PARTITIONS, LogOptions::default())?;
+            let kv = PartitionedKv::open(Path::new(serve.dir), PARTITIONS, serve.log())?;
             let store = MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options);
             MetaServer::start_secure(*addr, &server_security(*addr)?, store.await?, MAINTENANCE)
                 .await
@@ -421,7 +437,8 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
             let mut nodes: Vec<_> = servers.keys().copied().collect();
             nodes.sort_unstable();
             // Refuses the directory of a server that belongs elsewhere.
-            let replica = ReplicaOptions::new(*node, nodes, client.cluster());
+            let mut replica = ReplicaOptions::new(*node, nodes, client.cluster());
+            replica.log = serve.log();
             let view = ManagedView {
                 client,
                 servers: servers.clone(),
@@ -541,6 +558,9 @@ mod tests {
             "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay",
             "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay soon",
             "serve dir 127.0.0.1:0 4 --removal-delay 1",
+            "serve dir 127.0.0.1:0 4 --memory",
+            "serve dir 127.0.0.1:0 4 --memory much",
+            "serve dir 127.0.0.1:0 4 --memory 1 --memory 2",
         ] {
             let error = run(&args(line), &mut Vec::new()).unwrap_err();
             assert_eq!(error.code(), StatusCode::InvalidArgument, "{line}");
@@ -548,7 +568,9 @@ mod tests {
         let line = args("serve dir 127.0.0.1:0 40");
         let layout = parse(&line).unwrap().layout(TABLE, 40).unwrap();
         assert_eq!((layout.stripe_size, layout.chunk_size), (16, DEFAULT_CHUNK));
-        let line = args("run 2 dir 1=127.0.0.1:1,2=127.0.0.1:2 a:1,b:2 7 3 4096 --removal-delay 5");
+        let line = args(
+            "run 2 dir 1=127.0.0.1:1,2=127.0.0.1:2 a:1,b:2 7 3 4096 --removal-delay 5 --memory 64",
+        );
         let serve = parse(&line).unwrap();
         let address = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let expected = Source::Cluster {
@@ -560,6 +582,7 @@ mod tests {
         assert_eq!(serve.source, expected);
         assert_eq!((serve.stripe, serve.chunk), (Some(3), 4096));
         assert_eq!(serve.removal_delay, Some(Duration::from_secs(5)));
+        assert_eq!(serve.log().memory_bytes, 64 << 20);
         let mut out = Vec::new();
         run(&args("--help"), &mut out).unwrap();
         assert!(out.starts_with(b"Usage"));

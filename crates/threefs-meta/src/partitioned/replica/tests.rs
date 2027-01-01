@@ -162,6 +162,8 @@ impl Group {
         options.log = LogOptions {
             checkpoint_bytes: self.checkpoint_bytes,
             preallocate_bytes: 64 << 10,
+            // Some copies keep little in memory.
+            memory_bytes: [u64::MAX, 0, 4000][self.net.draw(3) as usize],
         };
         for attempt in 0.. {
             let arbiter = Office {
@@ -495,6 +497,29 @@ async fn a_forgotten_view_stops_the_copies_until_a_recovery() {
     }
     let dump = group.settle().await;
     assert_eq!(dump, [(b"key".to_vec(), b"1".to_vec())]);
+}
+
+/// The first primary can stop several times before its log has anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_group_starts_after_many_attempts() {
+    let group = Group::new(3, 5, 1 << 30);
+    let node = group.nodes[0];
+    let root = group.directories[&node].0.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(!log::is_new(&root, false).unwrap());
+    assert!(log::is_new(&root, true).unwrap());
+    group.register.0.lock().unwrap().epoch = 9;
+    for node in group.nodes.clone() {
+        group.start(node).await;
+    }
+    let (_, kv) = group.primary().await;
+    put(&kv, b"key", b"1").await.unwrap();
+    group.settle().await;
+    drop(kv);
+    group.crash(node);
+    group.start(node).await;
+    // From now on an empty directory is a lost one.
+    assert!(!log::is_new(&root, false).unwrap());
 }
 
 /// Append to lists through whatever claims to be primary.

@@ -33,6 +33,9 @@ struct Answer {
 /// copy's data gets a new one.
 pub(super) struct Backup {
     log: Mutex<Epochs>,
+    /// The tables can contain parts of the commits up to here. Nothing can be
+    /// read before they are complete.
+    whole: u64,
     applied: watch::Sender<u64>,
     /// The next question's number.
     asked: AtomicU64,
@@ -47,9 +50,10 @@ pub(super) fn unavailable(message: &str) -> ThreeFsError {
 }
 
 impl Backup {
-    pub(super) fn new(applied: u64, epochs: Epochs) -> Self {
+    pub(super) fn new(applied: u64, whole: u64, epochs: Epochs) -> Self {
         Self {
             log: Mutex::new(epochs),
+            whole,
             applied: watch::Sender::new(applied),
             asked: AtomicU64::new(0),
             wake: Notify::new(),
@@ -69,6 +73,13 @@ impl Backup {
         }
         drop(log);
         self.applied.send_replace(applied);
+    }
+
+    /// Epoch, last applied and last confirmed position.
+    pub(super) fn position(&self) -> (u64, u64, u64) {
+        let epoch = self.log.lock().expect("backup lock").last();
+        let confirmed = self.confirmed.load(Ordering::Acquire);
+        (epoch, *self.applied.borrow(), confirmed)
     }
 
     /// Fail all reads, now and later.
@@ -139,9 +150,9 @@ impl Backup {
         }
     }
 
-    async fn include(&self, position: u64, epoch: u64) -> Result<u64> {
+    pub(super) async fn include(&self, position: u64, epoch: u64) -> Result<u64> {
         let mut applied = self.applied.subscribe();
-        let wait = applied.wait_for(|applied| *applied >= position);
+        let wait = applied.wait_for(|applied| *applied >= position.max(self.whole));
         let arrived = tokio::time::timeout(PATIENCE, wait).await;
         if !matches!(arrived, Ok(Ok(_))) {
             return Err(unavailable("this metadata replica is behind"));
@@ -163,7 +174,7 @@ mod tests {
     async fn only_the_same_log_counts_as_confirmed() {
         let mut epochs = Epochs::new(4, 2);
         assert!(epochs.extend(7, 3));
-        let backup = Backup::new(9, epochs);
+        let backup = Backup::new(9, 0, epochs);
         for (position, epoch, same) in [(9, 3, true), (9, 4, false), (6, 3, false), (3, 1, false)] {
             let result = backup.include(position, epoch).await;
             assert_eq!(result.is_ok(), same, "{position} of epoch {epoch}");

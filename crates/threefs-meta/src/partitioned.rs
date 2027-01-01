@@ -1,4 +1,4 @@
-//! An ordered in-memory store with a shared durable log.
+//! An ordered store with a shared durable log.
 //!
 //! The first key byte selects one of up to 256 partitions, in order, each with
 //! its own lock. The metadata key layout puts a directory, its entries, its
@@ -17,14 +17,14 @@
 //! the log and wait for it before they report a result. No answer can
 //! therefore depend on data that a crash takes away.
 //!
-//! All data must fit in memory. A store belongs to one process. See [`Replica`]
-//! for copies on other servers.
+//! Data that does not fit into memory is only on disk, see `tables` and `levels`.
+//! A store belongs to one process. See [`Replica`] for copies on other servers.
 
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 use threefs_core::{Result, StatusCode, ThreeFsError};
@@ -36,8 +36,11 @@ use crate::kv::{
 mod backup;
 mod checkpoint;
 mod follower;
+mod levels;
 mod log;
 mod replica;
+mod run;
+mod tables;
 #[cfg(test)]
 mod tests;
 
@@ -48,96 +51,12 @@ pub use replica::{
     Arbiter, LocalArbiter, LogEnd, Replica, ReplicaNetwork, ReplicaOptions, TcpPeers, View,
     log_end, recovered_view,
 };
+use tables::{Entry, Table, Tables};
 
 type Key = Box<[u8]>;
 
-#[derive(Debug, Clone)]
-struct Entry {
-    version: u64,
-    value: Bytes,
-}
-
-#[derive(Default)]
-struct Table {
-    entries: BTreeMap<Key, Entry>,
-    /// Version of the latest removal, for readers that see a key missing.
-    removed: u64,
-}
-
-/// Keep the locks of busy partitions on different cache lines.
-#[derive(Default)]
-#[repr(align(128))]
-struct Partition(RwLock<Table>);
-
-struct Tables {
-    partitions: Box<[Partition]>,
-    /// Commit order without a log.
-    sequence: AtomicU64,
-}
-
 fn invalid(message: &str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, message)
-}
-
-impl Tables {
-    fn new(partitions: usize) -> Result<Self> {
-        if !partitions.is_power_of_two() || partitions > 256 {
-            return Err(invalid("partitions must be a power of two up to 256"));
-        }
-        Ok(Self {
-            partitions: (0..partitions).map(|_| Partition::default()).collect(),
-            sequence: AtomicU64::new(0),
-        })
-    }
-
-    fn index(&self, key: &[u8]) -> usize {
-        usize::from(key.first().copied().unwrap_or(0)) * self.partitions.len() / 256
-    }
-
-    /// The partitions that keys in this nonempty range can belong to.
-    fn span(&self, begin: &[u8], end: &[u8]) -> std::ops::RangeInclusive<usize> {
-        // A one-byte bound excludes everything that starts with that byte.
-        let last = match end {
-            [first] => self.index(&[first.saturating_sub(1)]),
-            _ => self.index(end),
-        };
-        self.index(begin)..=last
-    }
-
-    fn read(&self, partition: usize) -> RwLockReadGuard<'_, Table> {
-        self.partitions[partition].0.read().expect("partition lock")
-    }
-
-    fn write(&self, partition: usize) -> RwLockWriteGuard<'_, Table> {
-        self.partitions[partition]
-            .0
-            .write()
-            .expect("partition lock")
-    }
-}
-
-impl Table {
-    fn apply(&mut self, version: u64, key: Key, write: Write) {
-        match write {
-            Write::Set(value) => {
-                self.entries.insert(key, Entry { version, value });
-            }
-            Write::Clear => {
-                self.entries.remove(&key);
-                self.removed = version;
-            }
-            Write::Max(value) => {
-                let entry = self.entries.entry(key).or_insert_with(|| Entry {
-                    version,
-                    value: Bytes::new(),
-                });
-                entry.version = version;
-                if entry.value < value {
-                    entry.value = value;
-                }
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +77,27 @@ impl Write {
     }
 }
 
+/// What a store does at the moment, for monitoring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvStatus {
+    /// Zero without replication.
+    pub epoch: u64,
+    /// The last commit in the tables.
+    pub applied: u64,
+    /// The last commit that is known to survive. A backup only learns this
+    /// when it answers reads.
+    pub confirmed: u64,
+    /// Transactions that failed because of another one, since the start.
+    pub conflicts: u64,
+    /// Bytes that the tables use, without the block cache.
+    pub memory_bytes: u64,
+    /// Partitions that are only partly in memory.
+    pub cold_partitions: usize,
+    /// Sorted files of the current snapshot, and their size.
+    pub files: usize,
+    pub file_bytes: u64,
+}
+
 /// See the module documentation. Clones share one store.
 #[derive(Clone)]
 pub struct PartitionedKv {
@@ -171,7 +111,7 @@ impl PartitionedKv {
     /// A store that loses everything when dropped, for simulation and tests.
     pub fn in_memory(partitions: usize) -> Result<Self> {
         Ok(Self {
-            tables: Arc::new(Tables::new(partitions)?),
+            tables: Arc::new(Tables::new(partitions, u64::MAX)?),
             log: None,
             backup: None,
         })
@@ -181,7 +121,7 @@ impl PartitionedKv {
     /// format and can change at each open. Only one process at a time can have
     /// a directory open.
     pub fn open(root: &Path, partitions: usize, options: LogOptions) -> Result<Self> {
-        let tables = Arc::new(Tables::new(partitions)?);
+        let tables = Arc::new(Tables::new(partitions, options.memory_bytes)?);
         let log = Log::open(root, Arc::clone(&tables), options)?;
         Ok(Self {
             tables,
@@ -196,26 +136,22 @@ impl PartitionedKv {
         self.log.as_ref().map_or(Ok(()), |log| log.checkpoint())
     }
 
+    /// Never waits for a disk or another server.
+    pub fn status(&self) -> KvStatus {
+        let mut status = self.tables.status();
+        if let Some(log) = &self.log {
+            (status.epoch, status.confirmed) = log.position();
+        } else if let Some(backup) = &self.backup {
+            (status.epoch, status.applied, status.confirmed) = backup.position();
+        } else {
+            status.confirmed = status.applied;
+        }
+        status
+    }
+
     #[cfg(test)]
     fn dump(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.tables.dump()
-    }
-}
-
-#[cfg(test)]
-impl Tables {
-    fn dump(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        (0..self.partitions.len())
-            .flat_map(|partition| {
-                let table = self.read(partition);
-                let pairs: Vec<_> = table
-                    .entries
-                    .iter()
-                    .map(|(key, entry)| (key.to_vec(), entry.value.to_vec()))
-                    .collect();
-                pairs
-            })
-            .collect()
     }
 }
 
@@ -244,12 +180,14 @@ struct Scan {
     /// The covered part of the requested range.
     begin: Key,
     end: Key,
-    seen: Vec<(Key, u64)>,
+    /// For each partition in it, the latest version when it was first read.
+    horizons: Vec<(usize, u64)>,
 }
 
 pub struct PartitionedTransaction {
     kv: PartitionedKv,
-    gets: Vec<(Key, Option<u64>)>,
+    /// With the latest version in the partition at that time.
+    gets: Vec<(Key, u64)>,
     scans: Vec<Scan>,
     writes: BTreeMap<Key, Write>,
     size: usize,
@@ -284,92 +222,120 @@ impl Guards<'_> {
 }
 
 impl PartitionedTransaction {
-    fn read(&mut self, key: &[u8], track: bool) -> Option<Bytes> {
-        let own = self.writes.get(key);
+    async fn read(&mut self, key: &[u8], track: bool) -> Result<Option<Bytes>> {
         // Only `Max` depends on the committed value underneath.
-        if let Some(write @ (Write::Set(_) | Write::Clear)) = own {
-            return write.over(None);
+        if let Some(write @ (Write::Set(_) | Write::Clear)) = self.writes.get(key) {
+            return Ok(write.over(None));
         }
-        let table = self.kv.tables.read(self.kv.tables.index(key));
-        let entry = table.entries.get(key);
-        let version = entry.map(|entry| entry.version);
-        self.observed = self.observed.max(version.unwrap_or(table.removed));
-        let value = entry.map(|entry| entry.value.clone());
-        drop(table);
+        let (found, horizon, removed) = self.kv.tables.get(key).await?;
+        self.observe(found.as_ref().map_or(removed, |(version, _)| *version));
         if track {
-            self.gets.push((key.into(), version));
+            self.gets.push((key.into(), horizon));
         }
-        match own {
+        let value = found.map(|(_, value)| value);
+        Ok(match self.writes.get(key) {
             Some(write) => write.over(value.as_ref()),
             None => value,
-        }
+        })
     }
 
-    fn read_range(&mut self, range: Range<&[u8]>, limit: usize, track: bool) -> Vec<KeyValue> {
+    fn observe(&mut self, version: u64) {
+        self.observed = self.observed.max(version);
+    }
+
+    async fn read_range(
+        &mut self,
+        range: Range<&[u8]>,
+        limit: usize,
+        track: bool,
+    ) -> Result<Vec<KeyValue>> {
         let (begin, end) = (range.start, range.end);
         let mut found = Vec::new();
         if begin >= end || limit == 0 {
-            return found;
+            return Ok(found);
         }
-        let bounds = (Bound::Included(begin), Bound::Excluded(end));
-        let mut own = self.writes.range::<[u8], _>(bounds).peekable();
-        let mut seen = Vec::new();
-        let tables = &self.kv.tables;
+        let mut horizons = Vec::new();
+        let tables = Arc::clone(&self.kv.tables);
+        // Own writes up to this key are in the result already.
+        let mut last = None;
         'partitions: for partition in tables.span(begin, end) {
-            let table = tables.read(partition);
-            self.observed = self.observed.max(table.removed);
-            for (key, entry) in table.entries.range::<[u8], _>(bounds) {
-                while let Some((other, write)) = own.next_if(|(other, _)| *other < key) {
-                    if let Some(value) = write.over(None) {
-                        found.push((Bytes::copy_from_slice(other), value));
+            let mut from = None;
+            loop {
+                let start = from.as_deref().unwrap_or(begin);
+                let want = limit - found.len();
+                let (chunk, horizon, removed) = tables.range(partition, start, end, want).await?;
+                if from.is_none() {
+                    horizons.push((partition, horizon));
+                }
+                self.observe(removed);
+                for (key, (version, value)) in chunk.found {
+                    if self.add_own(&mut found, (begin, last.as_ref()), &key, limit) {
+                        break 'partitions;
+                    }
+                    self.observe(version);
+                    let value = match self.writes.get(&*key) {
+                        Some(write) => write.over(Some(&value)),
+                        None => Some(value),
+                    };
+                    if !self.writes.is_empty() {
+                        last = Some(key.clone());
+                    }
+                    if let Some(value) = value {
+                        found.push((key, value));
                         if found.len() == limit {
                             break 'partitions;
                         }
                     }
                 }
-                self.observed = self.observed.max(entry.version);
-                if track {
-                    seen.push((key.clone(), entry.version));
-                }
-                let value = match own.next_if(|(other, _)| *other == key) {
-                    Some((_, write)) => write.over(Some(&entry.value)),
-                    None => Some(entry.value.clone()),
-                };
-                if let Some(value) = value {
-                    found.push((Bytes::copy_from_slice(key), value));
-                    if found.len() == limit {
-                        break 'partitions;
-                    }
+                from = chunk.next;
+                if from.is_none() {
+                    break;
                 }
             }
         }
         if found.len() < limit {
-            for (key, write) in own {
-                if let Some(value) = write.over(None) {
-                    found.push((Bytes::copy_from_slice(key), value));
-                    if found.len() == limit {
-                        break;
-                    }
-                }
-            }
+            self.add_own(&mut found, (begin, last.as_ref()), end, limit);
         }
         if track {
             // A full page says nothing about the keys behind its last one.
             let covered = match found.last() {
-                Some((key, _)) if found.len() == limit => {
-                    let mut next = key.to_vec();
-                    next.push(0);
-                    next.into()
-                }
+                Some((key, _)) if found.len() == limit => key.iter().copied().chain([0]).collect(),
                 _ => end.into(),
             };
             self.scans.push(Scan {
                 begin: begin.into(),
                 end: covered,
-                seen,
+                horizons,
             });
         }
-        found
+        Ok(found)
+    }
+
+    /// Add own writes in a range without any committed entry. It starts at the
+    /// given key, or behind the other one. Returns whether that filled the page.
+    fn add_own(
+        &self,
+        found: &mut Vec<KeyValue>,
+        (begin, last): (&[u8], Option<&Bytes>),
+        end: &[u8],
+        limit: usize,
+    ) -> bool {
+        let begin = last.map_or(Bound::Included(begin), |last| Bound::Excluded(&**last));
+        let (Bound::Included(first) | Bound::Excluded(first)) = begin else {
+            return false;
+        };
+        if self.writes.is_empty() || first >= end {
+            return false;
+        }
+        for (key, write) in self.writes.range::<[u8], _>((begin, Bound::Excluded(end))) {
+            if let Some(value) = write.over(None) {
+                found.push((Bytes::copy_from_slice(key), value));
+                if found.len() == limit {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn put(&mut self, key: &[u8], write: Write) -> Result<()> {
@@ -414,8 +380,8 @@ impl PartitionedTransaction {
             touch(tables.index(key), false);
         }
         for scan in &self.scans {
-            for partition in tables.span(&scan.begin, &scan.end) {
-                touch(partition, false);
+            for (partition, _) in &scan.horizons {
+                touch(*partition, false);
             }
         }
         touched.sort_unstable();
@@ -435,23 +401,22 @@ impl PartitionedTransaction {
     }
 
     fn check(&self, tables: &Tables, guards: &Guards<'_>) -> Result<()> {
-        for (key, version) in &self.gets {
+        let gets = self.gets.iter().all(|(key, horizon)| {
             let table = guards.table(tables.index(key));
-            if table.entries.get(key).map(|entry| entry.version) != *version {
-                return Err(conflict());
-            }
+            table.is_current(key, *horizon)
+        });
+        let scans = self.scans.iter().all(|scan| {
+            scan.horizons.iter().all(|(partition, horizon)| {
+                let table = guards.table(*partition);
+                table.is_range_current(&scan.begin, &scan.end, *horizon)
+            })
+        });
+        if gets && scans {
+            Ok(())
+        } else {
+            tables.conflicts.fetch_add(1, Ordering::Relaxed);
+            Err(conflict())
         }
-        for scan in &self.scans {
-            let bounds = (Bound::Included(&*scan.begin), Bound::Excluded(&*scan.end));
-            let current = tables
-                .span(&scan.begin, &scan.end)
-                .flat_map(|partition| guards.table(partition).entries.range::<[u8], _>(bounds))
-                .map(|(key, entry)| (key, entry.version));
-            if !current.eq(scan.seen.iter().map(|(key, version)| (key, *version))) {
-                return Err(conflict());
-            }
-        }
-        Ok(())
     }
 
     async fn durable(&self, position: u64) -> Result<()> {
@@ -513,19 +478,19 @@ impl PartitionedTransaction {
 
 impl Transaction for PartitionedTransaction {
     async fn get(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
-        Ok(self.read(key, true))
+        self.read(key, true).await
     }
 
     async fn peek(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
-        Ok(self.read(key, false))
+        self.read(key, false).await
     }
 
     async fn scan(&mut self, range: Range<&[u8]>, limit: usize) -> Result<Vec<KeyValue>> {
-        Ok(self.read_range(range, limit, true))
+        self.read_range(range, limit, true).await
     }
 
     async fn peek_scan(&mut self, range: Range<&[u8]>, limit: usize) -> Result<Vec<KeyValue>> {
-        Ok(self.read_range(range, limit, false))
+        self.read_range(range, limit, false).await
     }
 
     fn set(&mut self, key: &[u8], value: Bytes) -> Result<()> {

@@ -393,8 +393,12 @@ pub fn log_end(root: &Path, group: Option<u64>) -> Result<LogEnd> {
         ));
     }
     let lock = log::lock(root)?;
-    let tables = Tables::new(1)?;
+    // Only the log and the newest snapshot's list matter.
+    let tables = Tables::new(1, 0)?;
     let journal = log::Journal::recover(root, lock, group, &tables, LogOptions::default())?;
+    if journal.whole > journal.last {
+        return Err(log::incomplete());
+    }
     Ok(LogEnd {
         epoch: journal.epochs.last(),
         position: journal.last,
@@ -694,12 +698,16 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
         if end.0 == 0 && view.primary != id {
             return None;
         }
-        if end.0 == 0 && view.epoch > 2 {
-            self.fail(&ThreeFsError::new(
-                StatusCode::NotFound,
-                "this replica should have the metadata, but its directory is empty",
-            ));
-            return None;
+        if end.0 == 0 {
+            // It can have stopped several times before its first entry.
+            let (root, new) = (self.root.clone(), view.epoch <= 2);
+            if !blocking(move || log::is_new(&root, new)).await.ok()?.ok()? {
+                self.fail(&ThreeFsError::new(
+                    StatusCode::NotFound,
+                    "this replica should have the metadata, but its directory is empty",
+                ));
+                return None;
+            }
         }
         if end.1 > view.epoch {
             // The view may just be older than the log. If not, the arbiter
@@ -1166,20 +1174,20 @@ impl<A: Arbiter, N: ReplicaNetwork> Shipper<A, N> {
 
     async fn try_install(&self, pin: &mut Option<Pin>) -> Result<()> {
         let (log, kv, held) = (Arc::clone(&self.log), self.kv.clone(), pin.take());
-        let (held, position, file) = blocking(move || {
+        let (held, archive) = blocking(move || {
             let held = held.unwrap_or_else(|| log.pin());
-            let (position, path) = log.latest(&held, &kv.tables)?;
-            Ok::<_, ThreeFsError>((held, position, Arc::new(std::fs::File::open(path)?)))
+            let archive = log.latest(&held, &kv.tables)?;
+            Ok::<_, ThreeFsError>((held, Arc::new(archive)))
         })
         .await??;
         *pin = Some(held);
-        let length = file.metadata()?.len();
+        let (position, length) = (archive.position, archive.length);
         let mut offset = 0;
         while offset < length {
-            let source = Arc::clone(&file);
+            let source = Arc::clone(&archive);
             let data = blocking(move || {
                 let mut data = vec![0; (length - offset).min(PART as u64) as usize];
-                std::os::unix::fs::FileExt::read_exact_at(&*source, &mut data, offset)?;
+                source.read_at(&mut data, offset)?;
                 Ok::<_, ThreeFsError>(data)
             })
             .await??;

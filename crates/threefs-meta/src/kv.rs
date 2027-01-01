@@ -3,7 +3,7 @@
 //! A backend provides serializable transactions by optimistic concurrency.
 //! Reads see committed data without blocking writers. Commit fails if a
 //! tracked read is no longer current. The interface is asynchronous so that a
-//! remote store can implement it. [`crate::PartitionedKv`] always answers
+//! remote store can implement it. [`crate::PartitionedKv`] mostly answers
 //! reads immediately.
 
 use std::ops::Range;
