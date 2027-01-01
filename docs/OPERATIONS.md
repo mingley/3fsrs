@@ -394,11 +394,21 @@ Replicas do not protect against deleted files, mistakes or the loss of a site.
 | --- | --- | --- |
 | Files | Copy them from a mount to another system with a backup program. There are no snapshots, so pause writers that need a consistent copy | As you need |
 | The state of the managers | `threefs mgmtd export $M > export.json` | After every change of chains, tables, nodes or managers, and daily |
+| Metadata | On a backup server, see below | Daily, or more often: what changed since is lost |
 | `authority`, `/etc/threefs` | Copy to a safe place | After every change |
 | The admin secret, if you use one | Likewise | Once |
 
-The disks of managers, metadata and storage servers are not worth copying while
-they run, and old copies can rarely be used.
+Copy metadata from a server that is stopped. `threefs meta show $M` tells which one is
+a backup. The others go on meanwhile:
+
+```sh
+sudo systemctl stop threefs-meta
+sudo tar -C /var/lib/threefs -cf meta-$(date +%F).tar meta
+sudo systemctl start threefs-meta
+```
+
+Copies of the disks of managers and storage servers are of no use. Old ones are
+refused, and the export and the other replicas take their place.
 
 ### All managers are lost
 
@@ -421,12 +431,35 @@ use [`threefs meta recover`](METADATA.md#when-the-managers-forget).
 
 ### All metadata servers are lost
 
-**There is no supported way to restore metadata from a backup.** A copy of
-`/var/lib/threefs/meta` is older than what the managers have on record, and
-`threefs meta recover` refuses it. The same happens if the last active server loses
-its disk while the others fell behind. Without metadata, chunks on the storage
-servers cannot be assigned to names. So replace a lost metadata server at once, put
-the three on different power supplies, and back up the files themselves.
+First look for the newest copy. `sudo -u threefs threefs meta inspect /var/lib/threefs/meta`
+on each stopped server prints an epoch and a position, and the greatest pair wins. A
+server that fell behind is often newer than your backup. **Everything that changed
+after that copy is lost.**
+
+1. Stop `threefs-meta` on all hosts. If you use the backup, move what is left of
+   `/var/lib/threefs/meta` aside on one host, and unpack the backup there. Here
+   this is server 2:
+
+   ```sh
+   sudo tar -C /var/lib/threefs -xf meta-2027-01-01.tar
+   ```
+
+2. Make it the primary, on the same host and with the admin certificate. Without
+   the flag, the command only says what it would give up.
+
+   ```sh
+   sudo THREEFS_CERTIFICATE_DIR=$PWD/admin-1 threefs meta recover $M \
+     2=10.0.0.2:7900 /var/lib/threefs/meta --accept-loss
+   ```
+
+3. Start `threefs-meta` there, then on the others. They copy its state, also if they
+   had a newer one. Wait until `threefs meta show $M` lists all.
+4. Restart every mount. Until then they report errors or hang.
+
+Files created after the copy are gone, and `threefs-gc@files` removes their chunks.
+Files deleted after it return, but without their data if the storage servers have
+already removed it, which starts five minutes after the deletion. See
+[the details](METADATA.md#going-back-to-an-older-copy).
 
 ## Upgrade
 
@@ -527,7 +560,7 @@ run cli fs read cluster:$M /greeting
 
 ## What is missing
 
-- Restoring metadata from a backup, and snapshots of files.
+- Snapshots of files, and a backup of metadata and data of the same moment.
 - An upgrade between two released versions that was tried in practice. See
   [Compatibility](COMPATIBILITY.md#what-was-tried) for what was.
 - Starting a storage server while a disk hangs as it is opened. A missing or broken one
@@ -558,7 +591,8 @@ and writes over 0.5 seconds.
 | Mount process killed | Back within four seconds, data intact |
 | Upgrade from 24becf2 to d90819f in the order above | Worked. Storage servers of the other version could not start meanwhile. [Protocol numbers](COMPATIBILITY.md) prevent this from now on |
 | All managers lost, import of an export from before the last changes | All chains served within 15 seconds |
-| Metadata restored from a copy | Refused, as described |
+| Metadata of three lost servers restored from a backup, with d3a45ea | Files from before the backup intact, later changes gone, new writes accepted |
+| The same while two servers still had newer metadata | They took over the older state |
 | Erasure-coding tables and mapping, and their growth | Accepted. No data was striped in this trial |
 | The commands under Containers, without certificates | A cluster that stores and returns a file in 13 seconds, after the build |
 | Metrics of all services except mounts, read by Prometheus with the example configuration | All five answered |
