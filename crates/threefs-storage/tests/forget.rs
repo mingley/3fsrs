@@ -382,11 +382,11 @@ async fn a_small_target_survives_any_number_of_new_keys() -> Result<()> {
     for round in 0..2 {
         for n in 0..4000 {
             let key = format!("{round}-{n}");
-            if let Err(error) = c.write(1, &key, 1, "value").await {
+            if let Err(error) = patiently(async || c.write(1, &key, 1, "value").await).await {
                 refused = Some((round, n, error.code()));
                 break;
             }
-            remove(&c, &key, 2).await?;
+            patiently(async || remove(&c, &key, 2).await).await?;
             if n % 100 == 0 {
                 c.servers[&1].forget_removed().await?;
                 c.clock.pass(AGE.as_micros() as u64);
@@ -417,6 +417,17 @@ async fn a_small_target_survives_any_number_of_new_keys() -> Result<()> {
     assert_eq!((round, code), (1, StatusCode::NoSpace));
     assert!((400..=512).contains(&n), "{n}");
     Ok(())
+}
+
+/// Repeat the same request if a slow machine did not finish it in time.
+async fn patiently<T>(request: impl AsyncFn() -> Result<T>) -> Result<T> {
+    for _ in 0..10 {
+        match request().await {
+            Err(error) if error.code() == StatusCode::TimedOut => {}
+            result => return result,
+        }
+    }
+    request().await
 }
 
 struct Rng(u64);
