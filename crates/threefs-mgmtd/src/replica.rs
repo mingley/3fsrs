@@ -13,6 +13,7 @@
 //! - A node gets no further lease once its expiry was proposed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -98,7 +99,26 @@ struct Snapshotted<R, C> {
     cluster: C,
 }
 
-type Waiter = oneshot::Sender<Result<Applied>>;
+/// Whoever waits for a command. Counted until it has an answer.
+struct Waiter {
+    sender: oneshot::Sender<Result<Applied>>,
+    _counted: Counted,
+}
+
+impl Waiter {
+    fn send(self, result: Result<Applied>) {
+        // The caller may have given up.
+        let _ = self.sender.send(result);
+    }
+}
+
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 /// `Unavailable` means that the change had no effect. After `TimedOut` or a
 /// dropped sender it may still take effect.
 pub type Pending = oneshot::Receiver<Result<Applied>>;
@@ -146,6 +166,10 @@ pub struct Status {
     /// This manager can serve, not only win elections.
     pub active: bool,
     pub commit: u64,
+    /// Requests that wait until their command is committed, including those
+    /// whose caller gave up. If this is above zero on the leader while `commit`
+    /// stands still, no change gets through.
+    pub waiting: usize,
     pub membership: Arc<Membership>,
 }
 
@@ -184,6 +208,7 @@ pub struct Replica {
     config: ReplicaConfig,
     clock: Box<dyn Clock + Send + Sync>,
     queue: Mutex<Vec<Queued>>,
+    waiting: Arc<AtomicUsize>,
     inner: Mutex<Inner>,
     view: Mutex<View>,
 }
@@ -278,6 +303,7 @@ impl Replica {
             term: core.term(),
             leader: None,
             active: false,
+            waiting: 0,
             commit: core.commit(),
             membership: Arc::clone(core.membership()),
         };
@@ -286,6 +312,7 @@ impl Replica {
             config,
             clock: Box::new(clock),
             queue: Mutex::default(),
+            waiting: Arc::default(),
             view: Mutex::new(View {
                 routing: Arc::clone(&routing),
                 history: History::default(),
@@ -324,6 +351,7 @@ impl Replica {
         let view = self.view();
         Status {
             active: now < view.lease_until,
+            waiting: self.waiting.load(Ordering::Relaxed),
             ..view.status.clone()
         }
     }
@@ -395,7 +423,7 @@ impl Replica {
             let expired = self.settle(inner)?;
             self.publish(inner, &expired);
             for (waiter, result) in inner.done.drain(..) {
-                let _ = waiter.send(result);
+                waiter.send(result);
             }
             Ok(value)
         });
@@ -597,11 +625,18 @@ impl Replica {
         self.queue(&Operation::Share(change))
     }
 
+    fn waiter(&self) -> (Waiter, Pending) {
+        let (sender, pending) = oneshot::channel();
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _counted = Counted(Arc::clone(&self.waiting));
+        (Waiter { sender, _counted }, pending)
+    }
+
     fn queue(&self, operation: &Operation) -> Result<Pending> {
         if self.clock.now_micros() >= self.view().lease_until {
             return Err(not_leader());
         }
-        let (waiter, pending) = oneshot::channel();
+        let (waiter, pending) = self.waiter();
         self.enqueue(operation, Some(waiter))?;
         Ok(pending)
     }
@@ -626,7 +661,7 @@ impl Replica {
             Ok(first) => first,
             Err(error) => {
                 for waiter in waiters.into_iter().flatten() {
-                    let _ = waiter.send(Err(error.clone()));
+                    waiter.send(Err(error.clone()));
                 }
                 return Ok(Vec::new());
             }
@@ -649,7 +684,7 @@ impl Replica {
         }
         let index = inner.core.change(change, self.clock.now_micros())?;
         let term = inner.core.term();
-        let (waiter, pending) = oneshot::channel();
+        let (waiter, pending) = self.waiter();
         inner.waiters.insert(index, (term, waiter));
         let ((), outgoing) = self.step_locked(&mut inner, |_, _| Ok(()))?;
         Ok((pending, outgoing))

@@ -491,6 +491,7 @@ mod tests {
             term: 5,
             leader: None,
             active: true,
+            waiting: 0,
             commit: 77,
             membership: Arc::new(Membership::default()),
         };

@@ -992,3 +992,37 @@ async fn a_request_that_ends_during_a_disk_write_does_not_stall_the_leader() -> 
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_counts_requests_until_they_have_an_answer() -> Result<()> {
+    let cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let register = |node| RegisterNode {
+        cluster: CLUSTER,
+        node: NodeId(node),
+        addr: "a:1".into(),
+        peer_addr: None,
+        targets: Vec::new(),
+    };
+    client.call(&register(1), BUDGET).await?;
+    let leader = cluster.leader().await;
+    let waiting = || cluster.running[&leader].replica().status().waiting;
+    cluster.write_millis.store(100, Ordering::SeqCst);
+    let slow = tokio::spawn({
+        let (client, request) = (Arc::clone(&client), register(2));
+        async move { client.call(&request, Duration::from_millis(40)).await }
+    });
+    let deadline = Instant::now() + BUDGET;
+    while waiting() == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Its caller gives up before the command is written.
+    let _ = slow.await.unwrap();
+    cluster.write_millis.store(0, Ordering::SeqCst);
+    while waiting() != 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
