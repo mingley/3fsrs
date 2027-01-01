@@ -54,7 +54,7 @@ with the process.
 | --- | --- | --- |
 | `threefs_rpc_server_` | all servers | Requests answered, by `service` and `method`: duration, in progress, bytes, errors by `code`, cancelled. Connections. |
 | `threefs_rpc_client_` | all | The same for requests made to others, with the time to wait for a connection. This is where a slow peer shows. |
-| `threefs_manager_` | managers | Whether it leads, its term and its commit index |
+| `threefs_manager_` | managers | Whether it leads, its term, its commit index and the requests waiting for a commit |
 | `threefs_cluster_` | the leading manager | Nodes, targets and chains by state, refused disks, routing version |
 | `threefs_storage_target_` | storage | By `target`: chain version, what it serves, whether it waits for an operator, how often it returned, room, log size, damage, repairs, scrubs, tombstones |
 | `threefs_meta_` | metadata | Role, and what the background cleanup removed |

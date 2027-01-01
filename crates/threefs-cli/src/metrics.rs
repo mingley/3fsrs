@@ -95,6 +95,12 @@ pub fn manager(out: &mut Exposition, status: &Status, routing: &RoutingInfo) {
         "Last log entry known to be on a majority of managers.",
         status.commit,
     );
+    out.metric(
+        "threefs_manager_waiting_requests",
+        Gauge,
+        "Requests whose command is not committed yet. Only a leader has any.",
+        status.waiting,
+    );
     if !status.active {
         return;
     }
@@ -529,7 +535,7 @@ mod tests {
             term: 5,
             leader: None,
             active: true,
-            waiting: 0,
+            waiting: 3,
             commit: 77,
             membership: Arc::new(Membership::default()),
         };
@@ -540,6 +546,7 @@ mod tests {
                 "threefs_manager_leader 1",
                 "threefs_manager_term 5",
                 "threefs_manager_commit_index 77",
+                "threefs_manager_waiting_requests 3",
                 "threefs_cluster_routing_version 9",
                 "threefs_cluster_nodes{state=\"online\"} 1",
                 "threefs_cluster_nodes{state=\"offline\"} 1",
