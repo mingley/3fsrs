@@ -10,4 +10,5 @@ The [operator's guide](../docs/OPERATIONS.md) explains how to use these files.
 | `prometheus/` | Example configuration for Prometheus |
 | `container/` | An image, and a trial cluster for Docker Compose |
 | `src/` | `threefs-deploy`, which plans chains for new and lost disks |
-| `examples/` | `steady_load`, which checks files on a mount during upgrades and repairs |
+| `examples/` | `steady_load`, which checks files on a mount during upgrades and repairs, and `rolling_upgrade`, which tries an upgrade and the way back with two builds |
+| `trial/` | The image of a host for `rolling_upgrade` |

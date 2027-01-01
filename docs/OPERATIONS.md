@@ -506,7 +506,7 @@ start them in reverse.
 
 **To go back**, do the same steps in the same order with the old program. Take an
 export first, because an older manager may not be able to read what a newer one
-wrote. This worked from c4ca0dc to 824d693. Both have the same protocol number and
+wrote. This worked from c4ca0dc and b2a13ce to 824d693. All have the same protocol number and
 the same stored formats, so it says nothing about builds that differ in these. Going
 back to a build from before 824d693 needs the full stop above, and was not tried.
 
@@ -516,6 +516,15 @@ files, checks every byte, and reports failed and slow calls:
 ```sh
 cargo run --release -p threefs-deploy --example steady_load -- /mnt/3fs/load 3
 touch /mnt/3fs/load/stop        # from another shell, to end it
+```
+
+To rehearse these steps with two builds before you use them, in both directions, on
+a machine of your own with Docker and about ten minutes:
+
+```sh
+docker build -t threefs-trial-host deploy/trial
+cargo build --release -p threefs-deploy --examples
+target/release/examples/rolling_upgrade OLD NEW     # paths of two threefs programs
 ```
 
 ## Erasure coding
@@ -627,3 +636,4 @@ and writes over 0.5 seconds.
 | Metrics of all services except mounts, read by Prometheus with the example configuration | All five answered |
 | A fourth replica before one is removed, without certificates | Data intact |
 | Upgrade from 824d693 to c4ca0dc in the order above and back again, with a client of each build running `steady_load` | 56,038 calls, none failed, no wrong data, the slowest 0.52 seconds. All files were the same with any one storage server stopped. Storage servers took up to 54 seconds each to catch up |
+| The same from 824d693 to b2a13ce and back with `rolling_upgrade` | 93,530 calls, none failed, no wrong data, none over 0.5 seconds. The cluster had settled 15 to 63 seconds after each restart of a storage server |
