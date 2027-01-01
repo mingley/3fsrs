@@ -16,8 +16,9 @@ use threefs_core::{
     ChainTableId, ChainTableVersion, NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError,
 };
 use threefs_meta::{
-    Arbiter, ChainTables, FixedChains, LogOptions, MetaServer, MetaStore, NoStorage, PartitionedKv,
-    Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View, log_end, recovered_view,
+    Arbiter, ChainTables, FixedChains, KvStatus, LogOptions, MetaServer, MetaStore, NoStorage,
+    PartitionedKv, Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View, log_end,
+    recovered_view,
 };
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
 use threefs_net::Role;
@@ -389,7 +390,10 @@ impl Serve<'_> {
     }
 }
 
-async fn start(serve: Serve<'_>) -> Result<MetaServer> {
+/// The state of the local copy, if there is a usable one at the moment.
+type Watch = Box<dyn Fn() -> Option<KvStatus> + Send + Sync>;
+
+async fn start(serve: Serve<'_>) -> Result<(MetaServer, Watch)> {
     let mut options = StoreOptions::default();
     options.removal_delay = serve.removal_delay.unwrap_or(options.removal_delay);
     match &serve.source {
@@ -401,9 +405,11 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
                 chains: *chains,
             };
             let kv = PartitionedKv::open(Path::new(serve.dir), PARTITIONS, serve.log())?;
+            let watched = kv.clone();
             let store = MetaStore::open(kv, NoStorage, chains, SystemClock, layout, options);
-            MetaServer::start_secure(*addr, &server_security(*addr)?, store.await?, MAINTENANCE)
-                .await
+            let security = server_security(*addr)?;
+            let server = MetaServer::start_secure(*addr, &security, store.await?, MAINTENANCE);
+            Ok((server.await?, Box::new(move || Some(watched.status()))))
         }
         Source::Cluster {
             node,
@@ -446,12 +452,19 @@ async fn start(serve: Serve<'_>) -> Result<MetaServer> {
             view.view().await?;
             let peers = TcpPeers::new(*node, servers.clone()).with_security(security.clone());
             let replica = Replica::start(Path::new(serve.dir), view, peers, replica).await?;
+            let copies = [replica.leading(), replica.following()];
+            let watch = move || {
+                let mut copies = copies.iter();
+                copies.find_map(|copy| copy.borrow().as_ref().map(PartitionedKv::status))
+            };
             let open = move |kv| {
                 let (chains, layout) = (chains.clone(), layout.clone());
                 let (files, options) = (files.clone(), options.clone());
                 MetaStore::open(kv, files, chains, SystemClock, layout, options)
             };
-            MetaServer::start_replica(servers[node], &security, replica, open, MAINTENANCE).await
+            let addr = servers[node];
+            let server = MetaServer::start_replica(addr, &security, replica, open, MAINTENANCE);
+            Ok((server.await?, Box::new(watch)))
         }
     }
 }
@@ -481,10 +494,11 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     }
     let serve = parse(args)?;
     runtime()?.block_on(async {
-        let server = Arc::new(start(serve).await?);
+        let (server, copy) = start(serve).await?;
+        let server = Arc::new(server);
         let watched = Arc::clone(&server);
         let _metrics = metrics::serve(&crate::auth::security()?, move |out| {
-            metrics::metadata(out, &watched.status());
+            metrics::metadata(out, &watched.status(), copy());
         })
         .await?;
         writeln!(out, "serving metadata on {}", server.local_addr())?;
@@ -592,7 +606,9 @@ mod tests {
     async fn the_server_starts_on_an_empty_directory() {
         let dir = std::env::temp_dir().join(format!("3fsrs-cli-meta-{}", std::process::id()));
         let line = args(&format!("serve {} 127.0.0.1:0 4", dir.display()));
-        let server = start(parse(&line).unwrap()).await.unwrap();
+        let (server, copy) = start(parse(&line).unwrap()).await.unwrap();
+        assert!(copy().is_some());
+        drop(copy);
         assert_ne!(server.local_addr().port(), 0);
         drop(server);
         std::fs::remove_dir_all(dir).unwrap();
@@ -676,7 +692,10 @@ mod tests {
                 args(&format!("run {id} {} {list} {addr} 3", dir.display()))
             })
             .collect();
-        let launch = async |id: u32| start(parse(&lines[id as usize - 1]).unwrap()).await;
+        let launch = async |id: u32| {
+            let server = start(parse(&lines[id as usize - 1]).unwrap()).await;
+            server.map(|(server, _)| server)
+        };
 
         let table = ChainTableId(3);
         let join = RegisterNode {
@@ -796,7 +815,7 @@ mod tests {
         for id in 1..=3 {
             let dir = dir.join(id.to_string());
             let line = args(&format!("run {id} {} {list} {addr} 3", dir.display()));
-            running.push(start(parse(&line).unwrap()).await.unwrap());
+            running.push(start(parse(&line).unwrap()).await.unwrap().0);
         }
         mkdir(&peers, 3, 1000).await;
         // The first directory is from before.

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use threefs_core::{PublicTargetState, Result, StatusCode, ThreeFsError};
-use threefs_meta::{MetaRole, MetaStatus};
+use threefs_meta::{KvStatus, MetaRole, MetaStatus};
 use threefs_mgmtd::{Chain, RoutingInfo, Status};
 use threefs_net::Security;
 use threefs_net::metrics::{Exposition, Kind, MetricsServer};
@@ -301,7 +301,8 @@ pub fn storage(out: &mut Exposition, targets: &[TargetStatus]) {
     }
 }
 
-pub fn metadata(out: &mut Exposition, status: &MetaStatus) {
+/// `copy` is missing while the server has no usable one.
+pub fn metadata(out: &mut Exposition, status: &MetaStatus, copy: Option<KvStatus>) {
     out.family(
         "threefs_meta_role",
         Gauge,
@@ -327,6 +328,21 @@ pub fn metadata(out: &mut Exposition, status: &MetaStatus) {
         ("ended_sessions_total", Counter, done.sessions, "Sessions of lost clients ended."),
         ("forgotten_requests_total", Counter, done.requests, "Records of old requests removed."),
         ("unlinked_files_in_use", Gauge, done.in_use, "Unlinked files that a client may still have open."),
+    ];
+    for (name, kind, value, help) in numbers {
+        out.metric(&format!("threefs_meta_{name}"), kind, help, value);
+    }
+    let Some(copy) = copy else { return };
+    #[rustfmt::skip]
+    let numbers = [
+        ("epoch", Gauge, copy.epoch, "Goes up with each new primary. 0 without replication."),
+        ("applied_position", Gauge, copy.applied, "Last commit in this copy. A backup is behind by the difference to the primary."),
+        ("confirmed_position", Gauge, copy.confirmed, "Last commit that this server knows to survive. A backup learns it only when it answers reads."),
+        ("conflicts_total", Counter, copy.conflicts, "Transactions that failed because of another one. Most are tried again."),
+        ("memory_bytes", Gauge, copy.memory_bytes, "Memory of the tables, without the cache of file blocks."),
+        ("cold_partitions", Gauge, copy.cold_partitions as u64, "Partitions that are only partly in memory."),
+        ("files", Gauge, copy.files as u64, "Sorted files of the current snapshot."),
+        ("file_bytes", Gauge, copy.file_bytes, "Size of these files."),
     ];
     for (name, kind, value, help) in numbers {
         out.metric(&format!("threefs_meta_{name}"), kind, help, value);
@@ -479,6 +495,29 @@ mod tests {
         for line in lines {
             assert!(text.lines().any(|l| l == *line), "{line} is not in\n{text}");
         }
+    }
+
+    #[test]
+    fn a_metadata_server_without_a_copy_shows_no_position() {
+        let status = MetaStatus::default();
+        let none = text(|out| metadata(out, &status, None));
+        expect(&none, &["threefs_meta_role{role=\"none\"} 1"]);
+        assert!(!none.contains("position"));
+        let copy = KvStatus {
+            applied: 9,
+            confirmed: 8,
+            conflicts: 2,
+            ..KvStatus::default()
+        };
+        let some = text(|out| metadata(out, &status, Some(copy)));
+        expect(
+            &some,
+            &[
+                "threefs_meta_applied_position 9",
+                "threefs_meta_confirmed_position 8",
+                "threefs_meta_conflicts_total 2",
+            ],
+        );
     }
 
     #[test]

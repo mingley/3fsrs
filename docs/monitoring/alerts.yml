@@ -29,6 +29,21 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "No metadata server accepts changes"
+      - alert: ThreefsMetadataCopyMissing
+        expr: threefs_meta_role{role="none"} == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Metadata server {{ $labels.instance }} has no current copy"
+      - alert: ThreefsMetadataBackupBehind
+        # Put the metadata servers of each cluster into a job of their own.
+        expr: |
+          max by (job) (threefs_meta_applied_position) - on (job) group_right threefs_meta_applied_position > 0
+          and changes(threefs_meta_applied_position[1m]) == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Metadata backup {{ $labels.instance }} is {{ $value }} commits behind and does not catch up"
       - alert: ThreefsChainUnavailable
         expr: threefs_cluster_chains{state="unavailable"} > 0
         for: 1m

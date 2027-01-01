@@ -57,7 +57,7 @@ with the process.
 | `threefs_manager_` | managers | Whether it leads, its term, its commit index and the requests waiting for a commit |
 | `threefs_cluster_` | the leading manager | Nodes, targets and chains by state, refused disks, routing version |
 | `threefs_storage_target_` | storage | By `target`: chain version, what it serves, whether it waits for an operator, how often it returned, room, log size, damage, repairs, scrubs, tombstones |
-| `threefs_meta_` | metadata | Role, and what the background cleanup removed |
+| `threefs_meta_` | metadata | Role, position in the log, conflicts, memory and file sizes, and what the background cleanup removed |
 | `threefs_ec_`, `threefs_gc_` | workers | By `pass`: results, time of the last complete one, and what it converted, repaired, evicted or removed |
 | `process_`, `threefs_build_info` | all | CPU, memory, open files (Linux only), start time, version |
 
@@ -75,6 +75,10 @@ Some are easy to misread:
   be off by up to a factor of two.
 - **Room** is what the engine was formatted with. If the file system below is
   smaller or shared, watch that as well. `full` takes both into account.
+- **Metadata backups** are behind by the difference between the primary's
+  `threefs_meta_applied_position` and theirs. Scrapes happen at different times,
+  so a busy backup always seems a little behind. The positions, conflicts and
+  sizes are missing while a server has no current copy.
 - **Storage numbers** are up to half a second old. Room and log size are missing
   while the target is closed.
 
@@ -106,8 +110,8 @@ cargo test --release -p threefs-net --lib cost_of_one_call -- --ignored --nocapt
 
 ## Not covered
 
-- How far a replica that catches up, or a metadata backup, is behind. A chain
-  stays `degraded` or `single_copy` until its replica has caught up.
+- How far a storage replica that catches up is behind. A chain stays `degraded`
+  or `single_copy` until its replica has caught up.
 - Hit rates of caches, and the time of disk operations by themselves.
 - Traces of single requests.
 - The commands that end by themselves, such as `threefs fs`.

@@ -148,7 +148,7 @@ fn every_daemon_shows_what_it_does() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let site = Site(root.join(format!("metrics-{}", std::process::id())));
     fs::create_dir(&site.0).unwrap();
-    let probes: Vec<_> = (0..6)
+    let probes: Vec<_> = (0..7)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
     let addrs: Vec<_> = probes
@@ -184,12 +184,17 @@ fn every_daemon_shows_what_it_does() {
     manager.wait_for(complete, |v| v == 1.0);
     manager.wait_for("threefs_cluster_nodes{state=\"online\"}", |v| v == 2.0);
 
-    let (dir, member) = (site.dir("meta"), format!("1={}", addrs[5]));
-    site.succeed(&["meta", "format", managers, &member], "");
-    let meta = site.serve(&[
-        "meta", "run", "1", &dir, &member, managers, "1", "1", "32768",
-    ]);
+    let first = format!("1={}", addrs[5]);
+    let members = format!("{first},2={}", addrs[6]);
+    site.succeed(&["meta", "format", managers, &first], "");
+    let [meta, backup] = ["1", "2"].map(|id| {
+        let dir = site.dir(&format!("meta{id}"));
+        site.serve(&[
+            "meta", "run", id, &dir, &members, managers, "1", "1", "32768",
+        ])
+    });
     meta.wait_for("threefs_meta_role{role=\"primary\"}", |v| v == 1.0);
+    backup.wait_for("threefs_meta_role{role=\"backup\"}", |v| v == 1.0);
     let cluster = format!("cluster:{managers}");
     let data = "x".repeat(100_000);
     site.succeed(&["fs", "write", &cluster, "f"], &data);
@@ -232,6 +237,10 @@ fn every_daemon_shows_what_it_does() {
     storage[1].wait_for(writes, |v| v == 0.0);
     let created = "duration_seconds_count{service=\"meta\",method=\"create_file\"}";
     meta.wait_for(&format!("threefs_rpc_server_{created}"), |v| v >= 1.0);
+    let position = "threefs_meta_applied_position";
+    meta.wait_for(position, |v| v >= 1.0);
+    let reached = meta.value(position).unwrap();
+    backup.wait_for(position, |v| v >= reached);
 
     let gc = [
         "gc-worker",
