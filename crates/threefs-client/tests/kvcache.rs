@@ -213,7 +213,12 @@ fn listing_pages_through_heads_and_conditional_removal_detects_change() {
         write.overwrite = true;
         put(&client, write).await;
         assert_eq!(client.remove_listed(&found[0]).await, Ok(false));
+        let again = client.find(&keys[..3]).await;
+        let again: Vec<_> = again.into_iter().map(|blob| blob.unwrap()).collect();
+        assert_ne!(again[0].as_ref(), Some(&found[0]), "replaced");
+        assert_eq!(again[1].as_ref(), Some(&found[1]));
         assert_eq!(client.remove_listed(&found[1]).await, Ok(true));
+        assert_eq!(client.find(&keys[1..2]).await, [Ok(None)]);
         assert_eq!(client.match_prefix(&keys).await, 1);
     });
 }

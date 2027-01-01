@@ -296,6 +296,22 @@ impl<S: ChunkStore> KvCacheClient<S> {
             .collect()
     }
 
+    /// [`Self::stat`] in the form of a listing, to ask storage about the blobs
+    /// or to remove exactly these.
+    pub async fn find(&self, keys: &[BlobKey]) -> Vec<Result<Option<Listed>>> {
+        let heads = self.heads(keys.iter().map(|key| (key, 1024))).await;
+        let found = keys.iter().zip(heads).map(|(key, head)| {
+            Ok(head?.map(|(chain, head)| Listed {
+                key: key.clone(),
+                meta: head.meta,
+                chain,
+                chunk: self.table.head(&key.key),
+                version: head.version,
+            }))
+        });
+        found.collect()
+    }
+
     /// Number of leading keys that are present, for longest-prefix matching.
     /// A key that cannot be checked ends the prefix, so the answer is safe to
     /// act on but may be shorter than the truth.

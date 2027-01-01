@@ -63,6 +63,8 @@ there are no settings that could disagree.
 | --- | --- |
 | `threefs kvcache tables DIR` | Names of all tables that hold anything |
 | `threefs kvcache ls DIR TABLE [PREFIX]` | Blobs, also those on chains that new blobs no longer go to |
+| `threefs kvcache ls DIR TABLE [PREFIX] --reads` | Last read of each blob, and how many reads there were |
+| `threefs kvcache stats DIR TABLE [--hottest=N]` | Size, time since the last use, and the roots that were read most |
 | `threefs kvcache drop DIR TABLE [PREFIX]` | Counts what would be removed |
 | `threefs kvcache drop DIR TABLE [PREFIX] --yes` | Removes it |
 
@@ -74,12 +76,20 @@ end up with an empty table. Parts of unfinished writes stay until
 `threefs kvcache collect` or the garbage collector removes them after the grace
 period, and until then `tables` still shows the name.
 
+Storage servers keep the read times in memory, and every replica of a chain is
+asked, because each may have served the latest read. After a restart a server
+only knows that nothing was read since. The output then says for how long there
+was no read, and never shows the restart as one. These commands do not count as
+reads themselves. Upstream keeps access times and counts in the metadata store
+of its chunk engine, so they have to be written but outlive a restart. See
+[GARBAGE_COLLECTION.md](GARBAGE_COLLECTION.md) for how eviction uses the times.
+On a cluster with certificates, `stats` and `--reads` need one for an admin or a
+worker.
+
 ## Not implemented
 
 - Writing new blobs directly as stripes, and migration
   between layouts. Values that the erasure coding worker converted read normally
-- Statistics and last reads of a table as a command. The garbage collector
-  reports both for the table it works on, see [GARBAGE_COLLECTION.md](GARBAGE_COLLECTION.md)
 - Limits stored with a table. They are options of `threefs gc-worker cache`
 - Streaming reads and writes of a single BlobKV value
 

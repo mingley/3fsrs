@@ -255,6 +255,34 @@ fn the_collector_follows_reads_on_a_cluster_and_survives_a_lost_server() {
         let output = gc("cache", &["t"]);
         assert!(output.status.success(), "{output:?}");
     }
+    // The commands for people agree with what the collector goes by.
+    let admin = |args: &[&str]| {
+        let args = [&args[..2], &[&cluster], &args[2..]].concat();
+        site.succeed("worker-1", &args, b"")
+    };
+    let reads = admin(&["kvcache", "ls", "t", "--reads"]);
+    let lines: Vec<_> = reads.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(
+        lines[0].starts_with("a 1000 bytes, 1 reads, last "),
+        "{reads}"
+    );
+    assert!(
+        lines[1].starts_with("b 1000 bytes, 0 reads, none in "),
+        "{reads}"
+    );
+    let read = admin(&["kvcache", "stat", "t", "a", "--reads"]);
+    assert!(read.starts_with("a 1000 bytes, 1 reads, last "), "{read}");
+    let stats = admin(&["kvcache", "stats", "t"]);
+    assert!(
+        stats.starts_with("4 blobs with 4000 bytes\nlast used "),
+        "{stats}"
+    );
+    assert!(stats.ends_with("root a: 1 reads\n"), "{stats}");
+    // An ordinary client may not ask who reads what.
+    let args = ["kvcache", "stats", &cluster, "t"];
+    let refused = site.call("client-1", &args, b"");
+    assert!(!refused.status.success(), "{refused:?}");
     let output = gc("cache", &["t", "--max-bytes=1000"]);
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
