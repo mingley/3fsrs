@@ -12,8 +12,10 @@
 mod listing;
 mod patch;
 mod ranges;
+mod survey;
 pub use patch::{Outline, Patch, PatchStep, Sums};
 pub use ranges::{BatchEncoder, ReadPart};
+pub use survey::{Held, MAX_SURVEY, SURVEY_BYTES, Survey};
 
 use std::collections::VecDeque;
 
@@ -35,6 +37,8 @@ pub const MAX_PAGE: u16 = 256;
 /// keep this format. A change gets a method of its own, whose number in
 /// `threefs_proto::protocol` goes into the header, see [`Request::packet`].
 const SCHEMA: u8 = 1;
+const SURVEY: u16 = 96;
+const DIGEST: u16 = 97;
 const RAISE: u16 = 98;
 const FORGET: u16 = 99;
 const INSPECT: u16 = 100;
@@ -64,6 +68,8 @@ const RELAY_PATCH: u16 = 119;
 #[must_use]
 pub fn peer_method_name(method: u16) -> Option<&'static str> {
     Some(match method {
+        SURVEY => "survey",
+        DIGEST => "digest",
         RAISE => "raise",
         FORGET => "forget",
         INSPECT => "inspect",
@@ -122,6 +128,14 @@ pub enum Request {
     Scrub {
         start: Option<ChunkId>,
     },
+    /// The keys after this one with their committed versions. Unlike a scrub it
+    /// reads nothing but the index, and a busy key is as good as any other.
+    Survey {
+        after: Option<ChunkId>,
+    },
+    /// Read the committed images of these sorted keys from the disk, as far as
+    /// one reply goes. Keys may change meanwhile, each answer is of its own time.
+    Digest(Vec<ChunkId>),
     /// Commit a staged version whose stored bytes are damaged. The image holds
     /// the same bytes and has been published.
     Restore(Image),
@@ -246,6 +260,9 @@ pub enum Reply {
     /// The patch does not fit what is here, and nothing changed.
     Unpatched,
     Manifest(Manifest),
+    Survey(Survey),
+    /// At least one, in the order of the keys.
+    Digests(Vec<Held>),
     Ack,
     /// Sorted IDs, with the first unreturned ID as the inclusive cursor.
     Page {
@@ -265,7 +282,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(RAISE..=RELAY_PATCH).contains(&header.method_id)
+        || !(SURVEY..=RELAY_PATCH).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -420,7 +437,7 @@ impl Request {
 
     /// Whether the method is one of the replication methods.
     pub fn is_private(packet: &MessagePacket) -> bool {
-        (RAISE..=RELAY_PATCH).contains(&packet.header.method_id)
+        (SURVEY..=RELAY_PATCH).contains(&packet.header.method_id)
     }
 
     /// The chain and epoch in front of every request, without decoding it.
@@ -432,11 +449,13 @@ impl Request {
 
     /// Send the image of a publication to a replica that is still catching up
     /// and may lack earlier versions. Both methods share one body and reply.
-    /// A patch needs its base in any case, and is refused without.
+    /// A patch needs its base in any case, and is refused without. Older builds
+    /// refused all patches then, with an error for the writer.
     pub fn publish_as_install(packet: &mut MessagePacket) {
         debug_assert!(matches!(packet.header.method_id, PUBLISH | PATCH));
-        if packet.header.method_id == PUBLISH {
-            packet.header.method_id = INSTALL;
+        match packet.header.method_id {
+            PUBLISH => packet.header.method_id = INSTALL,
+            _ => packet.header.needs = 3,
         }
     }
 
@@ -468,11 +487,13 @@ impl Request {
     /// The chunks that this request reads or writes. A scan of many has none.
     pub fn keys(packet: &MessagePacket) -> Vec<ChunkId> {
         match Self::decode(packet) {
+            Ok((.., Self::Digest(keys))) => keys,
             Ok((.., Self::ReadBatch(ranges))) => ranges.into_iter().map(|r| r.id).collect(),
             Ok((
                 ..,
                 Self::Scan { .. }
                 | Self::Scrub { .. }
+                | Self::Survey { .. }
                 | Self::List { .. }
                 | Self::Raise(_)
                 | Self::Forget { .. },
@@ -672,6 +693,14 @@ impl Request {
                 put_id(&mut out, start.as_ref())?;
                 SCRUB
             }
+            Self::Survey { after } => {
+                put_id(&mut out, after.as_ref())?;
+                SURVEY
+            }
+            Self::Digest(keys) => {
+                survey::write_keys(&mut out, keys)?;
+                DIGEST
+            }
             Self::Scan { start, limit } => {
                 if !(1..=MAX_PAGE).contains(limit) {
                     return Err(invalid());
@@ -683,8 +712,10 @@ impl Request {
         };
         let mut packet = MessagePacket::request(ServiceId::Storage, method, rpc_id, out.freeze());
         packet.header.trace_id = trace;
-        if matches!(method, OUTLINE | PATCH | RELAY_PATCH) {
-            packet.header.needs = 2;
+        match method {
+            OUTLINE | PATCH | RELAY_PATCH => packet.header.needs = 2,
+            SURVEY | DIGEST => packet.header.needs = 3,
+            _ => {}
         }
         Ok(packet)
     }
@@ -764,6 +795,10 @@ impl Request {
             SCRUB => Self::Scrub {
                 start: get_id(&mut input)?,
             },
+            SURVEY => Self::Survey {
+                after: get_id(&mut input)?,
+            },
+            DIGEST => Self::Digest(survey::read_keys(&mut input)?),
             SCAN => {
                 let start = get_id(&mut input)?;
                 let limit = input.try_get_u16().map_err(|_| invalid())?;
@@ -907,6 +942,18 @@ impl Reply {
                 }
                 put_id(&mut out, page.next.as_ref())?;
             }
+            (Self::Survey(page), Request::Survey { after }) => {
+                if !page.follows(after.as_ref()) {
+                    return Err(invalid());
+                }
+                page.write(&mut out)?;
+            }
+            (Self::Digests(held), Request::Digest(keys)) => {
+                if held.len() > keys.len() {
+                    return Err(invalid());
+                }
+                survey::write_held(&mut out, held)?;
+            }
             (Self::Page { ids, next }, Request::Scan { start, limit }) => {
                 check_page(ids.iter(), next.as_ref())?;
                 if ids.len() > limit as usize
@@ -1018,6 +1065,8 @@ impl Reply {
                 page.check()?;
                 Self::Manifest(page)
             }
+            SURVEY => Self::Survey(Survey::read(&mut input)?),
+            DIGEST => Self::Digests(survey::read_held(&mut input)?),
             SCAN => {
                 let n = input.try_get_u16().map_err(|_| invalid())?;
                 if n > MAX_PAGE {
@@ -1273,6 +1322,19 @@ mod tests {
                 },
                 Reply::Ack,
             ),
+            (
+                Request::Survey {
+                    after: Some(key.clone()),
+                },
+                Reply::Survey(Survey {
+                    rows: vec![(ChunkId::new([1]), ChunkVer(3))],
+                    next: Some(ChunkId::new([2])),
+                }),
+            ),
+            (
+                Request::Digest(vec![key.clone(), ChunkId::new([1]), ChunkId::new([2])]),
+                Reply::Digests(vec![Some((ChunkVer(3), [7; 32])), None]),
+            ),
         ] {
             let msg = MessagePacket::decode(packet(req.clone())?.encode()?)?;
             assert_eq!(
@@ -1294,7 +1356,7 @@ mod tests {
                 messages.insert(name, packet.payload.as_bytes().to_vec());
             }
         }
-        assert!(methods.into_iter().eq(RAISE..=RELAY_PATCH));
+        assert!(methods.into_iter().eq(SURVEY..=RELAY_PATCH));
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/messages.txt");
         recorded::check(path, &messages);
         Ok(())

@@ -8,9 +8,10 @@
 //! |-------:|-------|
 //! | 1 | All messages that had no number yet |
 //! | 2 | `RegisterTarget::complete`. Patches of chunks between storage servers (private methods 117 to 119) |
+//! | 3 | How a storage server compares a returning target with its own (private methods 96 and 97). Such a target takes patches |
 
 /// What this build speaks.
-pub const CURRENT: u8 = 2;
+pub const CURRENT: u8 = 3;
 
 /// The lowest number of a peer that this build works with. Raising it ends
 /// rolling upgrades from builds below, so do it at least one release later than

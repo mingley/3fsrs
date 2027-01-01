@@ -75,16 +75,27 @@ fn is_patched(path: &Path, key: &str) -> bool {
 /// Each pair of neighbours uses what both know, in any order of builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chains_replicate_through_any_mix_of_builds() -> Result<()> {
-    assert_eq!((OLDEST, CURRENT), (1, 2), "extend this test");
-    for mix in 0..8 {
-        let numbers = [0, 1, 2].map(|bit| 1 + (mix >> bit & 1) as u8);
+    assert_eq!((OLDEST, CURRENT), (1, 3), "extend this test");
+    for mix in 0..27 {
+        let numbers = [1, 3, 9].map(|unit| 1 + (mix / unit % 3) as u8);
         let mut c = Cluster::with_layout(&format!("mix-{mix}"), 3, LAYOUT).await?;
+        // Each one misses a write and finds two that it knows already.
+        let missed = |turn: usize| format!("missed-{turn}");
+        c.write(1, &missed(0), 1, "before").await?;
         for (node, number) in (1..).zip(numbers) {
             c.servers.remove(&node).unwrap().shutdown().await?;
+            c.expire().await;
+            c.settle().await;
+            let head = c.serving()[0];
+            c.write(head, &missed(node as usize), 1, "absent").await?;
             let mut config = config(&c.root, node, false);
             config.security = speaking(number);
             c.start_with(config).await?;
             c.settle().await;
+        }
+        c.check(&missed(0), Some("before")).await;
+        for node in 1..=3 {
+            c.check(&missed(node), Some("absent")).await;
         }
         // The head comes last, as each one rejoined behind the others.
         let order = c.serving();

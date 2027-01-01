@@ -22,6 +22,7 @@ use crate::forward::{self, Successor};
 use crate::gates::KeyGates;
 use crate::links::{Links, Onward};
 use crate::membership::{ChainRoute, Lease};
+use crate::reconfigure::Feed;
 use crate::session::{Gate, Members, serve_watched};
 use crate::target::Target;
 use crate::wire::{Reply, Request, Stamp, View};
@@ -167,6 +168,8 @@ pub(crate) struct Epoch {
     pub caught_up: AtomicBool,
     /// This replica's successor confirmed that it received everything.
     pub fed: AtomicBool,
+    /// What it has received until then.
+    pub feed: tokio::sync::Mutex<Feed>,
     /// Set by a head while its members may have different floors. Locked while
     /// raising them.
     pub uneven: tokio::sync::Mutex<bool>,
@@ -249,6 +252,7 @@ impl Epoch {
             inherited: Mutex::default(),
             caught_up: AtomicBool::new(caught_up),
             fed: AtomicBool::new(false),
+            feed: tokio::sync::Mutex::default(),
             uneven: tokio::sync::Mutex::new(false),
             disk,
         })

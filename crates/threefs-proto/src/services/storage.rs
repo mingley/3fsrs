@@ -1,5 +1,5 @@
 //! Storage messages. Clients use [`StorageService`]. Storage servers also call
-//! [`StoragePeerService`] on each other. Methods 98 to 119 belong to the
+//! [`StoragePeerService`] on each other. Methods 96 to 119 belong to the
 //! private replication RPCs of the storage crate, which carry raw images.
 
 use bytes::Bytes;

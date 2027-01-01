@@ -26,8 +26,8 @@ use crate::lane::Lanes;
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
-    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, Manifest, Outline, Patch, PatchStep,
-    ReadPart, Reply, Request, Stamp, Summary, View,
+    BatchEncoder, Image, MAX_IMAGE, MAX_KEY, MAX_PAGE, MAX_SURVEY, Manifest, Outline, Patch,
+    PatchStep, ReadPart, Reply, Request, SURVEY_BYTES, Stamp, Summary, Survey, View,
 };
 use crate::{
     Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
@@ -237,6 +237,20 @@ async fn all<T>(futures: impl Iterator<Item = impl Future<Output = Option<T>>>) 
     running.into_iter().map(|(_, output)| output).collect()
 }
 
+/// A reply with digests ends after so many bytes of images, because reading them
+/// has to fit into the time limits for disks and calls.
+const DIGEST_BYTES: usize = 16 << 20;
+
+fn check_size(meta: &ChunkMeta) -> Result<()> {
+    if meta.len as usize > MAX_IMAGE || meta.id.as_bytes().len() > MAX_KEY {
+        return Err(ThreeFsError::new(
+            StatusCode::ChecksumMismatch,
+            "oversized persisted record",
+        ));
+    }
+    Ok(())
+}
+
 fn mismatch(message: &'static str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::VersionMismatch, message)
 }
@@ -437,6 +451,50 @@ impl Replica {
                     next: page.next,
                 }
             }
+            Request::Survey { after } => {
+                // As for a scrub.
+                self.engine.flush()?;
+                let start = after.as_ref().map(list::successor);
+                let page = self.engine.sync_page(
+                    &[],
+                    start.as_ref(),
+                    usize::from(MAX_SURVEY),
+                    SURVEY_BYTES,
+                )?;
+                let more = page.next.is_some();
+                let next = page.entries.last().map(|entry| entry.meta.id.clone());
+                let mut rows = Vec::with_capacity(page.entries.len());
+                for entry in page.entries {
+                    // The engine shows a staged version instead. A key without
+                    // another one has nothing that counts yet.
+                    if let Some(chunk) = self.committed(&entry.meta.id)? {
+                        rows.push((entry.meta.id, chunk.meta().version));
+                    }
+                }
+                Reply::Survey(Survey {
+                    rows,
+                    next: next.filter(|_| more),
+                })
+            }
+            Request::Digest(keys) => {
+                self.engine.flush()?;
+                let mut held = Vec::with_capacity(keys.len());
+                let mut read = 0;
+                for id in &keys {
+                    if read >= DIGEST_BYTES {
+                        break;
+                    }
+                    held.push(self.locks.run(id, false, || {
+                        let Some(chunk) = self.committed(id)? else {
+                            return Ok(None);
+                        };
+                        check_size(chunk.meta())?;
+                        read += chunk.meta().len as usize;
+                        Ok(Some((chunk.meta().version, self.digest(&chunk)?)))
+                    })?);
+                }
+                Reply::Digests(held)
+            }
             Request::Read => {
                 let state = self.locks.run(&id, true, || {
                     self.read_state(&id, self.settles(), |chunk| {
@@ -479,7 +537,8 @@ impl Replica {
             Request::Patch(PatchStep::Stage, _) if self.tail => {
                 return Err(mismatch("tail requires a publish request"));
             }
-            Request::Patch(PatchStep::Publish, _) if !self.tail => {
+            // One that catches up commits what it gets, like an installation.
+            Request::Patch(PatchStep::Publish, _) if !self.tail && !self.catching_up => {
                 return Err(mismatch("only the tail may publish before commit"));
             }
             Request::Patch(PatchStep::Stage | PatchStep::Publish, patch) => {
@@ -792,12 +851,7 @@ impl Replica {
     }
 
     fn summarize(&self, meta: ChunkMeta) -> Result<Summary> {
-        if meta.len as usize > MAX_IMAGE || meta.id.as_bytes().len() > MAX_KEY {
-            return Err(ThreeFsError::new(
-                StatusCode::ChecksumMismatch,
-                "oversized persisted record",
-            ));
-        }
+        check_size(&meta)?;
         let digest = self.locks.run(&meta.id, false, || {
             let chunk = self.engine.get(&meta.id)?;
             let current = chunk.meta();
@@ -813,14 +867,19 @@ impl Replica {
                     "record changed during scrub",
                 ));
             }
-            let image = intact(self.cache.verify(&chunk))?;
-            Ok(image.map_or(Summary::DAMAGED, |image| image.digest()))
+            self.digest(&chunk)
         })?;
         Ok(Summary {
             id: meta.id,
             version: meta.version,
             digest,
         })
+    }
+
+    /// What is on the disk now. The caller has the key to itself.
+    fn digest(&self, chunk: &Arc<Chunk>) -> Result<[u8; 32]> {
+        let image = intact(self.cache.verify(chunk))?;
+        Ok(image.map_or(Summary::DAMAGED, |image| image.digest()))
     }
 
     fn committed(&self, id: &ChunkId) -> Result<Option<Arc<Chunk>>> {
@@ -1154,7 +1213,7 @@ impl Replica {
         let changes = patch.slices();
         let enter = || {
             faults::write(&self.engine, false)?;
-            let write = match self.tail {
+            let write = match self.tail || self.catching_up {
                 true => ChunkEngine::put_patch,
                 false => ChunkEngine::stage_patch,
             };
@@ -1709,6 +1768,85 @@ mod tests {
             );
             assert_eq!(r.engine.used_slots(), 0);
         }
+        Ok(())
+    }
+
+    fn send(r: &Replica, id: &ChunkId, request: Request) -> Result<Reply> {
+        Reply::decode(&r.handle(request.packet(CHAIN, EPOCH, id, 100)?)?)
+    }
+
+    /// Send the request while a write of the key holds its lock, and finish that
+    /// write once the request waits for it.
+    fn across_a_write(r: &Replica, id: &ChunkId, new: &Image, request: Request) -> Result<Reply> {
+        std::thread::scope(|scope| {
+            let (_, reply) = r.locks.run(id, false, || {
+                let reply = scope.spawn(|| run(r, request));
+                // The map, this write and the request.
+                while Arc::strong_count(&r.locks.0.lock().unwrap()[id]) < 3 {
+                    std::thread::yield_now();
+                }
+                Ok((r.write(id, new.clone(), true)?, reply))
+            })?;
+            reply.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_key_that_changes_meanwhile_fails_a_scrub_but_no_digest() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(false);
+        let keys = [1, 2, 3].map(|n| ChunkId::new([n]));
+        for id in &keys {
+            send(&r, id, Request::Install(image(1, b"one")))?;
+        }
+        let two = image(2, b"two");
+        let scrub = across_a_write(&r, &keys[1], &two, Request::Scrub { start: None });
+        assert_eq!(scrub.unwrap_err().code(), StatusCode::TransactionConflict);
+
+        let (one, three) = (image(1, b"one"), image(3, b"three"));
+        let digest = Request::Digest(keys.to_vec());
+        let held = across_a_write(&r, &keys[1], &three, digest)?;
+        let old = Some((ChunkVer(1), one.digest()));
+        let new = Some((ChunkVer(3), three.digest()));
+        assert_eq!(held, Reply::Digests(vec![old, new, old]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_survey_passes_over_pending_and_missing_keys() -> Result<()> {
+        let disk = Disk::new();
+        let r = disk.open(false);
+        let id = |n: u16| ChunkId::new(n.to_be_bytes());
+        let survey = |after: Option<ChunkId>| {
+            let Reply::Survey(page) = run(&r, Request::Survey { after }).unwrap() else {
+                panic!("expected a survey")
+            };
+            page
+        };
+        assert_eq!((survey(None).rows, survey(None).next), (vec![], None));
+        // A page with nothing but keys that were never committed, then others.
+        for n in 0..MAX_SURVEY {
+            send(&r, &id(n), Request::Stage(image(1, b"one")))?;
+        }
+        for n in [MAX_SURVEY, MAX_SURVEY + 1] {
+            send(&r, &id(n), Request::Install(image(1, b"one")))?;
+        }
+        send(&r, &id(MAX_SURVEY), Request::Stage(image(2, b"two")))?;
+        let first = survey(None);
+        assert_eq!(first.rows, []);
+        assert_eq!(first.next, Some(id(MAX_SURVEY - 1)));
+        // The key that a page ends with may be gone when the next one is read.
+        let gone = first.next.clone().unwrap();
+        r.engine.discard(&gone, ChunkVer(1))?;
+        let rest = survey(first.next);
+        let row = |n| (id(n), ChunkVer(1));
+        assert_eq!(rest.rows, [row(MAX_SURVEY), row(MAX_SURVEY + 1)]);
+        assert_eq!(rest.next, None);
+
+        let keys = vec![id(0), gone, id(MAX_SURVEY)];
+        let held = Some((ChunkVer(1), image(1, b"one").digest()));
+        let digests = run(&r, Request::Digest(keys))?;
+        assert_eq!(digests, Reply::Digests(vec![None, None, held]));
         Ok(())
     }
 

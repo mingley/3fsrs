@@ -457,10 +457,10 @@ durable at once or are written before anyone relies on them:
   it. Its commit makes the write visible, so it is not deferred once that
   replica answers for keys with a write in progress. Before that it refuses such
   reads, and after a crash it waits for the head to finish what is pending.
-- A replica that is catching up drops pending writes when it starts. A page of
-  its index, which the copy always requests, therefore writes its deferred
-  commits first. Otherwise a crash could undo one after the replica recorded
-  that it is complete.
+- A replica that is catching up drops pending writes when it starts. A request
+  for its index or its digests, which the copy always sends, therefore writes
+  its deferred commits first. Otherwise a crash could undo one after the replica
+  recorded that it is complete.
 - Rotation of a `LocalChain` writes them before it records the new order. A
   tail must never hold an intent.
 
@@ -687,7 +687,10 @@ its predecessors could lack that write and return the older value.
 before the last serving replica commits it. In parallel, that replica compares
 both indexes by key, version and SHA-256 and copies what is missing. The copy
 waits until all writes from earlier versions are finished, because a lost tail
-may have shown them to a reader.
+may have shown them to a reader. It takes one pass over the keys that existed
+when it began, whatever clients write meanwhile, and a lost connection does not
+start it again. Towards a target of a build before protocol number 3, it needs a
+moment in which no key of a page changes.
 
 **Lost disks.** The [health check](../crates/threefs-storage/src/health.rs) of
 each target covers all its blocking work. A sync that fails, or an operation

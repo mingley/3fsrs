@@ -102,7 +102,7 @@ number anyway to prevent that, and then the lengths serve no purpose.
    has an example of every command and a test compares what they lead to, as
    two builds must come to the same result. A new field needs a default that is
    left out when written. Changing what an old command does needs a new command.
-8. **Private storage methods** (98 to 119) relay bodies unread, so these never change.
+8. **Private storage methods** (96 to 119) relay bodies unread, so these never change.
    Add a method with a new number and set `needs` for it in `Request::packet`.
 9. **Permissions never depend on a number.** The table of roles and methods is the
    same for all. If a new field makes a check stricter, treat requests without it
@@ -135,7 +135,7 @@ runs today's code, so it does not show bugs of the old one. Extend
 
 | Test | Result |
 |---|---|
-| Chains of three in all 8 mixes of numbers 1 and 2, with single and concurrent writes | All copies equal. Patches went exactly where both neighbours know them |
+| Chains of three in all 27 mixes of numbers 1 to 3, with single and concurrent writes, where each server missed one and caught up | All copies equal. Patches went exactly where both neighbours know them |
 | Three managers and three storage servers, upgraded one at a time and then taken back, one server of three killed each time, while a client of each number wrote and checked its data | No lost write, all copies equal |
 | A low number with certificates, in both protections | Same permissions |
 | Two real programs, 824d693 and c4ca0dc, upgraded and taken back one process at a time under load | No failed call, no wrong data. Both have number 2, see [Operations](OPERATIONS.md#what-was-tried) |

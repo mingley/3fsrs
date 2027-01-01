@@ -25,13 +25,18 @@
 //!
 //! A replica that catches up receives every new write *before* the last
 //! serving replica commits it, so it lacks nothing that anybody has read. In
-//! parallel its predecessor walks its own index and copies what is missing.
+//! parallel its predecessor lists the keys of both once and settles each with
+//! new writes of that key held back. A settled key stays so under this version.
+//! Hence one pass is enough whatever clients write, and after an error it goes
+//! on where it stopped. A successor that restarts meanwhile still has what it
+//! confirmed. If it comes with another disk, the chain gets a new version.
 //! Writes staged under an earlier version are the exception. They may have
 //! been visible at a tail that is gone, so the copy starts after the head has
 //! finished all of them. Removals may have been forgotten in the meantime, see
 //! `forget.rs`.
 
 use std::collections::VecDeque;
+use std::mem::take;
 use std::sync::atomic::Ordering;
 
 use threefs_chunk::ChunkEngine;
@@ -42,8 +47,11 @@ use threefs_proto::services::{ChainEpoch, EpochAdopted, FinishSync, QueryEpoch};
 
 use crate::cache::load;
 use crate::epoch::{Epoch, unavailable};
+use crate::list::successor;
 use crate::replica::{commit_image, same_bytes};
-use crate::wire::{Image, MAX_PAGE, Reply, Request, Stamp, Summary};
+use crate::wire::{
+    Held, Image, MAX_PAGE, MAX_SURVEY, Reply, Request, SURVEY_BYTES, Stamp, Summary,
+};
 
 /// What the serving members have in common.
 struct Peers {
@@ -309,7 +317,7 @@ impl Epoch {
     /// that is gone. The head has to finish it before this replica answers
     /// for the key, and before the successor can count as complete.
     async fn await_inherited(&self) -> Result<()> {
-        let mut staged = std::mem::take(&mut *self.inherited.lock().unwrap());
+        let mut staged = take(&mut *self.inherited.lock().unwrap());
         let left = on_disk(self, move |engine| {
             staged.retain(|(id, version)| {
                 engine
@@ -344,9 +352,80 @@ impl Epoch {
     }
 
     /// Copy everything the successor lacks while writes continue, then tell
-    /// it. Both sides are sorted by key. Nobody forgets a removal meanwhile.
+    /// it. Nobody forgets a removal meanwhile.
     async fn feed_successor(&self) -> Result<()> {
         let to = self.core.route.syncing().expect("syncing successor").node;
+        let mut progress = self.feed.lock().await;
+        match self.feed(to, &mut progress).await {
+            // A server of an older build.
+            Err(error) if error.code() == StatusCode::Unimplemented => self.merge(to).await?,
+            result => result?,
+        }
+        // The successor may have a higher one that nobody else has. Keys that it
+        // is about to receive can be below that.
+        let floor = self.core.target.graves.floor();
+        self.order(to, Request::Raise(floor)).await?;
+        self.core
+            .links
+            .ask(to, &FinishSync { at: self.at() })
+            .await?;
+        *progress = Feed::default();
+        Ok(())
+    }
+
+    /// Settle every key that either side held when this began. It takes one
+    /// pass, whatever clients write in the meantime, because all that they write
+    /// under this version reaches the successor before it is committed here. For
+    /// the same reason a key stays settled, so after an error this goes on where
+    /// it stopped.
+    async fn feed(&self, to: NodeId, progress: &mut Feed) -> Result<()> {
+        // First, as it frees space that the copies may need. No key that the
+        // successor gets from now on is unknown here. Its index takes far less
+        // time to list than to fill, so new keys cannot keep this going.
+        while !progress.cleared {
+            self.check()?;
+            let after = progress.after.clone();
+            let request = Request::Survey { after };
+            let Reply::Survey(page) = self.ask(to, &ChunkId::new(b"_"), request).await? else {
+                return Err(unavailable("expected a survey"));
+            };
+            self.settle_unknown(to, page.rows).await?;
+            progress.cleared = page.next.is_none();
+            progress.after = page.next;
+        }
+        while !progress.listed {
+            let start = progress.keys.last().map(successor);
+            let page = on_disk(self, move |engine| {
+                engine.sync_page(&[], start.as_ref(), usize::from(MAX_SURVEY), SURVEY_BYTES)
+            })
+            .await?;
+            progress.listed = page.next.is_none();
+            let ids = page.entries.into_iter().map(|entry| entry.meta.id);
+            progress.keys.extend(ids);
+        }
+        while progress.copied < progress.keys.len() {
+            self.check()?;
+            let keys = &progress.keys[progress.copied..];
+            let keys = &keys[..keys.len().min(usize::from(MAX_PAGE))];
+            let request = Request::Digest(keys.to_vec());
+            let Reply::Digests(held) = self.ask(to, &keys[0], request).await? else {
+                return Err(unavailable("expected digests"));
+            };
+            if held.len() > keys.len() {
+                return Err(unavailable("more digests than keys"));
+            }
+            for (id, held) in keys.iter().zip(held) {
+                self.copy(to, id, held).await?;
+                progress.copied += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::feed`], for a successor that only knows scrubs. Both sides
+    /// are sorted by key. A scrub fails if a key changes while it reads a page,
+    /// and then this begins again, so it needs a quiet moment.
+    async fn merge(&self, to: NodeId) -> Result<()> {
         let mut theirs = Remote::default();
         let mut start = None;
         loop {
@@ -357,10 +436,11 @@ impl Epoch {
             for entry in page.entries {
                 let id = entry.meta.id;
                 while let Some(row) = theirs.next_before(self, to, Some(&id)).await? {
-                    self.settle_unknown(to, row).await?;
+                    self.settle_unknown(to, vec![(row.id, row.version)]).await?;
                 }
                 let row = theirs.take(&id);
-                self.copy(to, &id, row).await?;
+                let held = row.map(|row| (row.version, row.digest));
+                self.copy(to, &id, held).await?;
             }
             start = page.next;
             if start.is_none() {
@@ -368,45 +448,54 @@ impl Epoch {
             }
         }
         while let Some(row) = theirs.next_before(self, to, None).await? {
-            self.settle_unknown(to, row).await?;
+            self.settle_unknown(to, vec![(row.id, row.version)]).await?;
         }
-        // The successor may have a higher one that nobody else has. Keys that it
-        // is about to receive can be below that.
-        let floor = self.core.target.graves.floor();
-        self.order(to, Request::Raise(floor)).await?;
-        self.core
-            .links
-            .ask(to, &FinishSync { at: self.at() })
-            .await?;
         Ok(())
     }
 
-    /// A key that was not in our page. Either it was written since, or this
-    /// chain has removed and forgotten it while the successor was away.
-    async fn settle_unknown(&self, to: NodeId, row: Summary) -> Result<()> {
-        let gates = self.core.copies.as_ref().expect("feeding replica");
-        let (id, version) = (row.id, row.version);
-        let _key = gates.lock(&id).await;
-        self.check()?;
-        let floor = self.core.target.graves.floor();
-        let key = id.clone();
-        let (known, begun) = on_disk(self, move |engine| {
-            Ok((engine.get(&key).is_ok(), engine.pending(&key).is_some()))
+    /// Look for keys at the successor that are not known here. Each was either
+    /// written since it was listed, or this chain has removed and forgotten it
+    /// while the successor was away.
+    async fn settle_unknown(&self, to: NodeId, rows: Vec<(ChunkId, ChunkVer)>) -> Result<()> {
+        let unknown = on_disk(self, move |engine| {
+            let mut rows = rows;
+            rows.retain(|(id, _)| engine.get(id).is_err());
+            Ok(rows)
         })
         .await?;
-        if known {
-            return Ok(());
+        let floor = self.core.target.graves.floor();
+        let (forgotten, strange): (Vec<_>, Vec<_>) = unknown
+            .into_iter()
+            .partition(|(_, version)| *version <= floor);
+        for (id, _) in strange {
+            self.settle_strange(&id).await?;
         }
-        if version > floor {
-            // The successor may be ahead by the write in progress.
-            return match begun {
-                true => Ok(()),
-                false => Err(diverged(&id, "unknown data at the successor")),
-            };
+        for chunks in forgotten.chunks(usize::from(MAX_PAGE)) {
+            self.check()?;
+            // New versions are above the floor. So this has no effect if the
+            // next write of a key has arrived there, and is necessary if that
+            // write never does.
+            let chunks = chunks.to_vec();
+            self.order(to, Request::Forget { floor, chunks }).await?;
         }
-        // It has no effect if a write in progress has arrived there.
-        let chunks = vec![(id.clone(), version)];
-        self.order(to, Request::Forget { floor, chunks }).await
+        Ok(())
+    }
+
+    /// A version that only the successor seems to have. It may be ahead by a
+    /// write in progress.
+    async fn settle_strange(&self, id: &ChunkId) -> Result<()> {
+        let gates = self.core.copies.as_ref().expect("feeding replica");
+        let _key = gates.lock(id).await;
+        self.check()?;
+        let key = id.clone();
+        let known = on_disk(self, move |engine| {
+            Ok(engine.get(&key).is_ok() || engine.pending(&key).is_some())
+        })
+        .await?;
+        if !known {
+            return Err(diverged(id, "unknown data at the successor"));
+        }
+        Ok(())
     }
 
     /// Send a request without a key of its own to the successor.
@@ -417,7 +506,7 @@ impl Epoch {
         }
     }
 
-    async fn copy(&self, to: NodeId, id: &ChunkId, row: Option<Summary>) -> Result<()> {
+    async fn copy(&self, to: NodeId, id: &ChunkId, held: Held) -> Result<()> {
         // Excludes forwarded writes of this key, so an old image can never
         // follow a newer one.
         let gates = self.core.copies.as_ref().expect("feeding replica");
@@ -438,7 +527,7 @@ impl Epoch {
         let Some((digest, image)) = committed else {
             return Ok(());
         };
-        let mut known = row.map(|row| (row.version, row.digest));
+        let mut known = held;
         if pending.is_some() || known.is_some_and(|(version, _)| version > image.version) {
             // An interrupted write may have reached the successor already.
             let theirs = self.holding(to, id).await?;
@@ -492,8 +581,22 @@ impl Epoch {
     }
 }
 
-/// The successor's index, read one page at a time. Rows may be outdated by
-/// the time they are used, but only in favour of newer versions.
+/// How far [`Epoch::feed`] has come.
+#[derive(Default)]
+pub(crate) struct Feed {
+    /// The successor's keys up to this one are known here.
+    after: Option<ChunkId>,
+    cleared: bool,
+    /// Our own keys. They share their bytes with the index.
+    keys: Vec<ChunkId>,
+    listed: bool,
+    /// The successor has so many of them.
+    copied: usize,
+}
+
+/// The index of a successor of an older build, read one page at a time. Rows
+/// may be outdated by the time they are used, but only in favour of newer
+/// versions.
 #[derive(Default)]
 struct Remote {
     rows: VecDeque<Summary>,
