@@ -18,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::auth::{Identity, Peer, Role, Security, Stream};
+use crate::metrics::{CONNECTIONS, MADE, SERVED, outcome};
 use crate::{Clock, Transport, validate_response};
 
 mod frame;
@@ -34,6 +35,8 @@ const SHARED_BYTES: usize = 256 * 1024;
 /// connection before they would have to wait for an in-flight slot.
 const MIN_LOAD: usize = SHARED_BYTES / MAX_IN_FLIGHT;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Instead of a deadline that the clock cannot express.
+const FOREVER: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub(crate) fn disconnected() -> ThreeFsError {
     ThreeFsError::new(StatusCode::Unavailable, "TCP peer disconnected")
@@ -362,15 +365,20 @@ impl Transport for TcpTransport {
                     ThreeFsError::new(StatusCode::InvalidArgument, "TCP deadline out of range")
                 })?,
         };
-        if Instant::now() >= deadline {
+        let start = Instant::now();
+        if start >= deadline {
             return Err(expired());
         }
+        let call = MADE.start(&msg.header, msg.payload.as_bytes().len());
         // Include local admission and queueing in the caller's budget.
         let result = timeout_at(deadline, self.exchange(msg, deadline)).await;
-        if Instant::now() >= deadline {
-            return Err(expired());
-        }
-        result.map_err(|_| expired())?
+        let end = Instant::now();
+        let result = match result {
+            Ok(result) if end < deadline => result,
+            _ => Err(expired()),
+        };
+        call.finish(end - start, outcome(&result));
+        result
     }
 }
 
@@ -649,7 +657,10 @@ where
     stream.set_nodelay(true).map_err(broken)?;
     let (stream, peer) = timeout(HANDSHAKE_TIMEOUT, security.answer(stream))
         .await
-        .map_err(|_| expired())??;
+        .map_err(|_| expired())
+        .flatten()
+        .inspect_err(|_| CONNECTIONS.refuse())?;
+    let _open = CONNECTIONS.open();
     match stream {
         Stream::Plain(stream) => {
             let (reader, writer) = stream.into_split();
@@ -696,7 +707,9 @@ where
                 }
                 let handler = Arc::clone(&handler);
                 let (allowed, caller) = (peer.check(&request), peer.identity());
+                let call = SERVED.start(&request.header, request.payload.as_bytes().len());
                 jobs.spawn(async move {
+                    let start = Instant::now();
                     let budget = match request.header.deadline_micros {
                         0 => DEFAULT_TIMEOUT,
                         deadline => Duration::from_micros(deadline.saturating_sub(request.header.trace_micros)),
@@ -706,10 +719,14 @@ where
                         if budget.is_zero() {
                             return Err(expired());
                         }
-                        let response = timeout(budget, handler(caller, request.clone())).await.map_err(|_| expired())??;
+                        // Reading the clock is most of what the metrics cost,
+                        // so the deadline goes by the same reading.
+                        let deadline = start.checked_add(budget).unwrap_or(start + FOREVER);
+                        let response = timeout_at(deadline, handler(caller, request.clone())).await.map_err(|_| expired())??;
                         validate_response(&request.header, &response.header)?;
                         Ok(response)
                     }.await;
+                    call.finish(start.elapsed(), outcome(&reply));
                     let packet = reply.unwrap_or_else(|err| request.error_response(&err));
                     (packet, slot)
                 });

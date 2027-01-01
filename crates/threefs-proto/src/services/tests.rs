@@ -605,7 +605,7 @@ fn opaque_fields_share_payload_and_check_version_and_size() {
 #[test]
 fn dispatch_returns_correlated_service_error() {
     message! { Find { inode: InodeId } }
-    service!(FindService, Meta { find = 100: Find -> Find });
+    service!(FindService, FIND, Meta { find = 100: Find -> Find });
     struct Missing;
     impl FindService for Missing {
         async fn find(&self, request: Find) -> Result<Find> {
@@ -637,7 +637,7 @@ mod many {
     message! { Ping {} }
     message! { Add { left: u64, right: u64 } }
     message! { Sum { total: u64 } }
-    service!(Several, Meta {
+    service!(Several, SEVERAL, Meta {
         ping = 100: Ping -> Ping,
         add = 101: Add -> Sum,
     });
@@ -713,4 +713,20 @@ fn registrations_without_complete_targets_keep_their_first_form() -> Result<()> 
     assert_eq!(new.payload.bytes()[..first_form.len()], first_form);
     assert_eq!(RegisterNode::decode_request(&new)?, request);
     Ok(())
+}
+
+#[test]
+fn methods_have_the_names_of_their_contracts() {
+    for (service, method, name) in [
+        (ServiceId::Mgmtd, 37, Some("consensus")),
+        (ServiceId::Meta, 1, Some("stat_path")),
+        (ServiceId::Meta, 101, Some("ship_log")),
+        (ServiceId::Storage, 24, Some("read_chunks")),
+        (ServiceId::Storage, 121, Some("finish_sync")),
+        (ServiceId::Storage, 1, None),
+        (ServiceId::EcWorker, 1, Some("echo")),
+        (ServiceId::GcWorker, 3, Some("get_disk_status")),
+    ] {
+        assert_eq!(method_name(service, method), name);
+    }
 }

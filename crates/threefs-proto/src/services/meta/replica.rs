@@ -64,7 +64,7 @@ message! {
     ConfirmedIndex { position: u64, epoch: u64 }
 }
 
-service!(MetaReplicaService, Meta {
+service!(MetaReplicaService, META_REPLICA, Meta {
     ship_log = 101: ShipLog -> LogState,
     renew_lease = 102: RenewLease -> LogState,
     install_snapshot = 103: InstallSnapshot -> LogState,

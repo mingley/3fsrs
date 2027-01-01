@@ -225,7 +225,7 @@ message! {
     ChainSpace { capacity: u64, free: u64 }
 }
 
-service!(StorageService, Storage {
+service!(StorageService, STORAGE, Storage {
     /// Local state of one replica. A diagnostic, not a linearizable read.
     query_chunk = 12: QueryChunk -> ChunkMetadata,
     /// Mutations are accepted by the head of the chain only.
@@ -268,7 +268,7 @@ message! {
 }
 message! { SyncFinished {} }
 
-service!(StoragePeerService, Storage {
+service!(StoragePeerService, STORAGE_PEER, Storage {
     query_epoch = 120: QueryEpoch -> EpochAdopted,
     finish_sync = 121: FinishSync -> SyncFinished,
 });

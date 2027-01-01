@@ -107,6 +107,8 @@ roles! {
     Client = "client",
     /// An operator, who may change the cluster and do whatever clients do.
     Admin = "admin",
+    /// Reads the [metrics](crate::metrics) of every process, and nothing else.
+    Monitor = "monitor",
 }
 
 /// The subject of a certificate. Node IDs count separately for each role.
@@ -212,6 +214,8 @@ struct Credentials {
     identity: Identity,
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
+    /// The same for HTTP, which is always encrypted.
+    scrapes: Arc<ServerConfig>,
     servers: Arc<WebPkiServerVerifier>,
     clients: Arc<dyn ClientCertVerifier>,
 }
@@ -268,6 +272,8 @@ impl Credentials {
         server.alpn_protocols = vec![protection.protocol().to_vec()];
         // Every connection must present a certificate that is valid now.
         server.send_tls13_tickets = 0;
+        let mut scrapes = server.clone();
+        scrapes.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mut client = ClientConfig::builder_with_provider(Arc::clone(provider))
             .with_protocol_versions(versions)
             .map_err(tls)?
@@ -280,6 +286,7 @@ impl Credentials {
             identity,
             client: Arc::new(client),
             server: Arc::new(server),
+            scrapes: Arc::new(scrapes),
             servers,
             clients,
         })
@@ -424,6 +431,46 @@ impl Security {
         stream.write_u8(WELCOME).await.map_err(refused)?;
         stream.flush().await.map_err(refused)?;
         Ok((files.settle(stream.into()), peer))
+    }
+
+    /// Accept an HTTP connection, and say whether its caller may see metrics.
+    /// The stream is encrypted if this process has a certificate.
+    pub(crate) async fn answer_scrape(
+        &self,
+        stream: TcpStream,
+    ) -> Result<(
+        std::result::Result<Box<tokio_rustls::server::TlsStream<TcpStream>>, TcpStream>,
+        Result<()>,
+    )> {
+        let Some(files) = &self.0 else {
+            return Ok((Err(stream), Ok(())));
+        };
+        let acceptor = TlsAcceptor::from(Arc::clone(&files.current().scrapes));
+        let stream = acceptor.accept(stream).await.map_err(refused)?;
+        let chain = stream.get_ref().1.peer_certificates().unwrap_or_default();
+        let caller = identify(chain.first().ok_or_else(|| denied("no certificate"))?)?;
+        let allowed = match caller.role {
+            Role::Monitor | Role::Admin => Ok(()),
+            _ => Err(denied(format!("{caller} may not read metrics"))),
+        };
+        Ok((Ok(Box::new(stream)), allowed))
+    }
+}
+
+#[cfg(test)]
+impl Security {
+    /// Connect like an HTTP client with this certificate.
+    pub(crate) async fn scrape(
+        &self,
+        stream: TcpStream,
+        role: Role,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let files = self.0.as_ref().expect("a certificate");
+        let mut config = ClientConfig::clone(&files.current().client);
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let name = ServerName::try_from(server_name(role, None)).map_err(tls)?;
+        let connector = TlsConnector::from(Arc::new(config));
+        connector.connect(name, stream).await.map_err(refused)
     }
 }
 

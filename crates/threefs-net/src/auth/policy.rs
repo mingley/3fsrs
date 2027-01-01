@@ -9,6 +9,7 @@ use threefs_proto::{MessagePacket, ServiceId};
 use super::Role::{self, Admin, Client, Manager, Meta, Storage, Worker};
 use super::{Identity, denied};
 
+/// All but those who only read metrics.
 const EVERYONE: &[Role] = &[Manager, Storage, Meta, Worker, Client, Admin];
 /// Processes that work with files and chunks.
 const USERS: &[Role] = &[Meta, Worker, Client, Admin];
@@ -197,6 +198,7 @@ mod tests {
             reach(Client),
             [session, files.clone(), chunks.clone(), none(), none()]
         );
+        assert_eq!(reach(Role::Monitor), [(); 5].map(|()| none()));
         let mut admin = vec![5];
         admin.extend((34..=50).filter(|&method| method != Consensus::METHOD_ID));
         assert_eq!(

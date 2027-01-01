@@ -309,7 +309,7 @@ message! {
 }
 message! { ConsensusReply { body: Bytes } }
 
-service!(MgmtdService, Mgmtd {
+service!(MgmtdService, MGMTD, Mgmtd {
     heartbeat = 3: Heartbeat -> HeartbeatReply,
     register_node = 4: RegisterNode -> Registration,
     get_routing_info = 5: GetRoutingInfo -> RoutingInfo,

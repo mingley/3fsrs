@@ -17,7 +17,7 @@ mod layout;
 pub use layout::{
     ChainRef, ChainSelection, DEFAULT_CHUNK, Layout, MAX_CHUNK, MAX_STRIPE, StripeMap,
 };
-mod replica;
+pub(super) mod replica;
 pub use replica::*;
 
 /// Version byte of a stored inode or directory entry.
@@ -674,7 +674,7 @@ message! { StatFilesystem { caller: Caller } }
 message! { FilesystemStats { capacity_bytes: u64, free_bytes: u64 } }
 message! { MetaDone {} }
 
-service!(MetaService, Meta {
+service!(MetaService, META, Meta {
     stat_path = 1: StatPath -> Inode,
     stat_inodes = 2: StatInodes -> InodeBatch,
     open_file = 3: OpenFile -> OpenedFile,

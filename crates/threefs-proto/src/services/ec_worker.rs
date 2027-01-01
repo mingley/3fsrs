@@ -9,6 +9,6 @@ use crate::{MessagePacket, ServiceId};
 
 message! { EcEcho { message: Bytes } }
 message! { EcEchoResponse { message: Bytes } }
-service!(EcWorkerService, EcWorker {
+service!(EcWorkerService, EC_WORKER, EcWorker {
     echo = 1: EcEcho -> EcEchoResponse,
 });

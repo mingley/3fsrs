@@ -96,7 +96,7 @@ macro_rules! message {
 // Check the route and decode the entire request before invoking the service
 // implementation. An unknown method is an explicit unimplemented error.
 macro_rules! service {
-    ($name:ident, $id:ident {
+    ($name:ident, $names:ident, $id:ident {
         $($(#[$doc:meta])* $method:ident = $number:literal: $req:ident -> $rsp:ident),+ $(,)?
     }) => {
         $(impl RpcRequest for $req {
@@ -104,6 +104,9 @@ macro_rules! service {
             const SERVICE: ServiceId = ServiceId::$id;
             const METHOD_ID: u16 = $number;
         })+
+
+        #[allow(dead_code)] // for a service in a test
+        pub(in crate::services) const $names: &[(u16, &str)] = &[$(($number, stringify!($method))),+];
 
         pub trait $name: Sync {
             $($(#[$doc])*
@@ -140,6 +143,22 @@ pub use gc_worker::*;
 pub use meta::*;
 pub use mgmtd::*;
 pub use storage::*;
+
+/// What logs and metrics call a method. None if no contract here describes it,
+/// which includes the private replication methods of the storage crate.
+#[must_use]
+pub fn method_name(service: ServiceId, method: u16) -> Option<&'static str> {
+    let families: &[&[(u16, &str)]] = match service {
+        ServiceId::Mgmtd => &[mgmtd::MGMTD],
+        ServiceId::Meta => &[meta::META, meta::replica::META_REPLICA],
+        ServiceId::Storage => &[storage::STORAGE, storage::STORAGE_PEER],
+        ServiceId::EcWorker => &[ec_worker::EC_WORKER],
+        ServiceId::GcWorker => &[gc_worker::GC_WORKER],
+    };
+    let mut all = families.iter().copied().flatten();
+    all.find(|(number, _)| *number == method)
+        .map(|(_, name)| *name)
+}
 
 #[cfg(test)]
 mod tests;
