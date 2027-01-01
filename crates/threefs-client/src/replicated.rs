@@ -477,6 +477,13 @@ impl<B: Coordinators> ChainStore<B> {
                         Decision::Conflict
                     })
                 }
+                // An absent key shows the floor of its chain if that is higher, so
+                // the version cannot tell how many updates there were. This only
+                // says that the named value is gone and the key is absent now. In
+                // between, someone may have replaced the value and removed that.
+                Guard::Version(old) if ours && current.version > old && op == Mutation::Remove => {
+                    Ok(Decision::Applied(current.version))
+                }
                 // Versions only grow, so the expected one never existed.
                 Guard::Version(old) if current.version <= old => Ok(Decision::Conflict),
                 Guard::Absent if ours => Ok(Decision::Applied(current.version)),
