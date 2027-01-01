@@ -24,7 +24,7 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Run workspace tests
-        run: cargo test --workspace --all-targets --all-features --locked
+        run: cargo test --workspace --all-targets --all-features --locked --no-fail-fast
       - name: Check the portable CRC path without CPU acceleration
         run: cargo test --locked -p threefs-core --lib --no-default-features
       - name: Build release workspace

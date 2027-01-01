@@ -120,6 +120,35 @@ impl Setup {
             .collect()
     }
 
+    /// Returns once the server answers nobody any more.
+    async fn stop(&mut self, index: usize) {
+        let route = self.routes.snapshot().await.unwrap().chains[&CHAIN].clone();
+        let mut request = read();
+        request.at.version = route.version;
+        drop(self.servers.remove(index));
+        // Its open connections end a moment after the drop.
+        let end = tokio::time::Instant::now() + BUDGET;
+        let gone = route.serving().nth(index).expect("a member");
+        while self.client.ask(gone, &request, BUDGET).await.is_ok() {
+            assert!(tokio::time::Instant::now() < end, "still answers");
+            tokio::task::yield_now().await;
+        }
+        self.fail([]);
+    }
+
+    /// The result while every attempt is refused. On a busy machine the last
+    /// attempt may still wait for its answer when the time is over.
+    async fn never_admitted(&self, write: WriteChunk) -> Option<StatusCode> {
+        let budget = |turn| Duration::from_millis(100_u64 << turn);
+        for turn in 0..4 {
+            let refused = code(self.client.call(write.clone(), budget(turn)).await);
+            if refused != Some(StatusCode::TimedOut) {
+                return refused;
+            }
+        }
+        Some(StatusCode::TimedOut)
+    }
+
     fn fail(&self, codes: impl IntoIterator<Item = StatusCode>) {
         self.script.seen.lock().unwrap().clear();
         *self.script.failures.lock().unwrap() = codes.into_iter().collect();
@@ -174,8 +203,7 @@ async fn mutations_keep_their_tag_and_follow_the_head() -> Result<()> {
 
     // The head is gone. Another one takes over during the retries.
     let nodes = setup.nodes();
-    drop(setup.servers.remove(0));
-    setup.fail([]);
+    setup.stop(0).await;
     let routes = Arc::clone(&setup.routes);
     let failover = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -196,9 +224,10 @@ async fn mutations_keep_their_tag_and_follow_the_head() -> Result<()> {
     let full = setup.client.call(setup.write(CHAIN)?, BUDGET).await;
     assert_eq!(code(full), Some(StatusCode::NoSpace));
     setup.fail([VersionMismatch; 1000]);
-    let short = Duration::from_millis(100);
-    let refused = setup.client.call(setup.write(CHAIN)?, short).await;
-    assert_eq!(code(refused), Some(Unavailable));
+    assert_eq!(
+        setup.never_admitted(setup.write(CHAIN)?).await,
+        Some(Unavailable)
+    );
     setup.fail([]);
     let absent = setup.client.call(setup.write(ChainId(9))?, BUDGET).await;
     assert_eq!(code(absent), Some(StatusCode::NotFound));
@@ -224,9 +253,7 @@ async fn mutations_without_a_receipt_stop_once_their_outcome_is_unknown() -> Res
     setup.client.call(write.clone(), BUDGET).await?;
     assert_eq!(setup.script.seen.lock().unwrap().len(), 4);
     setup.fail([NotAdmitted; 1000]);
-    let short = Duration::from_millis(100);
-    let refused = setup.client.call(write.clone(), short).await;
-    assert_eq!(code(refused), Some(Unavailable));
+    assert_eq!(setup.never_admitted(write.clone()).await, Some(Unavailable));
     // A refusal says nothing about an earlier attempt.
     setup.fail([NotAdmitted, Unavailable, NotAdmitted]);
     let lost = setup.client.call(write, BUDGET).await;
@@ -240,7 +267,10 @@ async fn mutations_without_a_receipt_stop_once_their_outcome_is_unknown() -> Res
         .lock()
         .unwrap()
         .extend([NotAdmitted; 1000]);
-    let lost = setup.client.call(with_receipt, short).await;
+    let lost = setup
+        .client
+        .call(with_receipt, Duration::from_millis(100))
+        .await;
     assert_eq!(code(lost), Some(StatusCode::TimedOut));
     Ok(())
 }
@@ -309,15 +339,8 @@ async fn a_question_to_one_replica_goes_nowhere_else() -> Result<()> {
         }
         setup.fail([]);
     }
-    drop(setup.servers.remove(1));
+    setup.stop(1).await;
     let gone = route.serving().nth(1).expect("three members");
-    // Its open connections end a moment after the drop.
-    let end = tokio::time::Instant::now() + BUDGET;
-    while setup.client.ask(gone, &request, BUDGET).await.is_ok() {
-        assert!(tokio::time::Instant::now() < end, "still answers");
-        tokio::task::yield_now().await;
-    }
-    setup.fail([]);
     let refused = setup.client.ask(gone, &request, BUDGET).await;
     assert_eq!(code(refused), Some(Unavailable));
     assert!(setup.seen().is_empty());

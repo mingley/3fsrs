@@ -256,8 +256,11 @@ async fn the_daemon_converts_and_refills_a_replaced_server() -> Result<()> {
     let user: usize = (0..KEYS).map(|index| value(index).len()).sum();
     println!("{user} bytes of data: empty {empty:?}, copies {copies}, then {after:?}");
     let share = |bytes: u64| bytes as f64 / user as f64;
-    assert!((2.9..3.2).contains(&share(copies - empty[0])));
-    assert!((1.4..1.7).contains(&share(after[1] - empty[1])));
+    // Other systems do not give unused parts of a file back in the same way.
+    if cfg!(target_os = "linux") {
+        assert!((2.9..3.2).contains(&share(copies - empty[0])));
+        assert!((1.4..1.7).contains(&share(after[1] - empty[1])));
+    }
     let report = succeed(&["ec-worker", "once", &managers, "--verify"]);
     assert_eq!(report, "maintain:\nconvert:\n");
     let options = ["--cold-after=1", "--convert-every=1", "--maintain-every=1"];
@@ -274,7 +277,9 @@ async fn the_daemon_converts_and_refills_a_replaced_server() -> Result<()> {
 
     // It took the space that the converted copies gave up.
     let reused = occupied(&root, [1, 2, 3]);
-    assert!(reused < after[0] + (1 << 19), "{after:?}, then {reused}");
+    if cfg!(target_os = "linux") {
+        assert!(reused < after[0] + (1 << 19), "{after:?}, then {reused}");
+    }
 
     // Reads go on while one server and its fragments are gone.
     drop(servers[2].take());
