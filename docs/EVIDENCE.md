@@ -36,6 +36,25 @@ from this table.
 table](SECURITY.md#tests) on loopback sockets. Tests of the managers, the
 replicated metadata servers and a cluster of separate processes use them too.
 
+### Whole clusters under faults
+
+`crates/threefs-cli/tests/faults.rs` runs three managers, three metadata servers,
+four storage servers with twelve disks and two mounts, each as a process of its
+own. It kills, pauses and restarts them at random, disables targets and takes
+disks away. Six workers create, write, sync, truncate, rename, replace and remove
+files meanwhile and keep a record of what was confirmed. In the end a new mount
+has to show exactly that, and every replica has to serve again. `cargo test` runs
+20 seconds of it. `bench/faults.sh` runs many seeds for longer and repeats the
+check with each storage server down.
+
+A planted defect, a client that reports a failed chunk write as done, was found in
+one of two runs of 30 seconds. So one short run proves little.
+
+Not covered: a killed process does not lose what the kernel holds, so missing disk
+syncs stay unnoticed here. Everything runs on one machine without network faults.
+Known problem: a replica may not catch up while its keys change all the time
+(`BUSY=1`).
+
 ### Core primitives
 
 `cargo test --locked -p threefs-core` checks CRC32C dispatch and the portable
