@@ -199,8 +199,7 @@ fn read_command() -> Result<Command> {
     if input.len() as u64 > MAX_COMMAND_BYTES {
         return Err(invalid("management command exceeds 64 KiB"));
     }
-    serde_json::from_slice(&input)
-        .map_err(|err| invalid(&format!("invalid management command: {err}")))
+    Command::from_json(&input)
 }
 
 fn number<T: std::str::FromStr>(value: &str, what: &str) -> Result<T> {

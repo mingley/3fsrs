@@ -306,6 +306,16 @@ fn rank(state: Public) -> usize {
     }
 }
 
+impl Command {
+    /// Refuses unknown fields, which could be misspelled or from a later build.
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        crate::replica::strict(bytes).map_err(|error| {
+            let message = format!("invalid management command: {error}");
+            ThreeFsError::new(StatusCode::InvalidArgument, message)
+        })
+    }
+}
+
 impl RoutingInfo {
     /// Publish exactly one new version after a complete, valid change. Invalid
     /// commands and counter overflows leave all indexes untouched.

@@ -449,8 +449,7 @@ impl MgmtdService for Service {
 
     async fn mutate(&self, request: Mutate) -> Result<Revision> {
         self.0.check_cluster(request.cluster)?;
-        let command: Command = serde_json::from_slice(&request.command)
-            .map_err(|error| invalid(format!("invalid management command: {error}")))?;
+        let command = Command::from_json(&request.command)?;
         // The others follow from registration and leases. Taking a node
         // offline by hand would ignore a lease that it still holds.
         if !matches!(

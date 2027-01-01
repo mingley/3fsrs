@@ -13,6 +13,7 @@ description = "Cluster management daemon: primary leases, heartbeats, RoutingInf
 threefs-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_ignored = "0.1"
 threefs-net.workspace = true
 threefs-proto.workspace = true
 bytes.workspace = true

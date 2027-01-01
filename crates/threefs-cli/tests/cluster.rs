@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,9 @@ use threefs_proto::services::{ChainEpoch, ChunkRange, ReadChunks, RpcRequest, Wr
 use threefs_storage::{
     ChainRoute, ClientConfig, MAX_VALUE, ManagedMembership, Member, RouteSource, StorageClient,
 };
+
+mod ports;
+use ports::free_addr;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -182,14 +185,7 @@ impl Site {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&root)?;
         let root = Scratch(root);
-        let probes: Vec<_> = (0..9)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let addrs: Vec<_> = probes
-            .iter()
-            .map(|probe| probe.local_addr().unwrap().to_string())
-            .collect();
-        drop(probes);
+        let addrs: Vec<_> = (0..9).map(|_| free_addr().to_string()).collect();
         let dir = |name: &str| root.0.join(name).to_str().unwrap().to_owned();
         let certificates = Certificates(certified.then(|| root.0.join("authority")));
         if certified {

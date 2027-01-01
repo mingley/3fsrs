@@ -80,15 +80,16 @@ incomplete, so that nobody mistakes an unreported client for a dead one.
 
 ## Upgrades
 
-Upgrade the managers one after another, then the storage servers and clients. Builds
-of neighbouring [protocol numbers](COMPATIBILITY.md) understand each other.
+[Compatibility](COMPATIBILITY.md) describes what builds promise each other.
+Managers have one more rule, because all of them apply the same log. A
+manager that finds a command, or a detail of one, that it does not know stops with
+`VERSION_MISMATCH` instead of guessing, so it can never come to another state than
+the rest. A release therefore only reads a new kind of command, and the next
+one may write it. Commands from an administrator are checked in the same way, so
+a misspelled field is an error.
 
-After an import, chains on storage servers of protocol 1 wait for `AdoptStale`,
-because these servers do not say whether their disks are complete.
-
-What managers tell each other, and the JSON in commands, routing tables and
-exports, is not covered by the number. Its changes need the
-[rule for opaque bytes](COMPATIBILITY.md#rules-for-developers).
+After an import, chains on storage servers that do not say whether their disks are
+complete wait for `AdoptStale`.
 
 ## Telling clients about a change
 

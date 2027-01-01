@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError};
 use threefs_net::Clock;
@@ -239,11 +240,28 @@ fn encode_state(routing: &RoutingInfo, cluster: &ClusterState) -> Result<Bytes> 
     encode(&Snapshotted { routing, cluster }, MAX_STATE_BYTES)
 }
 
+/// Decode JSON, but refuse fields that this build does not know. Ignoring one
+/// could mean to ignore a condition, and this manager would then diverge from
+/// those that know it.
+pub(crate) fn strict<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, String> {
+    let mut unknown = None;
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_ignored::deserialize(&mut json, |path| {
+        unknown.get_or_insert_with(|| path.to_string());
+    })
+    .map_err(|error| error.to_string())?;
+    json.end().map_err(|error| error.to_string())?;
+    match unknown {
+        Some(path) => Err(format!("unknown field {path}")),
+        None => Ok(value),
+    }
+}
+
 fn decode_state(bytes: &[u8]) -> Result<(Arc<RoutingInfo>, Arc<ClusterState>)> {
-    let state: Snapshotted<RoutingInfo, ClusterState> =
-        serde_json::from_slice(bytes).map_err(|_| {
-            ThreeFsError::new(StatusCode::ChecksumMismatch, "invalid management snapshot")
-        })?;
+    let state: Snapshotted<RoutingInfo, ClusterState> = strict(bytes).map_err(|error| {
+        let message = format!("unknown management snapshot: {error}");
+        ThreeFsError::new(StatusCode::VersionMismatch, message)
+    })?;
     state.routing.validate()?;
     Ok((Arc::new(state.routing), Arc::new(state.cluster)))
 }
@@ -615,8 +633,8 @@ impl Replica {
 
     /// Continue from an export. Only for managers that have no chains.
     pub fn import(&self, export: &[u8]) -> Result<Pending> {
-        let export = serde_json::from_slice(export)
-            .map_err(|error| invalid(&format!("invalid export: {error}")))?;
+        let export =
+            strict(export).map_err(|error| invalid(&format!("invalid export: {error}")))?;
         self.queue(&Operation::Import(Box::new(export)))
     }
 
@@ -773,7 +791,7 @@ impl Inner {
             Payload::Noop | Payload::Config(_) => Ok(Outcome::default()),
             Payload::Data(bytes) => {
                 // Guessing would make this manager diverge from the others.
-                let operation: Operation = serde_json::from_slice(bytes).map_err(|error| {
+                let operation: Operation = strict(bytes).map_err(|error| {
                     ThreeFsError::new(
                         StatusCode::VersionMismatch,
                         format!("unknown management command in the log: {error}"),
@@ -878,3 +896,6 @@ impl Inner {
         })
     }
 }
+
+#[cfg(test)]
+mod format_tests;

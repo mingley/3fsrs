@@ -144,7 +144,7 @@ fn put_membership(out: &mut BytesMut, membership: &Membership) {
 }
 
 fn membership_of(input: &mut Bytes) -> Result<Membership> {
-    serde_json::from_slice(&bytes_of(input)?).map_err(|_| malformed())
+    crate::replica::strict(&bytes_of(input)?).map_err(|_| malformed())
 }
 
 pub(super) fn put_entries(out: &mut BytesMut, entries: &[Entry]) {

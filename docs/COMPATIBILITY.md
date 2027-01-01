@@ -27,7 +27,7 @@ ones cannot talk to it at all, see [Operations](OPERATIONS.md#upgrade).
 |---|---|
 | Metadata, and the metadata log on backups | Yes, by the rule for stored formats below |
 | Chunk log, target record, saved routes | If its format version did not change. The version is in the first 8 bytes of each file. Release notes must name a change |
-| Managers' log and snapshots | Not promised yet. Take an export first |
+| Managers' log and snapshots | Yes, by the same rule. A build that finds something unknown there stops instead of ignoring it. Take an export first all the same |
 
 - **Security does not depend on the number.** A process that claims to be old gets
   no right that it would not have otherwise.
@@ -97,7 +97,10 @@ number anyway to prevent that, and then the lengths serve no purpose.
    the metadata log, JSON commands of managers, or anything inside a `Bytes`
    field, which the transport cannot check. First release a build that reads the
    new format, and write it one release later. For metadata that is
-   `protocol::STORED`.
+   `protocol::STORED`. For managers, [`log.jsonl`](../crates/threefs-mgmtd/tests/log.jsonl)
+   has an example of every command and a test compares what they lead to, as
+   two builds must come to the same result. A new field needs a default that is
+   left out when written. Changing what an old command does needs a new command.
 8. **Private storage methods** (98 to 119) relay bodies unread, so these never change.
    Add a method with a new number and set `needs` for it in `Request::packet`.
 9. **Permissions never depend on a number.** The table of roles and methods is the

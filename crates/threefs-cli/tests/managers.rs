@@ -2,12 +2,14 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Instant;
 
 use threefs_mgmtd::RoutingInfo;
+
+mod ports;
+use ports::free_addr;
 
 struct Managers {
     root: PathBuf,
@@ -36,15 +38,9 @@ impl Managers {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("managers-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let probes: Vec<_> = (0..4)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
         Self {
             root,
-            addrs: probes
-                .iter()
-                .map(|probe| probe.local_addr().unwrap().to_string())
-                .collect(),
+            addrs: (0..4).map(|_| free_addr().to_string()).collect(),
             running: Vec::from_iter((0..4).map(|_| None)),
         }
     }
@@ -177,9 +173,7 @@ fn operators_configure_a_cluster_that_has_an_admin_secret() {
     let secret = root.join("secret");
     fs::write(&secret, "0123456789abcdef0123456789abcdef\n").unwrap();
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = probe.local_addr().unwrap().to_string();
-    drop(probe);
+    let addr = free_addr().to_string();
     let dir = root.join("1");
     let founder = format!("1={addr}");
     let format = cli(&["format", dir.to_str().unwrap(), "5", "1", &founder]).output();

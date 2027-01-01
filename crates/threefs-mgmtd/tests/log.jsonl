@@ -1,0 +1,49 @@
+{"Import":{"format":1,"cluster":7,"routing":{"version":5,"nodes":{"9":{"online":true,"addr":"h9:1","incarnation":1},"10":{"online":true,"addr":"h10:1","incarnation":2}},"targets":{"91":{"node":9,"chain":9,"public":"Serving","local":"Online","disk":"disk 91"},"92":{"node":10,"chain":9,"public":"Serving","local":"Online","disk":"disk 92"}},"chains":{"9":{"version":3,"targets":[91,92],"preferred":[91,92]}},"tables":{},"mappings":{}},"state":{"configs":{},"universal":{},"adopted":{"91":[9,3]},"groups":{}}}}
+{"Route":{"command":{"Join":{"node":9,"addr":"h9:1","targets":[{"id":91,"disk":"disk 91","adopted":[9,4],"complete":true}]}}}}
+{"Route":{"command":{"AdoptStale":{"chain":9,"target":91}}}}
+{"Route":{"command":{"Join":{"node":1,"addr":"h1:1","peer_addr":"p1:1","targets":[{"id":11,"disk":"disk 11","complete":false},{"id":12,"disk":"disk 12","complete":false}]}}}}
+{"Route":{"command":{"Join":{"node":2,"addr":"h2:1","targets":[{"id":21,"disk":"disk 21","complete":false},{"id":22,"disk":"disk 22","complete":false}]}}}}
+{"Route":{"command":{"Join":{"node":3,"addr":"h3:1","targets":[{"id":31,"disk":"disk 31","complete":false},{"id":32,"disk":"disk 32","complete":false}]}}}}
+{"Route":{"command":{"Join":{"node":4,"addr":"h4:1","targets":[{"id":41,"disk":"disk 41","complete":false}]}}}}
+{"Route":{"command":{"SetChain":{"id":1,"targets":[11,21,31]}}}}
+{"Route":{"command":{"SetChain":{"id":2,"targets":[12,22,32]}}}}
+{"Route":{"command":{"SetChain":{"id":3,"targets":[41]}}}}
+{"Route":{"command":{"Rotate":1}}}
+{"Route":{"command":{"Prefer":{"id":1,"targets":[31,11,21]}}}}
+{"Route":{"expected":1,"command":{"Rotate":1}}}
+{"Share":{"SetConfig":{"kind":"storage","current":0,"config":{"content":"a = 1","description":"first"}}}}
+{"Share":{"TagClients":{"id":"c","set":{"team":"x"},"remove":[]}}}
+{"Share":{"SetGroup":{"id":1,"group":{"epoch":1,"primary":2,"members":{"2":"m2:1","3":"m3:1"}}}}}
+{"Route":{"command":{"SetTable":{"id":1,"chains":[1,2]}}}}
+{"Route":{"command":{"SetTable":{"id":1,"chains":[2,1]}}}}
+{"Route":{"command":{"AddNode":5}}}
+{"Route":{"command":{"TagNode":{"id":5,"set":{"rack":"r1"},"remove":[]}}}}
+{"Route":{"command":{"RemoveNode":5}}}
+{"Route":{"command":{"Register":6}}}
+{"Route":{"command":{"Heartbeat":6}}}
+{"Route":{"command":{"AddTarget":{"id":61,"node":6}}}}
+{"Route":{"command":{"Timeout":6}}}
+{"Route":{"command":{"DisableTarget":61}}}
+{"Route":{"command":{"EnableTarget":61}}}
+{"Route":{"command":{"DisableTarget":61}}}
+{"Route":{"command":{"RemoveTarget":61}}}
+{"Route":{"command":{"DisableNode":6}}}
+{"Route":{"command":{"EnableNode":6}}}
+{"Route":{"command":{"DisableNode":6}}}
+{"Route":{"command":{"Observe":{"node":4,"incarnation":4294967307,"reports":[{"target":41,"chain":3,"version":1,"state":"Online"}]}}}}
+{"Route":{"command":{"Observe":{"node":1,"incarnation":4294967304,"reports":[{"target":11,"chain":1,"version":3,"state":"Online"},{"target":12,"chain":2,"version":1,"state":"Online"}]}}}}
+{"Route":{"command":{"Observe":{"node":2,"incarnation":4294967305,"reports":[{"target":21,"chain":1,"version":3,"state":"Online"},{"target":22,"chain":2,"version":1,"state":"Online"}]}}}}
+{"Route":{"command":{"Report":{"id":31,"chain":1,"state":"Online","version":3}}}}
+{"Route":{"command":{"Expire":[2]}}}
+{"Route":{"command":{"Expire":[4]}}}
+{"Route":{"command":{"RemoveChain":3}}}
+{"Route":{"command":{"Join":{"node":7,"addr":"h7:1","targets":[{"id":71,"disk":"disk 71","complete":false}]}}}}
+{"Route":{"command":{"SetChain":{"id":4,"targets":[71]}}}}
+{"Route":{"command":{"Join":{"node":8,"addr":"h8:1","targets":[{"id":72,"disk":"disk 72","complete":false}]}}}}
+{"Route":{"command":{"SetChain":{"id":5,"targets":[72]}}}}
+{"Route":{"command":{"Join":{"node":9,"addr":"h9:1","targets":[{"id":73,"disk":"disk 73","complete":false}]}}}}
+{"Route":{"command":{"SetChain":{"id":6,"targets":[73]}}}}
+{"Route":{"command":{"SetTable":{"id":2,"chains":[4,5,6]}}}}
+{"Route":{"command":{"CreateMapping":{"id":1,"cr":1,"ec":2,"cr_group_size":2,"encoding":{"k":2,"m":1,"word_size":8,"codec":"Cauchy"}}}}}
+{"Route":{"command":{"DeleteMapping":1}}}
+{"Route":{"command":{"CreateMapping":{"id":2,"cr":1,"ec":2,"cr_group_size":2,"encoding":{"k":2,"m":1,"word_size":8,"codec":"Vandermonde"}}}}}
