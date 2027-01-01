@@ -15,10 +15,12 @@ use threefs_mgmtd::{
     NodeAgent, NodeConfig, Replica, ReplicaConfig, RoutingInfo, STORAGE_CONFIG, ServerOptions,
     SessionConfig, SteadyClock, initial_snapshot,
 };
-use threefs_net::{CertificateAuthority, Protection, Role, Security, TcpTransport, Transport};
+use threefs_net::{
+    CertificateAuthority, Protection, Role, Security, TcpServer, TcpTransport, Transport,
+};
 use threefs_proto::services::{
-    Adopted, Consensus, GroupMember, GroupView, Heartbeat, Label, ListSessions, Manager, Mutate,
-    RegisterNode, RegisterTarget, RpcRequest, TagClients, TargetReport,
+    Adopted, Consensus, GetRoutingChanges, GroupMember, GroupView, Heartbeat, Label, ListSessions,
+    Manager, Mutate, RegisterNode, RegisterTarget, RpcRequest, TagClients, TargetReport,
 };
 
 const CLUSTER: u64 = 42;
@@ -822,5 +824,93 @@ async fn new_managers_continue_from_a_large_export() -> Result<()> {
         serving(101) && serving(102)
     })
     .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_receive_only_changes_also_from_a_new_leader() -> Result<()> {
+    let mut cluster = Cluster::new().await?;
+    let (client, fresh) = (cluster.client(), cluster.client());
+    let register = |node| RegisterNode {
+        cluster: CLUSTER,
+        node: NodeId(node),
+        addr: format!("host-{node}:1"),
+        peer_addr: None,
+        targets: Vec::new(),
+    };
+    for node in 1..=20 {
+        client.call(&register(node), BUDGET).await?;
+    }
+    let ask = |known_version, checksum| GetRoutingChanges {
+        cluster: CLUSTER,
+        known_version,
+        checksum,
+    };
+    let full = fresh.call(&ask(Default::default(), 0), BUDGET).await?;
+    assert_eq!(full.base.get(), 0);
+    let held = client.routing(Default::default(), BUDGET).await?.unwrap();
+    let again = client.routing(held.version, BUDGET).await?;
+    assert!(again.is_none_or(|again| again.version > held.version));
+
+    let leader = cluster.leader().await;
+    cluster.running.remove(&leader);
+    client.call(&register(21), BUDGET).await?;
+    let changes = fresh
+        .call(&ask(full.version, full.checksum), BUDGET)
+        .await?;
+    assert_eq!(changes.base, full.version);
+    assert!(changes.snapshot.len() < full.snapshot.len() / 4);
+    // A node may go offline between the two requests.
+    let (patched, whole) = loop {
+        let patched = client.routing(Default::default(), BUDGET).await?.unwrap();
+        let whole = cluster.client().routing(Default::default(), BUDGET).await?;
+        match whole.unwrap() {
+            whole if whole.version == patched.version => break (patched, whole),
+            _ => {}
+        }
+    };
+    assert_eq!(patched, whole);
+    assert_eq!(whole.nodes.len(), 21);
+
+    // Tables of other managers with the same version are not a base.
+    for known in [full.version, changes.version] {
+        let other = fresh
+            .call(&ask(known, changes.checksum ^ 1), BUDGET)
+            .await?;
+        assert_eq!(other.base.get(), 0);
+        assert!(!other.snapshot.is_empty());
+    }
+    Ok(())
+}
+
+/// During an upgrade, the leader may still be of an older build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_asks_an_older_manager_for_the_whole_table() -> Result<()> {
+    use threefs_proto::services::{GetRoutingInfo, RoutingInfo as Reply};
+    for refusal in [StatusCode::Unimplemented, StatusCode::PermissionDenied] {
+        let old = TcpServer::bind(free_addr(), move |packet| async move {
+            if packet.header.method_id != GetRoutingInfo::METHOD_ID {
+                return Err(threefs_core::ThreeFsError::new(refusal, "RPC route"));
+            }
+            let mut routing = RoutingInfo::default();
+            routing.apply(Command::Register(NodeId(1)))?;
+            let known = GetRoutingInfo::decode_request(&packet)?.known_version;
+            let snapshot = match known == routing.version {
+                true => Vec::new(),
+                false => serde_json::to_vec(&routing).unwrap(),
+            };
+            let reply = Reply {
+                version: routing.version,
+                snapshot: snapshot.into(),
+            };
+            GetRoutingInfo::encode_response(&packet, Ok(reply))
+        })
+        .await?;
+        let seeds = vec![old.local_addr().to_string()];
+        let client = ManagerClient::new(NodeId(900), CLUSTER, seeds)?;
+        let routing = client.routing(Default::default(), BUDGET).await?.unwrap();
+        assert!(routing.nodes.contains_key(&NodeId(1)));
+        assert!(client.routing(routing.version, BUDGET).await?.is_none());
+    }
     Ok(())
 }

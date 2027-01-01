@@ -22,6 +22,7 @@ use threefs_net::Clock;
 use threefs_proto::MAX_PAYLOAD_LEN;
 use tokio::sync::oneshot;
 
+use crate::changes::History;
 use crate::cluster::{MAX_GROUP_BYTES, MAX_SHARED_BYTES};
 use crate::consensus::{
     Change, Core, Disk, Envelope, FileDisk, Identity, Member, Membership, Outgoing, Payload, Reply,
@@ -166,6 +167,7 @@ struct Inner {
 /// for a disk write.
 struct View {
     routing: Arc<RoutingInfo>,
+    history: History,
     cluster: Arc<ClusterState>,
     lease_until: u64,
     /// Term for which `seen` is valid.
@@ -286,6 +288,7 @@ impl Replica {
             queue: Mutex::default(),
             view: Mutex::new(View {
                 routing: Arc::clone(&routing),
+                history: History::default(),
                 cluster: Arc::clone(&cluster),
                 lease_until: 0,
                 term: 0,
@@ -463,7 +466,8 @@ impl Replica {
         view.cluster = Arc::clone(&inner.cluster);
         let changed = !Arc::ptr_eq(&view.routing, &inner.routing);
         if changed {
-            view.routing = Arc::clone(&inner.routing);
+            let before = std::mem::replace(&mut view.routing, Arc::clone(&inner.routing));
+            view.history.push(before);
         }
         if lease.is_none() {
             return;
@@ -707,6 +711,10 @@ impl RoutingSource for Replica {
             return Err(not_leader());
         }
         Ok(Arc::clone(&view.routing))
+    }
+
+    fn earlier(&self, version: RoutingInfoVersion) -> Option<Arc<RoutingInfo>> {
+        self.view().history.get(version)
     }
 }
 

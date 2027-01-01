@@ -15,11 +15,11 @@ use threefs_net::{
 use threefs_proto::services::{
     Authorized, AuthorizedReply, Challenge, ChangeManager, ConfigInfo, ConfigKind, ConfigKinds,
     ConfigReply, ConfigVersion, Consensus, ConsensusReply, ExportState, ExtendSession,
-    GetChallenge, GetConfig, GetGroup, GetManagers, GetRoutingInfo, GroupMember, GroupReplaced,
-    GroupReply, GroupView, Heartbeat, HeartbeatReply, ImportState, ListConfigs, ListSessions,
-    Manager, Managers, MgmtdService, Mutate, RegisterNode, Registration, ReplaceGroup, Revision,
-    RoutingInfo as RoutingReply, RpcRequest, SessionReply, Sessions, SetConfig, StateExport,
-    TagClients, Tagged,
+    GetChallenge, GetConfig, GetGroup, GetManagers, GetRoutingChanges, GetRoutingInfo, GroupMember,
+    GroupReplaced, GroupReply, GroupView, Heartbeat, HeartbeatReply, ImportState, ListConfigs,
+    ListSessions, Manager, Managers, MgmtdService, Mutate, RegisterNode, Registration,
+    ReplaceGroup, Revision, RoutingChanges, RoutingInfo as RoutingReply, RpcRequest, SessionReply,
+    Sessions, SetConfig, StateExport, TagClients, Tagged,
 };
 use threefs_proto::{MessagePacket, ServiceId};
 use tokio::sync::watch;
@@ -291,8 +291,14 @@ struct Service(Arc<Shared>, Option<Identity>);
 
 impl Service {
     async fn serve(self, packet: MessagePacket) -> Result<MessagePacket> {
-        if packet.header.method_id == GetRoutingInfo::METHOD_ID {
-            let cluster = GetRoutingInfo::decode_request(&packet)?.cluster;
+        let cluster = match packet.header.method_id {
+            GetRoutingInfo::METHOD_ID => Some(GetRoutingInfo::decode_request(&packet)?.cluster),
+            GetRoutingChanges::METHOD_ID => {
+                Some(GetRoutingChanges::decode_request(&packet)?.cluster)
+            }
+            _ => None,
+        };
+        if let Some(cluster) = cluster {
             if cluster != 0 {
                 self.0.check_cluster(cluster)?;
             }
@@ -390,7 +396,13 @@ impl MgmtdService for Service {
     }
 
     async fn get_routing_info(&self, request: GetRoutingInfo) -> Result<RoutingReply> {
-        self.0.routing.query(request)
+        let packet = self.0.routing.handle(request.encode_request(0)?)?;
+        GetRoutingInfo::decode_response(0, &packet)
+    }
+
+    async fn get_routing_changes(&self, request: GetRoutingChanges) -> Result<RoutingChanges> {
+        let packet = self.0.routing.handle(request.encode_request(0)?)?;
+        GetRoutingChanges::decode_response(0, &packet)
     }
 
     async fn get_managers(&self, _: GetManagers) -> Result<Managers> {

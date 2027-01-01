@@ -1,6 +1,8 @@
 //! Management messages. Any manager answers `GetManagers`. The rest need the
 //! current leader and fail with `Unavailable` elsewhere, before any effect.
 
+use std::collections::BTreeSet;
+
 use bytes::{Bytes, BytesMut};
 use threefs_core::{
     ChainId, ChainVersion, LocalTargetState, NodeId, Result, RoutingInfoVersion, TargetId,
@@ -40,28 +42,100 @@ message! {
     /// An empty snapshot indicates that the caller already has this version.
     RoutingInfo { version: RoutingInfoVersion, snapshot: Bytes }
 }
-
-message! { Adopted { chain: ChainId, version: ChainVersion } }
 message! {
-    /// `disk` is a random ID that the disk itself stores, created once with
-    /// the target. `adopted` is the last chain version that is durable there,
-    /// and `complete` says that no write acknowledged up to then is missing.
-    RegisterTarget { target: TargetId, disk: String, adopted: Option<Adopted>, complete: bool }
+    /// Like `GetRoutingInfo`, but a client that still has the known version
+    /// sends the checksum that came with it, and may then get only the
+    /// changes. Zero asks for the whole table.
+    GetRoutingChanges { cluster: u64, known_version: RoutingInfoVersion, checksum: u32 }
 }
 message! {
-    /// Announce a storage process before its first heartbeat. Targets that do
-    /// not exist yet are created. A target with another disk than before, or
-    /// one that lost a chain version it had confirmed, stays offline. The
-    /// routing table says so in its `fault` field. This fails while the
-    /// previous process may still hold a serving lease that matters.
-    RegisterNode {
-        cluster: u64,
-        node: NodeId,
-        addr: String,
-        peer_addr: Option<String>,
-        targets: Vec<RegisterTarget>,
+    /// An empty snapshot indicates that the caller already has this version.
+    /// Unless `base` is zero, it contains only the changes since that version.
+    RoutingChanges {
+        version: RoutingInfoVersion,
+        checksum: u32,
+        base: RoutingInfoVersion,
+        snapshot: Bytes
     }
 }
+
+message! { Adopted { chain: ChainId, version: ChainVersion } }
+/// `disk` is a random ID that the disk itself stores, created once with
+/// the target. `adopted` is the last chain version that is durable there,
+/// and `complete` says that no write acknowledged up to then is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterTarget {
+    pub target: TargetId,
+    pub disk: String,
+    pub adopted: Option<Adopted>,
+    pub complete: bool,
+}
+
+/// Announce a storage process before its first heartbeat. Targets that do
+/// not exist yet are created. A target with another disk than before, or
+/// one that lost a chain version it had confirmed, stays offline. The
+/// routing table says so in its `fault` field. This fails while the
+/// previous process may still hold a serving lease that matters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterNode {
+    pub cluster: u64,
+    pub node: NodeId,
+    pub addr: String,
+    pub peer_addr: Option<String>,
+    pub targets: Vec<RegisterTarget>,
+}
+
+message! {
+    /// A target as every build sends it.
+    KnownTarget { target: TargetId, disk: String, adopted: Option<Adopted> }
+}
+
+/// The complete targets follow as a list of their own, which older storage
+/// servers leave out. Managers then assume that no target is complete.
+impl Body for RegisterNode {
+    fn write(&self, out: &mut BytesMut) -> Result<()> {
+        self.cluster.write(out)?;
+        self.node.write(out)?;
+        self.addr.write(out)?;
+        self.peer_addr.write(out)?;
+        let known = self.targets.iter().map(|target| KnownTarget {
+            target: target.target,
+            disk: target.disk.clone(),
+            adopted: target.adopted.clone(),
+        });
+        known.collect::<Vec<_>>().write(out)?;
+        let complete = self.targets.iter().filter(|target| target.complete);
+        let complete: Vec<_> = complete.map(|target| target.target).collect();
+        if complete.is_empty() {
+            return Ok(());
+        }
+        complete.write(out)
+    }
+
+    fn read(input: &mut Bytes) -> Result<Self> {
+        let (cluster, node) = (Body::read(input)?, Body::read(input)?);
+        let (addr, peer_addr) = (Body::read(input)?, Body::read(input)?);
+        let known: Vec<KnownTarget> = Body::read(input)?;
+        let complete: BTreeSet<TargetId> = match input.is_empty() {
+            true => BTreeSet::new(),
+            false => Vec::read(input)?.into_iter().collect(),
+        };
+        let targets = known.into_iter().map(|target| RegisterTarget {
+            complete: complete.contains(&target.target),
+            target: target.target,
+            disk: target.disk,
+            adopted: target.adopted,
+        });
+        Ok(Self {
+            cluster,
+            node,
+            addr,
+            peer_addr,
+            targets: targets.collect(),
+        })
+    }
+}
+
 message! {
     /// The incarnation fences every earlier process with the same node ID.
     Registration { version: RoutingInfoVersion, incarnation: u64 }
@@ -255,4 +329,5 @@ service!(MgmtdService, Mgmtd {
     replace_group = 47: ReplaceGroup -> GroupReplaced,
     export_state = 48: ExportState -> StateExport,
     import_state = 49: ImportState -> Revision,
+    get_routing_changes = 50: GetRoutingChanges -> RoutingChanges,
 });

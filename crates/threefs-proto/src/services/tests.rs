@@ -49,6 +49,19 @@ fn all_methods_round_trip_and_reject_each_truncation() {
         },
     );
     round_trip(
+        GetRoutingChanges {
+            cluster: 8,
+            known_version: RoutingInfoVersion(3),
+            checksum: 9,
+        },
+        RoutingChanges {
+            version: RoutingInfoVersion(4),
+            checksum: 7,
+            base: RoutingInfoVersion(3),
+            snapshot: Bytes::from_static(b"cached"),
+        },
+    );
+    round_trip(
         RegisterNode {
             cluster: 8,
             node: NodeId(1),
@@ -68,7 +81,7 @@ fn all_methods_round_trip_and_reject_each_truncation() {
                         chain: ChainId(2),
                         version: ChainVersion(3),
                     }),
-                    complete: true,
+                    complete: false,
                 },
             ],
         },
@@ -664,4 +677,40 @@ mod many {
         add.header.service = ServiceId::Storage;
         assert_eq!(call(&add).unwrap_err().code(), StatusCode::Unimplemented);
     }
+}
+
+/// Managers are upgraded first, so they have to understand older servers.
+#[test]
+fn registrations_without_complete_targets_keep_their_first_form() -> Result<()> {
+    let mut request = RegisterNode {
+        cluster: 1,
+        node: NodeId(2),
+        addr: "a".into(),
+        peer_addr: None,
+        targets: vec![RegisterTarget {
+            target: TargetId(3),
+            disk: "d".into(),
+            adopted: None,
+            complete: false,
+        }],
+    };
+    let old = request.encode_request(1)?;
+    let bytes = old.payload.bytes();
+    let first_form = [
+        &[RegisterNode::VERSION][..],
+        &1u64.to_be_bytes(),
+        &2u32.to_be_bytes(),
+        &[0, 0, 0, 1, b'a', 0],
+        &[0, 0, 0, 1],
+        &3u64.to_be_bytes(),
+        &[0, 0, 0, 1, b'd', 0],
+    ]
+    .concat();
+    assert_eq!(&bytes[..], first_form);
+    assert_eq!(RegisterNode::decode_request(&old)?, request);
+    request.targets[0].complete = true;
+    let new = request.encode_request(1)?;
+    assert_eq!(new.payload.bytes()[..first_form.len()], first_form);
+    assert_eq!(RegisterNode::decode_request(&new)?, request);
+    Ok(())
 }

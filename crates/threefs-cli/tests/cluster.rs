@@ -516,6 +516,16 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
     site.reformat_managers();
     site.client.import(export, BUDGET).await?;
     site.verify(&expected).await;
+    let addr = site.managers[0].args[3].clone();
+    let mut check = cli(&["mgmtd", "check", &addr]);
+    if let Some(dir) = site.certificates.issue("admin", 2) {
+        check.env("THREEFS_CERTIFICATE_DIR", dir);
+    }
+    let deadline = Instant::now() + BUDGET;
+    while !check.status().unwrap().success() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     println!("{:?}: continued with new managers", start.elapsed());
     println!(
         "{:?}: verified {} writes and {} reads",

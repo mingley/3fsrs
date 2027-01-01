@@ -87,7 +87,10 @@ fn dispatch(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
             let result = match cmd {
                 "auth" => auth::run(args, stdout),
                 "chunk" => chunk::run(args, stdout),
-                "mgmtd" => management::run(args, stdout),
+                "mgmtd" => match management::run(args, stdout) {
+                    Ok(false) => return 1,
+                    result => result.map(drop),
+                },
                 "storage" => storage::run(args, stdout),
                 "meta" => meta::run(args, stdout),
                 "ec-worker" => ec_worker::run(args, stdout),

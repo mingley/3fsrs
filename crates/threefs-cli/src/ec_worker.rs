@@ -121,7 +121,7 @@ impl Plan for Mapped {
         let routing = {
             let mut routing = self.routing.lock().unwrap();
             if let Some(next) = next {
-                *routing = Arc::new(next);
+                *routing = next;
             }
             Arc::clone(&routing)
         };

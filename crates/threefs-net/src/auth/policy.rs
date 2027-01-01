@@ -21,6 +21,7 @@ fn roles(service: ServiceId, method: u16) -> &'static [Role] {
     match service {
         ServiceId::Mgmtd => match method {
             GetRoutingInfo::METHOD_ID
+            | GetRoutingChanges::METHOD_ID
             | GetManagers::METHOD_ID
             | GetConfig::METHOD_ID
             | GetGroup::METHOD_ID => EVERYONE,
@@ -117,7 +118,12 @@ fn claimed(role: Role, packet: &MessagePacket) -> Result<Option<NodeId>> {
 
 pub(super) fn check(caller: Identity, packet: &MessagePacket) -> Result<()> {
     let header = &packet.header;
-    if !roles(header.service, header.method_id).contains(&caller.role) {
+    let roles = roles(header.service, header.method_id);
+    if roles.is_empty() {
+        // A newer client tells this apart from a missing permission.
+        return Err(ThreeFsError::unimplemented("RPC method"));
+    }
+    if !roles.contains(&caller.role) {
         return Err(denied(format!(
             "{caller} may not call method {} of {:?}",
             header.method_id, header.service
@@ -156,27 +162,27 @@ mod tests {
         chunks_and_times.sort_unstable();
         let peers: Vec<u16> = (98..=121).collect();
         let none = Vec::new;
-        let everyone = [5, 34, 39, 46];
+        let everyone = [5, 34, 39];
         assert_eq!(
             reach(Manager),
-            [vec![5, 34, 37, 39, 46], none(), none(), none(), none()]
+            [vec![5, 34, 37, 39, 46, 50], none(), none(), none(), none()]
         );
         assert_eq!(
             reach(Storage),
-            [vec![3, 4, 5, 34, 39, 46], none(), peers, none(), none()]
+            [vec![3, 4, 5, 34, 39, 46, 50], none(), peers, none(), none()]
         );
         let replicas = [&files[..], &[101, 102, 103, 104, 105]].concat();
         assert_eq!(
             reach(Meta),
             [
-                vec![5, 34, 39, 43, 46, 47],
+                vec![5, 34, 39, 43, 46, 47, 50],
                 replicas,
                 chunks.clone(),
                 none(),
                 none()
             ]
         );
-        let session = [&everyone[..3], &[42, 46]].concat();
+        let session = [&everyone[..], &[42, 46, 50]].concat();
         assert_eq!(
             reach(Worker),
             [
@@ -192,7 +198,7 @@ mod tests {
             [session, files.clone(), chunks.clone(), none(), none()]
         );
         let mut admin = vec![5];
-        admin.extend((34..=49).filter(|&method| method != Consensus::METHOD_ID));
+        admin.extend((34..=50).filter(|&method| method != Consensus::METHOD_ID));
         assert_eq!(
             reach(Admin),
             [admin, files, chunks_and_times, vec![1], vec![3]]

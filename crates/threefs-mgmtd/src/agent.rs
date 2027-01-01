@@ -233,7 +233,7 @@ async fn follow(
         && let Some(routing) = client.routing(known, HEARTBEAT_BUDGET).await?
         && routing.version > known
     {
-        state.routing.send_replace(Arc::new(routing));
+        state.routing.send_replace(routing);
         return Ok(true);
     }
     Ok(false)

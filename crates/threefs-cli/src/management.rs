@@ -68,7 +68,8 @@ Show prints the current routing table as JSON. Send applies one JSON command,
 for example {\"SetChain\":{\"id\":1,\"targets\":[1,2,3]}}.
 
 Check lists what needs attention: nodes that are offline, refused disks,
-chains that do not serve, and targets that no chain uses.
+chains that do not serve, and targets that no chain uses. It exits with 1 if a
+node, disk or chain does not work, and with 2 if it could not find out.
 
 Export writes everything that the managers know. Keep a recent one elsewhere,
 at least after every change of chains or tables. If all managers are lost for
@@ -291,17 +292,24 @@ fn read_export() -> Result<Vec<u8>> {
 }
 
 /// One line for each thing that an operator may have to act on.
-fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<()> {
+/// Returns whether all nodes, disks and chains work. Spare targets and what was
+/// disabled on purpose are listed, but are no problem.
+fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<bool> {
+    let mut healthy = true;
     use threefs_core::PublicTargetState::{LastSrv, Offline, Serving};
     for (id, node) in &routing.nodes {
         match (node.online, node.disabled) {
             (_, true) => writeln!(out, "{id}: disabled")?,
-            (false, false) => writeln!(out, "{id}: offline")?,
+            (false, false) => {
+                healthy = false;
+                writeln!(out, "{id}: offline")?;
+            }
             (true, false) => {}
         }
     }
     for (id, target) in &routing.targets {
         if let Some(fault) = target.fault {
+            healthy = false;
             writeln!(out, "{id} on {}: disk refused, {fault:?}", target.node)?;
         }
         if target.disabled {
@@ -313,6 +321,7 @@ fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<()> {
     }
     for (id, chain) in &routing.chains {
         if let Some(recovery) = routing.recovering.get(id) {
+            healthy = false;
             write!(out, "{id}: waits for its disks since an import.")?;
             for target in &chain.preferred {
                 match recovery.found.get(target) {
@@ -335,6 +344,7 @@ fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<()> {
         if serving == chain.targets.len() {
             continue;
         }
+        healthy = false;
         write!(out, "{id}: {serving} of {} serve.", chain.targets.len())?;
         for (target, state) in chain.targets.iter().zip(states()) {
             match state {
@@ -346,7 +356,10 @@ fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<()> {
         }
         writeln!(out)?;
     }
-    Ok(())
+    if healthy {
+        writeln!(out, "healthy: {} chains serve", routing.chains.len())?;
+    }
+    Ok(healthy)
 }
 
 async fn configs(managers: &str, stdout: &mut impl Write) -> Result<()> {
@@ -492,7 +505,9 @@ fn apply(dir: &str, stdout: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
+/// False if the command worked, but found a problem in the cluster.
+pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<bool> {
+    let mut healthy = true;
     let [op, rest @ ..] = args else {
         return Err(ThreeFsError::unimplemented(
             "bare mgmtd (run threefs mgmtd --help)",
@@ -526,11 +541,13 @@ pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
             })?;
             writeln!(stdout, "version={}", version.get())?;
         }
-        ("check", [managers]) => client_runtime()?.block_on(async {
-            let client = connect(managers).await?;
-            let routing = client.routing(RoutingInfoVersion(0), BUDGET).await?;
-            problems(&routing.unwrap_or_default(), stdout)
-        })?,
+        ("check", [managers]) => {
+            let routing = client_runtime()?.block_on(async {
+                let client = connect(managers).await?;
+                client.routing(RoutingInfoVersion(0), BUDGET).await
+            })?;
+            healthy = problems(&routing.unwrap_or_default(), stdout)?;
+        }
         ("export", [managers]) => {
             let state = client_runtime()?
                 .block_on(async { connect(managers).await?.export(BUDGET).await })?;
@@ -571,5 +588,5 @@ pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<()> {
         _ => return Err(invalid(USAGE)),
     }
     stdout.flush()?;
-    Ok(())
+    Ok(healthy)
 }

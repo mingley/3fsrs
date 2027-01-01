@@ -10,6 +10,7 @@
 
 mod agent;
 mod auth;
+mod changes;
 mod client;
 mod cluster;
 mod complaints;

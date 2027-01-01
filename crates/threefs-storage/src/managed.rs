@@ -161,7 +161,7 @@ impl ManagedMembership {
         let next = match (next, known) {
             (Some(next), _) => {
                 let snapshot = convert(self.client.cluster(), &next);
-                (Arc::new(next), Arc::new(snapshot))
+                (next, Arc::new(snapshot))
             }
             (None, Some(known)) => return Ok(known),
             // Only possible while nothing was ever registered.

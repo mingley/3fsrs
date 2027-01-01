@@ -9,12 +9,13 @@ use threefs_core::{NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError}
 use threefs_net::Security;
 use threefs_proto::services::{
     Authorized, ChangeManager, ConfigInfo, ExportState, GetChallenge, GetConfig, GetGroup,
-    GetManagers, GetRoutingInfo, GroupView, ImportState, Managers, Mutate, ReplaceGroup,
-    RpcRequest, SetConfig,
+    GetManagers, GetRoutingChanges, GetRoutingInfo, GroupView, ImportState, Managers, Mutate,
+    ReplaceGroup, RpcRequest, SetConfig,
 };
 use tokio::time::Instant;
 
 use crate::auth::is_admin;
+use crate::relay::decode_changes;
 use crate::server::{Link, within};
 use crate::{AdminSecret, Command, NOT_LEADER, RoutingInfo, decode_snapshot};
 
@@ -37,6 +38,8 @@ pub struct ManagerClient {
     secret: Option<AdminSecret>,
     security: Security,
     known: Mutex<Known>,
+    /// Newest routing table received, with its checksum.
+    latest: Mutex<Option<(Arc<RoutingInfo>, u32)>>,
 }
 
 /// A failure before the leader can have acted on the request.
@@ -65,6 +68,7 @@ impl ManagerClient {
                 order: managers.clone(),
                 failure: None,
             }),
+            latest: Mutex::default(),
             seeds: managers,
             secret: None,
             security: Security::trusted_network(),
@@ -239,12 +243,86 @@ impl ManagerClient {
         }
     }
 
-    /// The current routing table, or None if `known` is still current.
+    /// The current routing table, or None if `known` is still current. This
+    /// client keeps the latest table, so that it can ask for changes only.
     pub async fn routing(
         &self,
         known: RoutingInfoVersion,
         budget: Duration,
-    ) -> Result<Option<RoutingInfo>> {
+    ) -> Result<Option<Arc<RoutingInfo>>> {
+        let held = self.latest.lock().expect("client poisoned").clone();
+        let mut held = held.filter(|(routing, _)| routing.version >= known);
+        let mut request = GetRoutingChanges {
+            cluster: self.cluster,
+            known_version: known,
+            checksum: 0,
+        };
+        if let Some((routing, checksum)) = &held {
+            (request.known_version, request.checksum) = (routing.version, *checksum);
+        }
+        let reply = match self.call(&request, budget).await {
+            // New managers know less than this client, but the caller may
+            // still accept their table.
+            Err(error)
+                if error.code() == StatusCode::VersionMismatch && request.known_version > known =>
+            {
+                *self.latest.lock().expect("client poisoned") = None;
+                held = None;
+                (request.known_version, request.checksum) = (known, 0);
+                self.call(&request, budget).await?
+            }
+            // A manager of an older build. With certificates, it may instead
+            // say that nobody is allowed to call what it does not know.
+            Err(error)
+                if matches!(
+                    error.code(),
+                    StatusCode::Unimplemented | StatusCode::PermissionDenied
+                ) =>
+            {
+                return self.whole_routing(known, budget).await;
+            }
+            reply => reply?,
+        };
+        let mismatch = || {
+            let message = "inconsistent routing reply";
+            ThreeFsError::new(StatusCode::VersionMismatch, message)
+        };
+        if reply.snapshot.is_empty() {
+            if reply.version != request.known_version {
+                return Err(mismatch());
+            }
+            return Ok(held
+                .filter(|(routing, _)| routing.version > known)
+                .map(|(routing, _)| routing));
+        }
+        let routing = match held {
+            Some((routing, _)) if reply.base == routing.version => {
+                let mut routing = (*routing).clone();
+                decode_changes(&reply.snapshot)?.apply(&mut routing)?;
+                routing
+            }
+            _ if reply.base == RoutingInfoVersion(0) => decode_snapshot(&reply.snapshot)?,
+            _ => return Err(mismatch()),
+        };
+        if routing.version != reply.version {
+            return Err(mismatch());
+        }
+        let routing = Arc::new(routing);
+        let mut latest = self.latest.lock().expect("client poisoned");
+        if latest
+            .as_ref()
+            .is_none_or(|(old, _)| old.version <= routing.version)
+        {
+            *latest = Some((Arc::clone(&routing), reply.checksum));
+        }
+        Ok(Some(routing))
+    }
+
+    async fn whole_routing(
+        &self,
+        known: RoutingInfoVersion,
+        budget: Duration,
+    ) -> Result<Option<Arc<RoutingInfo>>> {
         let request = GetRoutingInfo {
             cluster: self.cluster,
             known_version: known,
@@ -255,12 +333,10 @@ impl ManagerClient {
         }
         let routing = decode_snapshot(&reply.snapshot)?;
         if routing.version != reply.version {
-            return Err(ThreeFsError::new(
-                StatusCode::VersionMismatch,
-                "inconsistent routing reply",
-            ));
+            let message = "inconsistent routing reply";
+            return Err(ThreeFsError::new(StatusCode::VersionMismatch, message));
         }
-        Ok(Some(routing))
+        Ok(Some(Arc::new(routing)))
     }
 
     /// Apply a routing command exactly once. `TimedOut` means that it may or

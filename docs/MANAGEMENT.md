@@ -76,6 +76,47 @@ Client sessions live in the leader's memory, like upstream's, for 20 minutes
 after the last contact. For two minutes after an election the list is marked
 incomplete, so that nobody mistakes an unreported client for a dead one.
 
+## Upgrades
+
+Upgrade the managers one after another, then the storage servers and clients.
+Managers understand registrations and routing requests of older builds, and
+clients fall back to the whole table if a manager does not know how to send
+changes. We ran storage servers of 24becf2 with newer managers while processes
+were killed and restarted. After an import, chains on such servers wait for
+`AdoptStale`, because these servers do not say whether their disks are
+complete. Builds from d90819f up to this change used a third form of the
+registration and cannot be mixed with others.
+
+A storage server of a newer build may fail to register with older managers.
+
+## Telling clients about a change
+
+A change touches a few entries of the routing table, but every client needs it.
+A client therefore keeps the last table and sends its version and checksum. The
+manager compares that version with the current one and answers with the entries
+that differ. It keeps up to 64 earlier tables, fewer in a very large cluster.
+Followers keep them too, so a new leader can also answer this way. Anyone whose
+version is too old, or whose checksum shows a table of other managers, gets the
+whole table.
+
+[This example](../crates/threefs-mgmtd/examples/crowd.rs) measures it with
+three manager processes, 1,000 chains (416 KiB of JSON) and 3,000 clients with
+their own connections, all asking at once after each of 6 changes. Everything
+ran on one machine with 4 virtual CPUs. The ranges are from two runs each, in
+which clients did not decode the reply:
+
+| | Whole table | Changes only |
+| --- | --- | --- |
+| Sent for each change, with heartbeats | 196 MB | 1.1 MB |
+| Slowest client has the reply | 168 to 192 ms | 25 to 29 ms |
+| CPU time of the leader for each change | 73 to 77 ms | 35 to 37 ms |
+| 99th percentile of heartbeats meanwhile | 122 to 124 ms | 7 ms |
+
+With decoding, the 3,000 clients share those 4 CPUs, and the slowest was ready
+after 1.9 s both before and after this change. Applying changes still copies
+and validates the table, which costs a client about as much as decoding it.
+This is around 2 ms for each client and change.
+
 ## Losing all managers
 
 `threefs mgmtd export` writes everything that the managers know to a file, and
@@ -86,7 +127,8 @@ the last chain version it took part in and whether it has every write up to
 then. Once all targets of a chain have registered, a complete one with the
 newest version becomes the authority and the others synchronize. If the newest
 data is missing or incomplete, the chain waits for the operator, and
-`threefs mgmtd check` says why.
+`threefs mgmtd check` says why. That command exits with 1 until every node, disk
+and chain works.
 
 A [test with real processes](../crates/threefs-cli/tests/cluster.rs) exports
 right after the first write, kills servers and managers in turn, destroys all
@@ -159,6 +201,7 @@ the whole table, so commands get slower as it grows. Upstream was not run. Its
 ## Not implemented
 
 Followers do not answer routing reads, unlike in [upstream's service][service].
+The leader spends so little on them that this was not needed for 3,000 clients.
 A manager accepts up to 4,096 connections. Three managers were tested with
 3,000 clients, each of which connects to all of them.
 

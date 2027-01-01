@@ -2,7 +2,7 @@
 //! table after a change. The managers are separate processes on this machine.
 //! Shows how long the slowest client waits, how much work each manager has,
 //! and how long a heartbeat takes meanwhile.
-//! Arguments: DIRECTORY [CLIENTS] [CHAINS] [CHANGES]
+//! Arguments: DIRECTORY [CLIENTS] [CHAINS] [CHANGES] [whole|changes]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -12,13 +12,13 @@ use std::process::{Child, Command as Process, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use threefs_core::{ChainId, NodeId, Result, TargetId};
+use threefs_core::{ChainId, NodeId, Result, RoutingInfoVersion, TargetId};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member};
 use threefs_mgmtd::{
     Command, ManagerClient, ManagerServer, Replica, ReplicaConfig, ServerOptions, SteadyClock,
     initial_snapshot,
 };
-use threefs_proto::services::{Heartbeat, RegisterNode, RegisterTarget};
+use threefs_proto::services::{GetRoutingChanges, Heartbeat, RegisterNode, RegisterTarget};
 
 const CLUSTER: u64 = 1;
 const BUDGET: Duration = Duration::from_secs(60);
@@ -106,6 +106,16 @@ async fn beat(
     Ok(samples)
 }
 
+/// Bytes that went over the loopback interface, as all processes run here.
+fn loopback() -> std::io::Result<u64> {
+    let devices = std::fs::read_to_string("/proc/net/dev")?;
+    let line = devices
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("lo:"));
+    let bytes = line.and_then(|line| line.split_whitespace().next()?.parse().ok());
+    bytes.ok_or_else(|| std::io::Error::other("no loopback statistics"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -120,6 +130,14 @@ async fn main() -> Result<()> {
             .map_or(default, |value| value.parse().expect("a number"))
     };
     let (count, chains, changes) = (number(1, 3000), number(2, 1000), number(3, 10));
+    // `whole` and `changes` ask for that form and do not decode the reply, as
+    // real clients do that on their own machines.
+    let whole = match args.get(4).map(String::as_str) {
+        None => None,
+        Some("whole") => Some(true),
+        Some("changes") => Some(false),
+        Some(_) => panic!("the form is `whole` or `changes`"),
+    };
 
     let probes: Vec<_> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0"))
@@ -178,7 +196,17 @@ async fn main() -> Result<()> {
         let client = connect(10_000 + index)?;
         tasks.spawn(async move {
             let routing = client.routing(Default::default(), BUDGET).await?;
-            Ok::<_, threefs_core::ThreeFsError>((client, routing.expect("a table").version))
+            let version = routing.expect("a table").version;
+            let mut checksum = 0;
+            if whole.is_some() {
+                let request = GetRoutingChanges {
+                    cluster: CLUSTER,
+                    known_version: RoutingInfoVersion(0),
+                    checksum: 0,
+                };
+                checksum = client.call(&request, BUDGET).await?.checksum;
+            }
+            Ok::<_, threefs_core::ThreeFsError>((client, version, checksum))
         });
     }
     let mut clients = Vec::new();
@@ -190,7 +218,8 @@ async fn main() -> Result<()> {
         start.elapsed()
     );
     let leader = admin.managers(BUDGET).await?.leader.expect("a leader");
-    let table = serde_json::to_vec(&admin.routing(Default::default(), BUDGET).await?).unwrap();
+    let table =
+        serde_json::to_vec(&admin.routing(Default::default(), BUDGET).await?.as_deref()).unwrap();
     println!("routing table: {} KiB of JSON", table.len() / 1024);
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -201,17 +230,27 @@ async fn main() -> Result<()> {
             .map(|(&id, child)| (id, child.ticks()))
             .collect()
     };
-    let before = ticks(&running);
+    let (before, sent) = (ticks(&running), loopback()?);
     let (mut all, mut last) = (Vec::new(), Vec::new());
     for change in 0..changes {
         let chain = ChainId(change % chains + 1);
         let target = admin.apply(&Command::Rotate(chain), BUDGET).await?;
         let start = Instant::now();
-        for (client, known) in std::mem::take(&mut clients) {
+        for (client, known, checksum) in std::mem::take(&mut clients) {
             tasks.spawn(async move {
+                if let Some(whole) = whole {
+                    let request = GetRoutingChanges {
+                        cluster: CLUSTER,
+                        known_version: known,
+                        checksum: if whole { 0 } else { checksum },
+                    };
+                    let reply = client.call(&request, BUDGET).await?;
+                    assert_eq!(reply.base.get() == 0, whole);
+                    return Ok((client, reply.version, reply.checksum));
+                }
                 let next = client.routing(known, BUDGET).await?.expect("a newer table");
                 assert!(next.version >= target, "an outdated table");
-                Ok((client, next.version))
+                Ok((client, next.version, 0))
             });
         }
         while let Some(client) = tasks.join_next().await {
@@ -221,8 +260,10 @@ async fn main() -> Result<()> {
         last.push(start.elapsed());
     }
     let after = ticks(&running);
+    let sent = (loopback()? - sent) / u64::from(changes) / 1024;
     stop.send_replace(true);
     println!("client has the new table: {}", spread(all));
+    println!("transferred for each change: {sent} KiB, including heartbeats");
     println!("all clients have it: {}", spread(last));
     println!(
         "heartbeat meanwhile: {}",
