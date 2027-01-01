@@ -16,6 +16,7 @@
 //! version and the one before it, so the engine keeps both extents.
 
 mod allocator;
+mod batch;
 mod checkpoint;
 mod chunk;
 mod classes;
@@ -45,6 +46,7 @@ use threefs_core::{
 
 use allocator::{Allocator, Lease};
 pub use allocator::{Position, RESERVE_LIMIT, Space};
+pub use batch::Batch;
 pub use checkpoint::LogStats;
 use checkpoint::Metadata;
 use chunk::ExtentFile;
@@ -307,6 +309,22 @@ impl Storage {
 struct Publication {
     record: Record,
     chunk: Option<Arc<Chunk>>,
+}
+
+impl Publication {
+    /// Of an extent that holds the whole version.
+    fn whole(chunk: Arc<Chunk>, pending: bool) -> Self {
+        let meta = chunk.meta.clone();
+        let record = if pending {
+            Record::Stage(meta)
+        } else {
+            Record::Put(meta)
+        };
+        Self {
+            record,
+            chunk: Some(chunk),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -692,13 +710,7 @@ impl ChunkEngine {
     /// Log an extent whose data is durable. The caller owns the key and has
     /// validated the version.
     fn enter(&self, chunk: Arc<Chunk>, pending: bool) -> Result<Arc<Chunk>> {
-        let meta = chunk.meta.clone();
-        let record = if pending {
-            Record::Stage(meta)
-        } else {
-            Record::Put(meta)
-        };
-        self.publish(record, Some(chunk.clone()))?;
+        self.log(vec![Publication::whole(chunk.clone(), pending)])?;
         Ok(chunk)
     }
 
@@ -725,25 +737,34 @@ impl ChunkEngine {
     }
 
     fn write_prepared(&self, prepared: Prepared, pending: bool) -> Result<Arc<Chunk>> {
-        let Prepared { chunk, base } = prepared;
-        if !Arc::ptr_eq(&chunk.file, &self.storage.file) {
+        self.check_prepared(&prepared)?;
+        let _key = self.keys.lock(&prepared.chunk.meta.id);
+        let (change, chunk) = self.entry(&prepared, pending)?;
+        self.log(vec![change])?;
+        Ok(chunk)
+    }
+
+    fn check_prepared(&self, prepared: &Prepared) -> Result<()> {
+        if !Arc::ptr_eq(&prepared.chunk.file, &self.storage.file) {
             return Err(invalid("prepared by another engine"));
         }
-        self.ensure_healthy()?;
-        let id = chunk.meta.id.clone();
-        let _key = self.keys.lock(&id);
+        self.ensure_healthy()
+    }
+
+    /// The change that makes prepared data a version of its key. The caller owns
+    /// the key.
+    fn entry(&self, prepared: &Prepared, pending: bool) -> Result<(Publication, Arc<Chunk>)> {
+        let Prepared { chunk, base } = prepared;
+        let id = &chunk.meta.id;
         self.metadata
             .index
             .read()
             .unwrap()
-            .validate_write(&id, chunk.meta.version)?;
+            .validate_write(id, chunk.meta.version)?;
         match base {
             // The base may have moved in the meantime.
-            Some(base) => {
-                let current = self.patchable(&id, base)?;
-                self.enter_patch(&current, chunk, pending)
-            }
-            None => self.enter(chunk, pending),
+            Some(base) => self.patch_entry(&*self.patchable(id, *base)?, chunk, pending),
+            None => Ok((Publication::whole(chunk.clone(), pending), chunk.clone())),
         }
     }
 
@@ -771,13 +792,39 @@ impl ChunkEngine {
             self.publish(Record::Commit(id.clone()), None)?;
             return Ok(staged);
         }
+        self.defer(&mut index, id)?;
+        Ok(staged)
+    }
+
+    /// Like [`Self::commit_deferred`], but give up with `None` rather than
+    /// wait for the owner of the key or for the disk. Otherwise nothing has
+    /// changed, and `commit_deferred` tells what is wrong, if anything is.
+    pub fn try_commit_deferred(&self, id: &ChunkId, version: ChunkVer) -> Option<Arc<Chunk>> {
+        self.ensure_healthy().ok()?;
+        let _key = self.keys.try_lock(id)?;
+        let mut index = self.metadata.index.write().unwrap();
+        if index.deferred.len() >= MAX_DEFERRED {
+            return None;
+        }
+        let staged = index.staged(id, version).ok()?;
+        // See `committable`.
+        if !staged.written {
+            return None;
+        }
+        self.defer(&mut index, id).ok()?;
+        Some(staged)
+    }
+
+    /// Commit the staged version and leave its record to a later batch. The
+    /// caller owns the key.
+    fn defer(&self, index: &mut Index, id: &ChunkId) -> Result<()> {
         let previous = index.resolve(id, true)?;
-        self.show(&index, id);
+        self.show(index, id);
         index.deferred.push_back(Deferred {
             id: id.clone(),
             previous,
         });
-        Ok(staged)
+        Ok(())
     }
 
     /// Durably commit a version whose stored bytes may be damaged or unreadable.

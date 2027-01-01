@@ -25,6 +25,7 @@ use threefs_core::{
 };
 use threefs_proto::{MessagePacket, RawPayload, ServiceId};
 
+use crate::replica::Kind;
 use crate::{ListPage, ListQuery};
 
 pub const MAX_KEY: usize = 4096;
@@ -449,6 +450,21 @@ impl Request {
         matches!(packet.header.method_id, READ | READ_BATCH)
     }
 
+    /// Which writes this one can be made together with, if it is one that
+    /// carries a new version or confirms it.
+    pub fn joins(packet: &MessagePacket) -> Option<Kind> {
+        match packet.header.method_id {
+            STAGE | PUBLISH | PREPARE | RELAY_PATCH => Some(Kind::Data),
+            PATCH => Patch::writes(packet.payload.bytes().get(9..)?).then_some(Kind::Data),
+            CONFIRM => Some(Kind::Log),
+            _ => None,
+        }
+    }
+
+    pub fn is_commit(packet: &MessagePacket) -> bool {
+        packet.header.method_id == COMMIT
+    }
+
     /// The chunks that this request reads or writes. A scan of many has none.
     pub fn keys(packet: &MessagePacket) -> Vec<ChunkId> {
         match Self::decode(packet) {
@@ -478,7 +494,7 @@ impl Request {
     pub fn may_skip_disk(packet: &MessagePacket) -> bool {
         matches!(
             packet.header.method_id,
-            READ | READ_BATCH | INSPECT | INSPECT_WRITE | OUTLINE
+            READ | READ_BATCH | INSPECT | INSPECT_WRITE | OUTLINE | COMMIT
         )
     }
 

@@ -13,6 +13,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::forward::{self, Load, Successor};
 use crate::health::Health;
+use crate::replica::Answer;
 use crate::wire::Request;
 use crate::{Chain, LocalRoute, Replica};
 
@@ -23,6 +24,7 @@ const CONNECTIONS: usize = 2;
 pub(crate) type Disks = BTreeMap<NodeId, Arc<ChunkEngine>>;
 pub(crate) type Members = BTreeMap<NodeId, Replica>;
 pub(crate) type Gate = RwLock<Option<Members>>;
+pub(crate) type Admitted = OwnedRwLockReadGuard<Option<Members>>;
 
 fn retired() -> ThreeFsError {
     ThreeFsError::new(
@@ -31,7 +33,7 @@ fn retired() -> ThreeFsError {
     )
 }
 
-async fn admit(gate: Weak<Gate>) -> Result<OwnedRwLockReadGuard<Option<Members>>> {
+async fn admit(gate: Weak<Gate>) -> Result<Admitted> {
     let admitted = gate.upgrade().ok_or_else(retired)?.read_owned().await;
     if admitted.is_none() {
         return Err(retired());
@@ -46,7 +48,13 @@ pub(crate) async fn serve_watched(
     packet: MessagePacket,
     disk: &Arc<Health>,
 ) -> Result<MessagePacket> {
-    let admitted = admit(gate).await?;
+    let admitted = admit(gate.clone()).await?;
+    // Memory still answers queries when the disk is lost, but takes no changes.
+    if Request::is_commit(&packet)
+        && let Some(error) = disk.failure()
+    {
+        return Err(error);
+    }
     if let Some(reply) = resident(&admitted, node, &packet) {
         return reply;
     }
@@ -64,6 +72,20 @@ pub(crate) async fn serve_watched(
         (admitted, packet)
     } else {
         (admitted, packet)
+    };
+    let admitted = match together(admitted, node, &packet, Some(disk)) {
+        Ok(joined) => {
+            let served = tokio::select! {
+                biased;
+                error = disk.failed() => Err(error),
+                answer = joined => answer,
+            };
+            if let Some(reply) = served? {
+                return reply;
+            }
+            admit(gate).await?
+        }
+        Err(admitted) => admitted,
     };
     disk.run(move || with_member(&admitted, node, |r| r.handle(packet)))
         .await
@@ -85,6 +107,24 @@ async fn direct(
     admitted.as_ref()?.get(&node)?.handle_direct(packet).await
 }
 
+/// Hand the request to a thread that serves others too, or give admission back.
+fn together(
+    admitted: Admitted,
+    node: NodeId,
+    packet: &MessagePacket,
+    disk: Option<&Arc<Health>>,
+) -> std::result::Result<impl Future<Output = Result<Answer>> + use<>, Admitted> {
+    let lanes = admitted
+        .as_ref()
+        .and_then(|m| m.get(&node))
+        .map(Replica::lanes);
+    let (Some(kind), Some(lanes)) = (Replica::kind(packet), lanes) else {
+        return Err(admitted);
+    };
+    let lanes = lanes.clone();
+    Ok(lanes.join(kind, admitted, node, packet.clone(), disk))
+}
+
 fn with_member<T>(
     admitted: &Option<Members>,
     node: NodeId,
@@ -101,13 +141,20 @@ pub(crate) async fn serve(
     node: NodeId,
     packet: MessagePacket,
 ) -> Result<MessagePacket> {
-    let admitted = admit(gate).await?;
+    let admitted = admit(gate.clone()).await?;
     if let Some(reply) = resident(&admitted, node, &packet) {
         return reply;
     }
     if let Some(reply) = direct(&admitted, node, &packet).await {
         return Ok(reply);
     }
+    let admitted = match together(admitted, node, &packet, None) {
+        Ok(joined) => match joined.await? {
+            Some(reply) => return reply,
+            None => admit(gate).await?,
+        },
+        Err(admitted) => admitted,
+    };
     blocking(admitted, node, move |r| r.handle(packet)).await
 }
 
@@ -121,7 +168,7 @@ async fn dispatch<T: Send + 'static>(
 }
 
 async fn blocking<T: Send + 'static>(
-    admitted: OwnedRwLockReadGuard<Option<Members>>,
+    admitted: Admitted,
     node: NodeId,
     task: impl FnOnce(&Replica) -> Result<T> + Send + 'static,
 ) -> Result<T> {

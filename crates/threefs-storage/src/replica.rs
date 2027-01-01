@@ -2,12 +2,14 @@
 //! operations for an engine must share this instance. The coordinator holds
 //! the chain guard across RPCs, while local locks never span a network wait.
 
+mod together;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::task::Poll;
 
 use bytes::Bytes;
@@ -20,6 +22,7 @@ use threefs_proto::{MessagePacket, RawPayload};
 use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, Retained, fetch, intact, load};
 use crate::faults;
 use crate::forget::{Graves, Level, Limit, Shown};
+use crate::lane::Lanes;
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
@@ -30,49 +33,82 @@ use crate::{
     Content, EntryState, ListEntry, ListPage, ListQuery, MAX_DESCRIPTOR, ReadRange, Versioned,
 };
 
+pub(crate) use together::{Answer, Kind};
+
 #[derive(Default)]
 struct KeyLocks(Mutex<BTreeMap<ChunkId, Arc<RwLock<()>>>>);
+
+/// Keeps the lock of a key in the map.
+struct KeyGate<'a> {
+    locks: &'a KeyLocks,
+    id: &'a ChunkId,
+    gate: Option<Arc<RwLock<()>>>,
+}
+
+impl KeyGate<'_> {
+    fn gate(&self) -> &RwLock<()> {
+        self.gate.as_ref().expect("only the end takes it")
+    }
+
+    /// `None` instead of waiting for anyone.
+    fn try_alone(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        self.gate().try_write().ok()
+    }
+}
+
+impl Drop for KeyGate<'_> {
+    fn drop(&mut self) {
+        let mut keys = self.locks.0.lock().unwrap();
+        let gate = self.gate.take();
+        if gate.as_ref().is_some_and(|g| Arc::strong_count(g) == 2) {
+            keys.remove(self.id);
+        }
+        // Drop under the map lock so racing releases cannot both miss cleanup.
+        drop(gate);
+    }
+}
 
 impl KeyLocks {
     // The map owns one reference while a key is active. Acquisition and
     // release never wait on the per-key lock while holding the map lock.
     fn run<T>(&self, id: &ChunkId, shared: bool, op: impl FnOnce() -> Result<T>) -> Result<T> {
-        let gate = self.gate(id);
-        let result = if shared {
-            let _read = gate.read().unwrap();
+        let gate = self.hold(id);
+        if shared {
+            let _read = gate.gate().read().unwrap();
             op()
         } else {
-            let _write = gate.write().unwrap();
+            let _write = gate.gate().write().unwrap();
             op()
-        };
-        self.release(id, gate);
-        result
+        }
+    }
+
+    /// Give up instead of waiting for anyone. An async worker may call this.
+    fn try_alone<T>(&self, id: &ChunkId, op: impl FnOnce() -> T) -> Option<T> {
+        let gate = self.hold(id);
+        let _write = gate.try_alone()?;
+        Some(op())
     }
 
     /// Give up instead of waiting for a writer. An async worker may call this.
     fn try_shared<T>(&self, id: &ChunkId, op: impl FnOnce() -> T) -> Option<T> {
-        let gate = self.gate(id);
-        let result = gate.try_read().ok().map(|_read| op());
-        self.release(id, gate);
-        result
+        let gate = self.hold(id);
+        let _read = gate.gate().try_read().ok()?;
+        Some(op())
     }
 
-    fn gate(&self, id: &ChunkId) -> Arc<RwLock<()>> {
-        self.0
+    fn hold<'a>(&'a self, id: &'a ChunkId) -> KeyGate<'a> {
+        let gate = self
+            .0
             .lock()
             .unwrap()
             .entry(id.clone())
             .or_default()
-            .clone()
-    }
-
-    fn release(&self, id: &ChunkId, gate: Arc<RwLock<()>>) {
-        let mut keys = self.0.lock().unwrap();
-        if Arc::strong_count(&gate) == 2 {
-            keys.remove(id);
+            .clone();
+        KeyGate {
+            locks: self,
+            id,
+            gate: Some(gate),
         }
-        // Drop under the map lock so racing releases cannot both miss cleanup.
-        drop(gate);
     }
 }
 
@@ -105,6 +141,13 @@ impl Early {
         let mut arrivals = self.0.lock().unwrap();
         let at = arrivals.iter().position(matches)?;
         arrivals.remove(at)
+    }
+
+    fn find(&self, id: &ChunkId, attempt: u64, version: ChunkVer) -> Option<Arrival> {
+        self.take(|a| {
+            let meta = a.data.meta();
+            a.attempt == attempt && meta.version == version && meta.id == *id
+        })
     }
 
     fn remove(&self, id: &ChunkId) -> Option<Arrival> {
@@ -146,6 +189,7 @@ pub struct Replica {
     locks: KeyLocks,
     cache: HotChunkCache,
     early: Early,
+    lanes: Lanes,
     /// Decides about keys that are absent.
     shown: Shown,
     /// Takes complete images whatever it holds. Never read by clients.
@@ -291,6 +335,7 @@ impl Replica {
             locks: KeyLocks::default(),
             cache: HotChunkCache::default(),
             early: Early::default(),
+            lanes: Lanes::default(),
             shown: Shown::default(),
             catching_up: false,
         }
@@ -302,6 +347,10 @@ impl Replica {
         self.shown = Shown::new(graves);
         self.catching_up = catching_up;
         self
+    }
+
+    pub(crate) fn lanes(&self) -> &Lanes {
+        &self.lanes
     }
 
     pub(crate) fn shown(&self) -> &Shown {
@@ -491,7 +540,8 @@ impl Replica {
 
     /// Answer entirely from memory, or decline with `None`. Never waits for a
     /// writer, touches a file or copies more than [`INLINE_BYTES`], so an
-    /// async worker can call this directly. Uses the same key lock, dirty
+    /// async worker can call this directly. Includes commits that only change
+    /// the index for now. Uses the same key lock, dirty
     /// check and verified images as [`Self::handle`].
     pub(crate) fn handle_resident(&self, packet: &MessagePacket) -> Option<Result<MessagePacket>> {
         if !Request::may_skip_disk(packet) {
@@ -557,6 +607,10 @@ impl Replica {
                     return Reply::Outline(outline).packet(packet).map(Some);
                 }
                 covering(offset, len)
+            }
+            Request::Commit(version) => {
+                let committed = self.try_commit(&id, version);
+                return committed.map(|()| Reply::Ack.packet(packet)).transpose();
             }
             _ => return Ok(None),
         };
@@ -1284,10 +1338,7 @@ impl Replica {
     }
 
     fn confirm(&self, id: &ChunkId, attempt: u64, version: ChunkVer) -> Result<Reply> {
-        let arrival = self.early.take(|a| {
-            let meta = a.data.meta();
-            a.attempt == attempt && meta.version == version && meta.id == *id
-        });
+        let arrival = self.early.find(id, attempt, version);
         let Some(Arrival { data, retained, .. }) = arrival else {
             return Err(not_prepared());
         };
@@ -1303,6 +1354,15 @@ impl Replica {
         })?;
         self.cache.remember(&chunk, retained);
         Ok(Reply::Ack)
+    }
+
+    /// [`Self::commit`] for the usual case, in which nothing touches the disk.
+    fn try_commit(&self, id: &ChunkId, version: ChunkVer) -> Option<()> {
+        if self.tail || self.settles() {
+            return None;
+        }
+        let commit = || self.engine.try_commit_deferred(id, version);
+        self.locks.try_alone(id, commit)?.map(drop)
     }
 
     fn commit(&self, id: &ChunkId, version: ChunkVer) -> Result<Reply> {

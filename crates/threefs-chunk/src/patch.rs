@@ -23,7 +23,7 @@ use threefs_core::{ChunkId, ChunkVer, Result, StatusCode, ThreeFsError, crc32c, 
 use crate::allocator::{Lease, Position};
 use crate::chunk::{BLOCK, BlockSums, Chunk};
 use crate::wal::{self, PatchRecord, Record};
-use crate::{ChunkEngine, ChunkMeta, Prepared, corrupt, invalid, missing};
+use crate::{ChunkEngine, ChunkMeta, Prepared, Publication, corrupt, invalid, missing};
 
 /// More layers save writing and cost memory and work for reads.
 pub const MAX_LAYERS: usize = 8;
@@ -88,7 +88,7 @@ pub struct Patch<'a> {
 }
 
 impl Patch<'_> {
-    fn base(&self) -> Base {
+    pub(crate) fn base(&self) -> Base {
         Base {
             version: self.base,
             checksum: self.base_checksum,
@@ -213,6 +213,13 @@ impl Chunk {
     }
 }
 
+/// Whether the chunk should rather be written whole than get this layer.
+fn is_deep(current: &Chunk, layer: &Layer, patch: &Patch) -> bool {
+    let layers = &current.meta.layers;
+    let above = layers.iter().map(|l| u64::from(l.size())).sum::<u64>() + u64::from(layer.size());
+    layers.len() >= MAX_LAYERS || above > u64::from(patch.len / 2)
+}
+
 /// Copy what falls into `out`, which begins at `start`.
 fn overlay(out: &mut [u8], start: usize, changes: &[(u32, &[u8])]) {
     let range = start..start + out.len();
@@ -292,7 +299,11 @@ impl ChunkEngine {
         let current = self.patchable(&id, patch.base())?;
         let prepared = self.persist_patch(&current, patch, |len| self.allocate(len, false))?;
         match prepared.base {
-            Some(_) => self.enter_patch(&current, prepared.chunk, pending),
+            Some(_) => {
+                let (change, chunk) = self.patch_entry(&current, &prepared.chunk, pending)?;
+                self.log(vec![change])?;
+                Ok(chunk)
+            }
             None => self.enter(prepared.chunk, pending),
         }
     }
@@ -324,18 +335,9 @@ impl ChunkEngine {
         patch: &Patch,
         allocate: impl Fn(u32) -> Result<Lease>,
     ) -> Result<Prepared> {
-        let old = &current.meta;
-        // The position follows once there is one.
-        let layer = patch.layer(old.position)?;
-        if patch.version <= old.version
-            || layer.extend(old.len) != Some(patch.len)
-            || patch.len > self.storage.config.max_chunk
-        {
-            return Err(invalid("invalid patch"));
-        }
-        let layers = old.layers.iter().map(|l| u64::from(l.size()));
-        let above = layers.sum::<u64>() + u64::from(layer.size());
-        if old.layers.len() >= MAX_LAYERS || above > u64::from(patch.len / 2) {
+        let layer = self.check_patch(current, patch)?;
+        let prepared = if is_deep(current, &layer, patch) {
+            let old = &current.meta;
             let mut data = vec![0; patch.len as usize];
             current.read_into(&mut data[..old.len as usize])?;
             overlay(&mut data, 0, patch.changes);
@@ -343,10 +345,41 @@ impl ChunkEngine {
                 return Err(corrupt("patch does not lead to its checksum"));
             }
             let lease = allocate(patch.len)?;
-            let chunk = self.persist(old.id.clone(), patch.version, &data, lease)?;
-            return Ok(Prepared { chunk, base: None });
+            let id = old.id.clone();
+            let chunk = self.storage.write(id, patch.version, &data, lease)?;
+            Prepared { chunk, base: None }
+        } else {
+            self.write_layer(current, patch, allocate(layer.size())?)?
+        };
+        self.sync_data()?;
+        Ok(prepared)
+    }
+
+    /// The layer that `patch` adds, without its position.
+    fn check_patch(&self, current: &Chunk, patch: &Patch) -> Result<Layer> {
+        let old = &current.meta;
+        let layer = patch.layer(old.position)?;
+        if patch.version <= old.version
+            || layer.extend(old.len) != Some(patch.len)
+            || patch.len > self.storage.config.max_chunk
+        {
+            return Err(invalid("invalid patch"));
         }
-        let lease = allocate(layer.size())?;
+        Ok(layer)
+    }
+
+    /// Write the changed bytes, but leave it to the caller to sync them.
+    /// `None` if that takes more than a slot that is free right now.
+    pub(crate) fn try_write_layer(&self, current: &Chunk, patch: &Patch) -> Option<Prepared> {
+        let layer = self.check_patch(current, patch).ok()?;
+        if is_deep(current, &layer, patch) {
+            return None;
+        }
+        let lease = self.claim(layer.size(), false).ok()?;
+        self.write_layer(current, patch, lease).ok()
+    }
+
+    fn write_layer(&self, current: &Chunk, patch: &Patch, lease: Lease) -> Result<Prepared> {
         let layer = patch.layer(lease.position())?;
         let slot = match patch.changes {
             [(_, data)] => self.storage.write_slot(data, lease)?,
@@ -355,15 +388,11 @@ impl ChunkEngine {
                 self.storage.write_slot(&parts.concat(), lease)?
             }
         };
-        self.sync_data()?;
-        let chunk = self.stack(
-            current,
-            layer,
-            slot,
-            (patch.version, patch.len, patch.checksum),
-        );
-        let base = Some(patch.base());
-        Ok(Prepared { chunk, base })
+        let result = (patch.version, patch.len, patch.checksum);
+        Ok(Prepared {
+            chunk: self.stack(current, layer, slot, result),
+            base: Some(patch.base()),
+        })
     }
 
     /// `current` with one more layer.
@@ -388,14 +417,14 @@ impl ChunkEngine {
         self.storage.chunk(meta, current.base.clone(), upper, true)
     }
 
-    /// Log the top layer of `patched` over `current`, which has the content
-    /// that it was made for. The caller owns the key.
-    pub(crate) fn enter_patch(
+    /// The change that puts the top layer of `patched` over `current`, which has
+    /// the content that it was made for. The caller owns the key.
+    pub(crate) fn patch_entry(
         &self,
         current: &Chunk,
-        patched: Arc<Chunk>,
+        patched: &Chunk,
         pending: bool,
-    ) -> Result<Arc<Chunk>> {
+    ) -> Result<(Publication, Arc<Chunk>)> {
         let meta = &patched.meta;
         let (Some(&layer), Some(slot)) = (meta.layers.last(), patched.upper.last()) else {
             return Err(invalid("patch without a layer"));
@@ -411,8 +440,11 @@ impl ChunkEngine {
             checksum: meta.checksum,
             layer,
         });
-        self.publish(record, Some(chunk.clone()))?;
-        Ok(chunk)
+        let change = Publication {
+            record,
+            chunk: Some(chunk.clone()),
+        };
+        Ok((change, chunk))
     }
 }
 

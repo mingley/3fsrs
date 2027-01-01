@@ -68,6 +68,13 @@ fn run_child(op: &str) -> ! {
         "put" => {
             db.put(key(), ChunkVer(2), NEW).unwrap();
         }
+        "batch" => {
+            let keys = [earlier(), key()];
+            let mut batch = db.batch();
+            assert!(batch.write(&keys[0], ChunkVer(1), OLD, false, false));
+            assert!(batch.write(&keys[1], ChunkVer(2), NEW, false, false));
+            batch.publish().unwrap();
+        }
         "squeeze" => {
             db.put(large(), ChunkVer(1), LARGE).unwrap();
         }
@@ -179,7 +186,7 @@ fn check_replay(root: &Path, op: &str, point: &str) {
             "wal_written" | "wal_synced" | "published" | "punched"
         );
     let removed = matches!(op, "remove" | "deferred" | "forget") && applied;
-    let replaced = matches!(op, "put" | "commit" | "patch") && applied;
+    let replaced = matches!(op, "put" | "commit" | "patch" | "batch") && applied;
     let new = if op == "patch" { PATCHED } else { NEW };
     let staged = matches!(
         (op, applied),
@@ -236,6 +243,7 @@ fn check_replay(root: &Path, op: &str, point: &str) {
         let other = db.get(&earlier()).is_ok();
         assert!(other == (op == "forget") || applied || point == "wal_partial");
         assert!(!(other && removed));
+        assert!(other || !(op == "batch" && applied));
         let used = [!removed, staged, layer, other]
             .into_iter()
             .filter(|&b| b)
@@ -310,11 +318,14 @@ fn recovered_state_at_each_cut() {
     ];
     for op in [
         "put", "patch", "stage", "commit", "deferred", "discard", "remove", "forget", "compact",
-        "squeeze", "rewrite",
+        "squeeze", "rewrite", "batch",
     ] {
         let baseline = scratch.0.join(op);
         prepare(&baseline, op);
-        let writes_data = matches!(op, "put" | "patch" | "stage" | "compact" | "squeeze");
+        let writes_data = matches!(
+            op,
+            "put" | "patch" | "stage" | "compact" | "squeeze" | "batch"
+        );
         let points = data
             .iter()
             .filter(|_| writes_data)

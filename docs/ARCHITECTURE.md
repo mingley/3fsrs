@@ -409,6 +409,39 @@ the chunk whole after that. A replica that does not hold the exact version a
 patch changes refuses it and gets the complete image.
 [Small writes](SMALL_WRITES.md) has the format, the checks and the measurements.
 
+### Writes that share a thread
+
+A sync puts its thread to sleep and wakes it again. With free syncs, that was
+most of the cost of a 4 KiB write while every step at every replica had a thread of
+its own. Now [the small writes to a replica](../crates/threefs-storage/src/lane.rs)
+of up to 96 KiB, including headers, go through a queue:
+
+- The first write starts a thread at once, so a single caller waits for nothing.
+  Whatever arrives meanwhile forms the next round. The thread of a round writes
+  all data, syncs it once, writes all log records with one more sync, publishes
+  all and answers all. The round after it starts when the data is synced, so one
+  round writes the log while another syncs data. Confirmations of data that was
+  sent ahead need only the log and have a queue of their own.
+- A round takes only [the usual case](../crates/threefs-storage/src/replica/together.rs),
+  the next version of a key that is free, in a slot that is free. It tries the
+  locks of a key but never waits for them, so a busy key holds up nobody and a key
+  that occurs twice cannot block its own round. Everything else, and every write
+  that fails by itself, goes back to its caller and runs on its own thread as
+  before.
+- So only a failed sync can end a round. It fails all writes of the round and
+  fences the engine, as it did when they shared that sync from several threads.
+  The [engine's batch](../crates/threefs-chunk/src/batch.rs) logs nothing before all
+  data is durable, and a crash can keep any number of its records.
+- A round counts as one disk operation for the time limit of the health check and
+  uses one of the threads of its disk. It holds the admission of all its writes
+  until it ends. Writes that wait behind a hung round get an error with it and are
+  never carried out.
+- A deferred commit changes only memory. It now runs without a thread unless it
+  has to wait for the key or write the log.
+
+[The comparison](ENGINE_COMPARISON.md#small-writes-that-share-a-thread) has the
+measurements.
+
 ### Deferred commits after a crash
 
 A crash can leave an acknowledged write pending at the head or the middle

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{Result, StatusCode, ThreeFsError};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Disk operations of one target at a time. A runtime with many targets needs
 /// at least this many blocking threads for each of them, and some to spare.
@@ -35,7 +35,7 @@ pub(crate) struct Health {
 }
 
 /// Held by the blocking thread, because its caller can disappear earlier.
-struct Running(Arc<Health>, u64);
+pub(crate) struct Running(Arc<Health>, u64);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -133,7 +133,8 @@ impl Health {
         }
     }
 
-    fn begin(self: &Arc<Self>) -> Running {
+    /// Count as one operation until the result is dropped.
+    pub fn begin(self: &Arc<Self>) -> Running {
         let mut running = self.running.lock().unwrap();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         running.insert(id, self.watched.load(Ordering::SeqCst));
@@ -160,6 +161,36 @@ impl Health {
             error = self.failed() => Err(error),
             result = done => result,
         }
+    }
+
+    #[cfg(all(test, feature = "fault-injection"))]
+    pub fn is_exhausted(&self) -> bool {
+        self.threads.available_permits() == 0
+    }
+
+    /// Run `work` on a blocking thread as soon as the disk has one to spare. It
+    /// has to [`Self::begin`] each of its operations. Dropped without running
+    /// if the disk is lost before.
+    pub fn occupy(self: &Arc<Self>, work: impl FnOnce() + Send + 'static) {
+        let start = |thread| {
+            tokio::task::spawn_blocking(move || {
+                let _thread: OwnedSemaphorePermit = thread;
+                work();
+            })
+        };
+        if let Ok(thread) = Arc::clone(&self.threads).try_acquire_owned() {
+            start(thread);
+            return;
+        }
+        let health = Arc::clone(self);
+        tokio::spawn(async move {
+            let free = Arc::clone(&health.threads).acquire_owned();
+            tokio::select! {
+                biased;
+                _ = health.failed() => {}
+                Ok(thread) = free => drop(start(thread)),
+            }
+        });
     }
 
     /// Run disk work on a blocking thread. If the disk fails meanwhile, the

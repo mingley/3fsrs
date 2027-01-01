@@ -284,6 +284,55 @@ everything but the disk.
 
 The disk ranges with 16 callers overlap.
 
+### Small writes that share a thread
+
+In memory, where syncs are free, a 4 KiB write still took 16 thread switches,
+because each of its steps at each replica had its own thread and slept twice.
+Now one thread per replica makes all small writes that wait at the moment, with one
+sync for their data and one for the log, and the commits on the way back need no
+thread at all. [Section 8](ARCHITECTURE.md#writes-that-share-a-thread) has the
+rules.
+
+Medians of seven alternating one-second runs of `chain_load`, with ranges in
+parentheses. "Before" is revision `c4ca0dc`. Switches and processor time are for
+one write at all three replicas and include preparing and checking the data.
+
+| Where | Value | Callers | Before, ops/s | Now, ops/s | Ratio | Switches before | now | CPU before, us | now, us |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| memory | 4 KiB | 1 | 2,326 (2,109–2,359) | 3,007 (2,520–3,073) | 1.29 | 22.3 | 15.2 | 480 | 397 |
+| memory | 4 KiB | 4 | 5,628 (5,339–5,817) | 6,639 (6,201–6,890) | 1.18 | 16.5 | 12.2 | 386 | 365 |
+| memory | 4 KiB | 16 | 10,401 (9,929–10,652) | 15,695 (14,728–16,057) | 1.51 | 14.6 | 4.0 | 287 | 196 |
+| memory | 4 KiB | 64 | 10,613 (10,340–10,856) | 22,164 (21,666–23,268) | 2.09 | 16.0 | 2.5 | 303 | 163 |
+| memory | 64 KiB | 1 | 1,827 (1,588–2,001) | 2,286 (1,868–2,495) | 1.25 | 23.3 | 15.6 | 638 | 540 |
+| memory | 64 KiB | 4 | 4,514 (4,375–4,932) | 4,955 (4,546–5,065) | 1.10 | 17.7 | 12.7 | 527 | 509 |
+| memory | 64 KiB | 16 | 7,476 (6,628–7,700) | 8,295 (6,705–8,707) | 1.11 | 14.2 | 4.2 | 439 | 368 |
+| memory | 64 KiB | 64 | 7,084 (6,515–7,643) | 9,366 (8,252–10,023) | 1.32 | 16.6 | 2.9 | 516 | 368 |
+| memory | 512 KiB | 1 | 858 (714–887) | 941 (683–1,014) | 1.10 | 24.6 | 16.9 | 1,457 | 1,376 |
+| memory | 512 KiB | 16 | 2,030 (1,757–2,099) | 2,106 (1,843–2,189) | 1.04 | 16.3 | 11.0 | 1,894 | 1,869 |
+| disk | 4 KiB | 1 | 846 (717–1,113) | 1,015 (905–1,269) | 1.20 | 31.8 | 24.0 | 947 | 798 |
+| disk | 4 KiB | 4 | 3,240 (3,065–3,517) | 3,763 (3,590–3,933) | 1.16 | 30.0 | 19.4 | 684 | 554 |
+| disk | 4 KiB | 16 | 5,850 (5,632–6,160) | 7,780 (7,309–8,160) | 1.33 | 23.7 | 8.1 | 474 | 299 |
+| disk | 4 KiB | 64 | 7,688 (6,566–8,098) | 11,740 (11,583–12,696) | 1.53 | 25.2 | 4.4 | 441 | 239 |
+| disk | 64 KiB | 1 | 847 (796–1,006) | 899 (860–1,222) | 1.06 | 31.8 | 24.4 | 1,019 | 935 |
+| disk | 64 KiB | 4 | 2,667 (2,559–2,798) | 2,810 (2,286–3,067) | 1.05 | 30.3 | 20.1 | 844 | 742 |
+| disk | 64 KiB | 16 | 3,782 (3,725–4,179) | 3,885 (3,607–4,330) | 1.03 | 24.6 | 9.6 | 716 | 573 |
+| disk | 64 KiB | 64 | 4,349 (4,284–4,980) | 4,747 (4,311–4,900) | 1.09 | 26.6 | 6.9 | 786 | 558 |
+| disk | 512 KiB | 1 | 364 (327–409) | 408 (338–429) | 1.12 | 35.3 | 27.4 | 2,410 | 2,219 |
+| disk | 512 KiB | 16 | 987 (934–1,086) | 1,004 (971–1,055) | 1.02 | 34.3 | 29.4 | 2,999 | 2,947 |
+
+The ranges overlap for 64 KiB on disk and for 512 KiB. In a separate run, p99 with
+64 callers and 4 KiB fell from 10.1 to 5.3 ms in memory and from 13.2 to 8.2 ms on
+disk. 4 KiB overwrites of a 256 KiB value, which travel as patches, gained 1.15
+with one caller and 1.53 with 64, in memory (three runs). Three networked servers
+in one process, on disk, took 1.0 to 1.3 times as many 4 KB writes from one caller,
+1.2 to 1.3 from 16 and 1.45 to 1.5 from 64 (two series of five runs).
+
+With one or four callers most of the gain comes from the commits. Values of
+64 KiB gain little speed from sharing a thread over having one each, but a fifth
+less processor time with 64 callers, so they share too. Writes above 96 KiB do not.
+One thread would then copy and checksum megabytes in a row, and there was no
+measurable gain.
+
 ## Reproduce
 
 ```sh

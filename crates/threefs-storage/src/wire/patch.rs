@@ -129,6 +129,12 @@ impl Patch {
         Ok(())
     }
 
+    /// Whether the step is one that writes. `body` begins with the key.
+    pub(super) fn writes(body: &[u8]) -> bool {
+        let key = body.first_chunk().map_or(0, |len| u16::from_be_bytes(*len));
+        matches!(body.get(2 + usize::from(key)), Some(1 | 2 | 4))
+    }
+
     /// `attempt` is that of the packet's header.
     pub(super) fn read(input: &mut Bytes, attempt: u64) -> Result<(PatchStep, Self)> {
         if input.len() < 17 {

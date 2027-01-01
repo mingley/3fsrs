@@ -250,6 +250,29 @@ fn settle_deferred(histories: &mut BTreeMap<usize, History>) {
     }
 }
 
+/// Write one version in a batch, or alone if the batch refuses it.
+fn write(
+    db: &ChunkEngine,
+    id: ChunkId,
+    version: ChunkVer,
+    data: &[u8],
+    pending: bool,
+    rng: &mut Rng,
+) -> Result<()> {
+    if rng.below(2) == 0 {
+        let mut batch = db.batch();
+        if batch.write(&id, version, data, pending, false) {
+            assert_eq!(batch.publish()?.len(), 1);
+            return Ok(());
+        }
+    }
+    match pending {
+        true => db.stage(id, version, data),
+        false => db.put(id, version, data),
+    }
+    .map(drop)
+}
+
 fn mutate(
     db: &ChunkEngine,
     trace: &Trace,
@@ -334,7 +357,7 @@ fn mutate(
             }
             1 | 2 => {
                 step(trace, history, (live, Some(v)), || {
-                    db.stage(id(key), version, &mixed(key, v))
+                    write(db, id(key), version, &mixed(key, v), true, rng)
                 })?;
                 if rng.below(3) == 0 {
                     step(trace, history, (live, None), || {
@@ -373,8 +396,8 @@ fn mutate(
                     _ => None,
                 };
                 step(trace, history, (live, None), || match ahead {
-                    Some(prepared) => db.put_prepared(prepared),
-                    None => db.put(id(key), version, &mixed(key, v)),
+                    Some(prepared) => db.put_prepared(prepared).map(drop),
+                    None => write(db, id(key), version, &mixed(key, v), false, rng),
                 })?;
             }
         }
@@ -1023,4 +1046,64 @@ fn prepared_data_is_invisible_until_it_is_entered_and_checked_like_a_write() {
     assert_eq!(db.get(&key).unwrap().read().unwrap(), b"b");
     assert!(db.pending(&key).is_none());
     assert_eq!(db.used_slots(), used);
+}
+
+#[test]
+fn a_batch_syncs_all_data_before_it_logs_anything() {
+    let scratch = Scratch::new("batch-order");
+    let db = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap();
+    let trace = Arc::new(Trace::default());
+    db.storage.file.disk.trace.set(trace.clone()).unwrap();
+    db.metadata.writer.lock().unwrap().trace = Some(trace.clone());
+    let ids: Vec<_> = (0..5).map(id).collect();
+    let mut batch = db.batch();
+    for (n, id) in ids[..4].iter().enumerate() {
+        let data = value(n, 1);
+        assert!(batch.write(id, ChunkVer(1), &data, n % 2 == 0, false));
+    }
+    assert!(batch.prepare(&ids[4], ChunkVer(1), b"ahead"));
+    assert_eq!(batch.sync().unwrap().len(), 1);
+    assert_eq!(batch.publish().unwrap().len(), 4);
+    drop(batch);
+    let mut steps = String::new();
+    for event in trace.events.lock().unwrap().iter() {
+        steps.push(match event.op {
+            Op::Write(..) => 'w',
+            Op::Sync => 's',
+            Op::LogWrite(_) => 'W',
+            Op::LogSync(_) => 'S',
+            _ => continue,
+        });
+    }
+    assert_eq!(steps, "wwwwwsWS");
+}
+
+#[test]
+fn a_failed_sync_fails_the_whole_batch_and_publishes_nothing() {
+    for in_log in [false, true] {
+        let scratch = Scratch::new("batch-sync");
+        let db = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap();
+        let ids = [id(1), id(2)];
+        db.put(id(1), ChunkVer(1), b"old").unwrap();
+        match in_log {
+            true => db.metadata.writer.lock().unwrap().fail_next_sync(),
+            false => db.storage.file.disk.fail_sync.store(1, Ordering::SeqCst),
+        }
+        let mut batch = db.batch();
+        assert!(batch.write(&ids[0], ChunkVer(2), b"new", false, false));
+        assert!(batch.write(&ids[1], ChunkVer(1), b"new", false, false));
+        assert_eq!(batch.sync().is_ok(), in_log);
+        assert!(batch.publish().is_err());
+        drop(batch);
+        assert_eq!(db.get(&ids[0]).unwrap().read().unwrap(), b"old");
+        assert!(db.get(&ids[1]).is_err());
+        let mut batch = db.batch();
+        assert!(!batch.write(&ids[1], ChunkVer(1), b"new", false, false));
+        drop(batch);
+        // The log may hold what it failed to sync, so those slots stay taken.
+        assert_eq!(db.used_slots(), if in_log { 3 } else { 1 });
+        drop(db);
+        let db = ChunkEngine::open_with_config(&scratch.0, CONFIG).unwrap();
+        assert_eq!(db.get(&ids[1]).is_ok(), in_log);
+    }
 }

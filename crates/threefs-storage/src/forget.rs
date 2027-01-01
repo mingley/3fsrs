@@ -428,19 +428,33 @@ impl Shown {
     /// Whether `incoming` may follow what is committed here. `limit` comes from
     /// [`Graves::accepting`].
     pub fn follows(current: Option<&Chunk>, incoming: ChunkVer, limit: Limit) -> Result<bool> {
-        let previous = current.map_or(ChunkVer(0), |chunk| chunk.meta().version);
-        let next = previous.get().checked_add(1) == Some(incoming.get());
-        if (next && incoming > limit.above) || limit.exact {
-            return Ok(next);
+        let follows = Self::follows_directly(current, incoming, limit);
+        if follows || limit.exact {
+            return Ok(follows);
         }
+        let previous = current.map_or(ChunkVer(0), |chunk| chunk.meta().version);
         let creates = match current {
             Some(current) => is_removed(current)?,
             None => true,
         };
         Ok(match creates {
             true => incoming > previous.max(limit.above),
-            false => next,
+            false => Self::is_next(current, incoming),
         })
+    }
+
+    fn is_next(current: Option<&Chunk>, incoming: ChunkVer) -> bool {
+        let previous = current.map_or(0, |chunk| chunk.meta().version.get());
+        previous.checked_add(1) == Some(incoming.get())
+    }
+
+    /// Whether `incoming` follows for sure. Never reads the disk.
+    pub fn follows_directly(current: Option<&Chunk>, incoming: ChunkVer, limit: Limit) -> bool {
+        if limit.exact {
+            return Self::is_next(current, incoming);
+        }
+        // The chain may have forgotten versions of an absent key.
+        incoming > limit.above && (current.is_none() || Self::is_next(current, incoming))
     }
 }
 
