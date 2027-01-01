@@ -712,12 +712,22 @@ async fn client(shared: Arc<Shared>, client: u128, mut rng: Rng) {
 }
 
 async fn random(seed: u64) -> Result<()> {
-    PEER_TIMEOUT.store(100, Ordering::SeqCst);
     let layout = EngineConfig {
         max_chunk: 1 << 18,
         ..LAYOUT
     };
     let mut c = with_layout(&format!("forget-random{seed}"), layout).await?;
+    // Only here, as tests that run beside this one may not fail on a slow disk.
+    let hasty = |c: &Cluster, node| StorageConfig {
+        peer_timeout: Duration::from_millis(100),
+        ..forgetting(c, node)
+    };
+    for node in 1..=3 {
+        c.kill(node);
+        c.start_with(hasty(&c, node)).await?;
+    }
+    c.expire().await;
+    c.settle().await;
     let mut rng = Rng(seed);
     let shared = Arc::new(Shared {
         pool: Pool::default(),
@@ -748,7 +758,7 @@ async fn random(seed: u64) -> Result<()> {
                 c.kill(node);
             }
             0..=3 if !up => {
-                let _ = c.start_with(forgetting(&c, node)).await;
+                let _ = c.start_with(hasty(&c, node)).await;
             }
             4 => c.manager.isolate(node, true),
             5 | 6 => c.manager.isolate(node, false),
@@ -784,7 +794,6 @@ async fn random(seed: u64) -> Result<()> {
     }
     c.expire().await;
     // From here on nothing may fail, even if a disk is slow.
-    PEER_TIMEOUT.store(10_000, Ordering::SeqCst);
     for node in 1..=3 {
         c.start_with(forgetting(&c, node)).await?;
     }
