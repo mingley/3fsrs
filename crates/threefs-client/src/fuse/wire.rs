@@ -65,6 +65,8 @@ pub const INIT_EXT: u32 = 1 << 30;
 /// In the second word. Files that bypass the page cache can still be mapped.
 pub const DIRECT_IO_ALLOW_MMAP: u32 = 1 << 4;
 
+/// A write names the table of descriptors that it came through.
+pub const WRITE_LOCKOWNER: u32 = 1 << 1;
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 pub const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;

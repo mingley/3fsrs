@@ -423,6 +423,62 @@ fn errno<T>(result: io::Result<T>) -> Option<i32> {
 const EPERM: Option<i32> = Some(1);
 const EXDEV: Option<i32> = Some(18);
 
+/// A child gets a copy of every descriptor, and closes it when it starts
+/// another program or ends.
+#[test]
+fn a_child_does_not_publish_what_its_parent_still_writes() {
+    let Some(cluster) = Cluster::new("blobs-child") else {
+        return;
+    };
+    cluster.blob_directory("b");
+    let mount = cluster.mount("m", MountOptions::default());
+    let at = |name: &str| mount.path().join("b").join(name);
+    let child = || {
+        let status = std::process::Command::new("true").status();
+        assert!(status.unwrap().success());
+    };
+    let mut file = File::create(at("new")).unwrap();
+    child();
+    assert_eq!(names(&at("")), [""; 0], "created");
+    file.write_all(b"one").unwrap();
+    child();
+    assert_eq!(names(&at("")), [""; 0], "written");
+    // Any copy and any thread of the one who writes counts.
+    let copy = file.try_clone().unwrap();
+    std::thread::spawn(move || drop(copy)).join().unwrap();
+    assert_eq!(fs::read(at("new")).unwrap(), b"one");
+    file.write_all(b" two").unwrap();
+    child();
+    assert_eq!(fs::read(at("new")).unwrap(), b"one");
+    file.sync_all().unwrap();
+    assert_eq!(fs::read(at("new")).unwrap(), b"one two");
+    drop(file);
+
+    // Created in one thread and closed in another, without any data.
+    let file = File::create(at("empty")).unwrap();
+    std::thread::spawn(move || drop(file)).join().unwrap();
+    assert_eq!(names(&at("")), ["empty", "new"]);
+
+    // A child that writes publishes, and its parent does not do so before.
+    let file = File::create(at("out")).unwrap();
+    let copy = file.try_clone().unwrap();
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "echo a; read line; echo b"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(file)
+        .spawn()
+        .unwrap();
+    while copy.metadata().unwrap().len() < 2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(copy);
+    // The parent closed the first one before there was any data.
+    assert_eq!(fs::read(at("out")).unwrap(), b"");
+    drop(writer.stdin.take());
+    assert!(writer.wait().unwrap().success());
+    assert_eq!(fs::read(at("out")).unwrap(), b"a\nb\n");
+}
+
 #[test]
 fn programs_use_directories_of_blobs() {
     let Some(cluster) = Cluster::new("blobs") else {

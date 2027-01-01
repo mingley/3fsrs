@@ -429,6 +429,11 @@ These rules differ from ordinary files:
 - A file appears, or its new content does, when the program closes or syncs it.
   Only the open file itself shows the data before. An error on `close` means that
   nothing was published, or after a timeout that nobody knows.
+- A child process gets a copy of every open file, and closes it at the latest
+  when it ends. That publishes nothing that only its parent wrote. Once a file
+  has data, a close by any process that wrote it counts, and before that one by
+  the process that opened it. A shell therefore publishes an empty file when it
+  redirects the output of a command, and the command publishes the rest.
 - Creating a file with `O_EXCL` publishes an empty one at once, so lock files
   work.
 - Changing an existing file without truncating it copies the whole file first. A

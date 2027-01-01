@@ -9,8 +9,14 @@
 //! other files with this name stay as they are. Changing an existing blob
 //! copies it. A node whose file was written shows the version that came from
 //! that, and its earlier readers fail with `ESTALE`.
+//!
+//! The kernel reports each close of each copy of a descriptor, also of the
+//! copies that a child gets and drops when it starts another program. So a
+//! close only publishes if it comes from someone who wrote, or, as long as
+//! there is no data, from the process that opened the file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -85,6 +91,8 @@ pub(super) struct BlobFile<M, S> {
     /// With the rights of the user who opened it.
     directory: BlobDirectory<M, S>,
     append: bool,
+    /// The thread that opened it.
+    opener: u32,
     state: tokio::sync::Mutex<State<M, S>>,
 }
 
@@ -93,6 +101,10 @@ struct State<M, S> {
     reader: Option<Arc<BlobReader<M, S>>>,
     /// The next one, from the first change to the next close or sync.
     writer: Option<BlobWriter<M, S>>,
+    /// Who wrote to it since the last publication. The kernel gives every
+    /// table of descriptors a number, so all threads of a process have the
+    /// same one and a child has another. `None` is someone unknown.
+    owners: HashSet<Option<u64>>,
     /// The name is gone, so nothing is published any more.
     removed: bool,
     /// A publication failed, and nobody knows what this file contains.
@@ -104,6 +116,15 @@ fn blob_errno(error: ThreeFsError) -> Errno {
         StatusCode::VersionMismatch => Errno::STALE,
         _ => errno(error),
     }
+}
+
+/// Whether two threads belong to one process, or nobody can tell.
+fn same_process(thread: u32, other: u32) -> bool {
+    let tasks = format!("/proc/{thread}/task");
+    thread == other
+        || [thread, other].contains(&0)
+        || !Path::new(&tasks).exists()
+        || Path::new(&format!("{tasks}/{other}")).exists()
 }
 
 pub(super) fn is_blob(node: u64) -> bool {
@@ -139,6 +160,7 @@ where
         if state.failed {
             return Err(Errno::IO);
         }
+        state.owners.clear();
         let Some(writer) = state.writer.take() else {
             return Ok(());
         };
@@ -170,8 +192,26 @@ where
         reader.read_at(offset, len).await.map_err(blob_errno)
     }
 
-    async fn write(&self, offset: u64, data: Bytes) -> Answer<()> {
+    /// A copy of the descriptor was closed. The last one is not special here,
+    /// because the kernel announces it later, when nobody waits for errors.
+    async fn flush(&self, owner: u64, thread: u32) -> Answer<()> {
         let mut state = self.state.lock().await;
+        let owners = &state.owners;
+        let ends = if owners.is_empty() {
+            state.writer.is_none() || same_process(self.opener, thread)
+        } else {
+            owners.contains(&Some(owner)) || owners.contains(&None)
+        };
+        if ends {
+            self.publish(&mut state).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn write(&self, offset: u64, data: Bytes, owner: Option<u64>) -> Answer<()> {
+        let mut state = self.state.lock().await;
+        state.owners.insert(owner);
         let writer = self.change(&mut state, u64::MAX).await?;
         let offset = if self.append { writer.length() } else { offset };
         writer.write_at(offset, data).await.map_err(blob_errno)
@@ -419,7 +459,7 @@ where
         &self,
         directory: BlobDirectory<M, S>,
         version: Arc<Version<M, S>>,
-        flags: u32,
+        (flags, opener): (u32, u32),
         reader: Option<BlobReader<M, S>>,
         writer: Option<BlobWriter<M, S>>,
     ) -> Bytes {
@@ -427,11 +467,13 @@ where
         let keep = !writes && !version.blob.lock().expect("blob lock").1;
         let file = Arc::new(BlobFile {
             append: flags & O_APPEND != 0,
+            opener,
             directory,
             version,
             state: tokio::sync::Mutex::new(State {
                 reader: reader.map(Arc::new),
                 writer,
+                owners: HashSet::new(),
                 removed: false,
                 failed: false,
             }),
@@ -452,14 +494,15 @@ where
         self.open_reply(handle, extra)
     }
 
-    async fn open_blob(&self, user: &UserInfo, node: u64, flags: u32) -> Answer<Bytes> {
-        let version = self.version(node)?;
-        let directory = version.directory.for_user(user);
+    async fn open_blob(&self, request: &Request, flags: u32) -> Answer<Bytes> {
+        let version = self.version(request.node)?;
+        let directory = version.directory.for_user(&self.user(request));
         let name = version.name.1.clone();
+        let opener = request.pid;
         if flags & O_TRUNC != 0 && access(flags)?.writes() {
             let writer = directory.begin(&name, PutMode::Replace).await;
             let writer = writer.map_err(blob_errno)?;
-            return Ok(self.insert_blob(directory, version, flags, None, Some(writer)));
+            return Ok(self.insert_blob(directory, version, (flags, opener), None, Some(writer)));
         }
         let reader = match directory.open(&name).await {
             Ok(reader) if version.shows(reader.blob()) => reader,
@@ -468,14 +511,14 @@ where
             Err(error) if error.code() == StatusCode::NotFound => return Err(Errno::STALE),
             Err(error) => return Err(blob_errno(error)),
         };
-        Ok(self.insert_blob(directory, version, flags, Some(reader), None))
+        Ok(self.insert_blob(directory, version, (flags, opener), Some(reader), None))
     }
 
     async fn create_blob(
         &self,
         directory: BlobDirectory<M, S>,
         name: Name,
-        flags: u32,
+        (flags, opener): (u32, u32),
     ) -> Answer<Bytes> {
         let mut reader = None;
         if flags & O_EXCL != 0 {
@@ -495,7 +538,7 @@ where
             let number = directory.version_number(&name.1, &blob);
             let entry = self.blob_entry(&directory, name, blob).await?;
             let version = self.version(number)?;
-            let open = self.insert_blob(directory, version, flags, Some(reader), None);
+            let open = self.insert_blob(directory, version, (flags, opener), Some(reader), None);
             return Ok([entry, open].concat().into());
         }
         let writer = directory.begin(&name.1, PutMode::Replace).await;
@@ -505,7 +548,7 @@ where
         let inode = as_inode(&directory, &name.1, (0, writer.modified()), 1)?;
         // No other path leads to it before it is closed.
         let entry = self.entry_reply(number, &inode, false);
-        let open = self.insert_blob(directory, version, flags, None, Some(writer));
+        let open = self.insert_blob(directory, version, (flags, opener), None, Some(writer));
         Ok([entry, open].concat().into())
     }
 
@@ -560,14 +603,11 @@ where
             wire::GETATTR => self.show_blob(request.node).await,
             wire::SETATTR => self.set_blob_attributes(request, body).await,
             wire::OPEN => match body.u32() {
-                Ok(flags) => {
-                    self.open_blob(&self.user(request), request.node, flags)
-                        .await
-                }
+                Ok(flags) => self.open_blob(request, flags).await,
                 Err(error) => Err(error),
             },
             wire::READ | wire::WRITE | wire::FLUSH | wire::FSYNC | wire::RELEASE => {
-                self.use_blob(request.opcode, body).await
+                self.use_blob(request, body).await
             }
             wire::READLINK => Err(Errno::INVAL),
             _ => return None,
@@ -579,10 +619,10 @@ where
         Ok(self.attributes_reply(&inode))
     }
 
-    async fn use_blob(&self, opcode: u32, mut body: Body) -> Answer<Bytes> {
+    async fn use_blob(&self, request: &Request, mut body: Body) -> Answer<Bytes> {
         let handle = body.u64()?;
         let file = self.blob_file(handle)?;
-        match opcode {
+        match request.opcode {
             wire::READ => {
                 let offset = body.u64()?;
                 file.read(offset, body.u32()? as usize).await
@@ -590,8 +630,11 @@ where
             wire::WRITE => {
                 let offset = body.u64()?;
                 let len = body.u32()?;
-                body.skip(20)?;
-                file.write(offset, body.take(len as usize)?).await?;
+                let known = body.u32()? & wire::WRITE_LOCKOWNER != 0;
+                let number = body.u64()?;
+                let owner = known.then_some(number);
+                body.skip(8)?;
+                file.write(offset, body.take(len as usize)?, owner).await?;
                 let mut out = BytesMut::with_capacity(8);
                 out.put_u32_ne(len);
                 out.put_u32_ne(0);
@@ -601,7 +644,12 @@ where
                 self.take(handle);
                 self.release_blob(&file).await.map(|()| Bytes::new())
             }
-            // Runs at every close of a descriptor, which reports the error.
+            // Close waits for this and reports its error.
+            wire::FLUSH => {
+                body.skip(8)?;
+                let flushed = file.flush(body.u64()?, request.pid).await;
+                flushed.map(|()| Bytes::new())
+            }
             _ => {
                 let mut state = file.state.lock().await;
                 file.publish(&mut state).await.map(|()| Bytes::new())
@@ -653,9 +701,11 @@ where
                     version: version.clone(),
                     directory: directory.clone(),
                     append: false,
+                    opener: request.pid,
                     state: tokio::sync::Mutex::new(State {
                         reader: Some(Arc::new(reader)),
                         writer: None,
+                        owners: HashSet::new(),
                         removed: false,
                         failed: false,
                     }),
@@ -723,7 +773,8 @@ where
                 let flags = body.u32()?;
                 body.skip(12)?;
                 let name = (parent, body.name()?);
-                self.create_blob(directory, name, flags).await?
+                self.create_blob(directory, name, (flags, request.pid))
+                    .await?
             }
             wire::MKNOD => {
                 let kind = body.u32()? & S_IFMT;
