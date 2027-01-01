@@ -205,7 +205,7 @@ Acceptance:
 ## Phase 9 — kernel-bypass data path and comparative benchmarking
 
 Deliverables:
-- Opt-in Linux `io_uring` + `O_DIRECT` backend in `threefs-chunk` /
+- Feature-gated Linux `io_uring` + `O_DIRECT` backend in `threefs-chunk` /
   `threefs-storage`.
 - Opt-in FoundationDB `TransactionalKv` backend in `threefs-meta`.
 - Opt-in Linux RDMA (`ibverbs`) transport backend in `threefs-net`.

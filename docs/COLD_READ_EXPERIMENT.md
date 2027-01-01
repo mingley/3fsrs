@@ -206,7 +206,11 @@ when the caller has gone.
 ## In the storage service
 
 `crates/threefs-io` holds this path. The `io-uring` feature of `threefs-storage` and
-`threefs-cli` uses it for reads that miss the replica cache. It is off by default.
+`threefs-cli` uses it for reads that miss the replica cache. It is on by default in
+`threefs-cli`, the `threefs` binary, since 2027-01-01, on the strength of the networked
+results below. Separate hosts and fast NVMe drives are still unmeasured. To leave it
+out, build with `cargo build --release --locked -p threefs-cli --no-default-features`.
+The library crates keep it off by default.
 Where the kernel refuses io_uring, for images above 576 KiB and after any failure,
 reads take the blocking path as before.
 

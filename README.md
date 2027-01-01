@@ -53,7 +53,7 @@ Cargo crate names cannot start with a digit, so workspace packages use the
 | `threefs-proto` | Rust-native RPC framing, versioning, and service trait contracts |
 | `threefs-net` | Transport abstraction: deterministic simulator first, TCP second, certificates and encryption, opt-in Linux RDMA later |
 | `threefs-chunk` | Pure-Rust chunk engine (slots from 4 KiB to 64 MiB in one file, atomic metadata store, `Arc<Chunk>` isolation) |
-| `threefs-io` | Extent reads through Linux io_uring, optional and off by default |
+| `threefs-io` | Extent reads through Linux io_uring, on by default in the `threefs` binary |
 | `threefs-mgmtd` | Cluster manager replicated with Raft: node leases, heartbeats, monotonic `RoutingInfo`, chain tables, CR/EC mappings |
 | `threefs-storage` | Storage server: CRAQ chain replication, chunk locks, resync/verify workers, QoS fair queuing |
 | `threefs-meta` | Stateless POSIX metadata over transactional KV: inodes, dentries, layouts, sessions, lazy EOF |
