@@ -69,9 +69,30 @@ threads each), of chunks with 8 layers against chunks with none:
 
 Limits of 8, 16 and 31 layers gave the same write rate within noise. This is not
 a comparison with DeepSeek's client, and a network or a faster disk was not
-measured. Cold reads of patched chunks were not measured either. A range that
-lies in several extents takes several disk reads, and it uses the blocking pool
-instead of io_uring.
+measured.
+
+### Reads from disk
+
+`cold_reads` on three replicas in one process, 300 keys of 512 KiB, page cache
+dropped. The block checksums are in memory for parts, as they are after the first
+read of a chunk. Mean of two runs of 1,800 reads, per second. The two builds have
+the `io-uring` feature, which is off by default:
+
+| Read, concurrency | No layers | 8 layers, one piece at a time | 8 layers, all at once |
+|---|---:|---:|---:|
+| 512 KiB, 1 | 1,193 | 784 | 974 |
+| 512 KiB, 16 | 4,181 | 2,366 | 3,336 |
+| 512 KiB, 64 | 5,019 | 2,744 | 3,279 |
+| 64 KiB, 1 | | 3,491 | 6,083 |
+| 64 KiB, 16 | | 15,352 | 19,150 |
+| 64 KiB, 64 | | 18,239 | 25,829 |
+
+"No layers" is the mean over both builds. The first version read a range in
+several extents one piece after another in the blocking pool. Now the pieces go
+to io_uring together. Without that feature the pool still reads them in turn.
+There, whole chunks with 8 layers reached 743, 2,763 and 2,934 per second,
+against 990, 2,989 and 3,336 without layers. Reads of 4 KiB did not differ
+by more than noise with io_uring.
 
 Reproduce the engine part, with a directory that does not exist:
 

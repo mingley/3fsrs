@@ -9,6 +9,8 @@ use std::sync::Arc;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+use std::task::Poll;
 use std::thread;
 
 use rustix::buffer::spare_capacity;
@@ -308,11 +310,16 @@ impl Chunk {
         {
             self.check_sums(sums).ok()?;
             let blocks = sums.blocks(&range);
-            let reader = self.file.direct()?;
-            let offset = self.contiguous(&blocks)?;
-            let data = reader.read(offset, blocks.len(), self.clone()).await.ok()?;
-            let intact = sums.check(blocks.start, &data);
-            intact.then(|| (blocks.start, data.to_vec()))
+            let data = if let Some(offset) = self.contiguous(&blocks) {
+                let reader = self.file.direct()?;
+                let data = reader.read(offset, blocks.len(), self.clone()).await.ok()?;
+                sums.check(blocks.start, &data).then(|| data.to_vec())?
+            } else {
+                let pieces = self.pieces(blocks.clone());
+                let data = self.gather(blocks.clone(), pieces).await?;
+                sums.check(blocks.start, &data).then_some(data)?
+            };
+            Some((blocks.start, data))
         }
         #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
         {
@@ -335,21 +342,48 @@ impl Chunk {
     /// verified.
     ///
     /// `None` means that the caller must use `read`, on a thread that may block.
-    /// That covers systems without io_uring, large values, bytes that lie in
-    /// several extents and every failure, so
+    /// That covers systems without io_uring, large values and every failure, so
     /// `read` stays the one place that decides what an error means.
     pub async fn read_direct(self: &Arc<Self>) -> Option<Vec<u8>> {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         {
             let len = self.meta.len as usize;
-            let reader = self.file.direct()?;
-            let offset = self.contiguous(&(0..len))?;
-            let data = reader.read(offset, len, self.clone()).await.ok()?;
+            if let Some(offset) = self.contiguous(&(0..len)) {
+                let reader = self.file.direct()?;
+                let data = reader.read(offset, len, self.clone()).await.ok()?;
+                self.verify(&data).ok()?;
+                return Some(data.to_vec());
+            }
+            let base = (self.base.offset, 0..self.meta.base_len as usize);
+            let parts = [base].into_iter().chain(self.changes()).collect();
+            let data = self.gather(0..len, parts).await?;
             self.verify(&data).ok()?;
-            Some(data.to_vec())
+            Some(data)
         }
         #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
         None
+    }
+
+    /// Read parts of the chunk at the same time, without checking them. Later
+    /// parts win where they overlap.
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    async fn gather(
+        self: &Arc<Self>,
+        range: Range<usize>,
+        parts: Vec<(u64, Range<usize>)>,
+    ) -> Option<Vec<u8>> {
+        let reader = self.file.direct()?;
+        // Each copies its bytes out at once and gives the buffer back. Keeping
+        // one while waiting for the next could block all readers for good.
+        let reads = parts.iter().map(|(at, part)| async move {
+            let data = reader.read(*at, part.len(), self.clone()).await.ok()?;
+            Some(data.to_vec())
+        });
+        let mut out = vec![0; range.len()];
+        for ((_, part), data) in parts.iter().zip(join(reads).await) {
+            out[part.start - range.start..part.end - range.start].copy_from_slice(&data?);
+        }
+        Some(out)
     }
 
     fn verify(&self, data: &[u8]) -> Result<()> {
@@ -359,6 +393,28 @@ impl Chunk {
             Err(corrupt("chunk CRC32C mismatch"))
         }
     }
+}
+
+/// Drive all futures together until each has its result.
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+async fn join<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut ready = true;
+        for (future, output) in futures.iter_mut().filter(|f| f.1.is_none()) {
+            match future.as_mut().poll(cx) {
+                Poll::Ready(result) => *output = Some(result),
+                Poll::Pending => ready = false,
+            }
+        }
+        if ready {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    futures.into_iter().filter_map(|f| f.1).collect()
 }
 
 #[cfg(test)]

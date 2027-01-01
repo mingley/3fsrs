@@ -270,6 +270,25 @@ The other rows did not change beyond their noise. All data was in the page cache
 of the servers. Reads from the disk itself were not measured. A small write replaces the
 whole chunk on every replica.
 
+**Use one directory per writer where you can.** Linux admits one create or
+removal at a time to a directory of a mount, whatever file system serves it. The
+others wait, here for two or three requests and a commit on all metadata servers.
+16 processes creating and removing empty files, mean of three runs on one 4 vCPU
+machine:
+
+| 16 processes | One directory for all | A directory each |
+| --- | ---: | ---: |
+| Create and close | 1,113/s | 5,820/s |
+| Remove | 1,825/s | 10,538/s |
+
+Two ideas for the shared case were tried and not adopted. With the metadata logs
+in memory, creates were 1.5 times as fast. So answering before the log is on disk
+would gain less than that, at the price of losing confirmed files in a power
+failure. Keeping the attributes of a directory in the mount after its own
+changes, where the kernel asks for them again, gained 12% for creates and 11%
+for removals. With an artificial delay of 0.15 ms per request it gained 5% and
+17%. That was too little for a second cache.
+
 ## Trash
 
 A user with a directory `/trash/NAME` can throw files away and get them back for a

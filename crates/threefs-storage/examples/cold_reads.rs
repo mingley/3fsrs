@@ -1,5 +1,6 @@
 //! cargo run --release --locked -p threefs-storage --features io-uring \
-//!     --example cold_reads -- MODE BYTES KEYS CONCURRENCY ROUNDS
+//!     --example cold_reads -- MODE BYTES KEYS CONCURRENCY ROUNDS \
+//!     [CHANGES [RANGE]]
 //! Closed-loop reads that miss every replica's cache, on three disk-backed
 //! loopback replicas. Compare a build with the feature to one without it.
 //!
@@ -8,6 +9,11 @@
 //! * `repeat` starts cold, then reads random keys for ROUNDS seconds. With more
 //!   data than the 64 MiB replica cache, it shows whether the page cache is put
 //!   to use. The first line covers the first second, the other the last second.
+//!
+//! CHANGES overwrites of 4 KiB follow each value, which large values keep as
+//! patches. With RANGE, reads are of so many bytes at a random offset. An
+//! earlier read of each key has then left the checksums of its blocks in memory,
+//! but no data.
 //!
 //! Values are checked outside the latency samples. CPU is the whole process,
 //! client included, from `/proc/self/stat`. Needs root to drop the page cache.
@@ -24,7 +30,7 @@ use threefs_core::{
     ChannelId, ChannelSeqNum, ChunkId, ClientId, FeatureFlags, NodeId, Result, StatusCode,
     ThreeFsError,
 };
-use threefs_storage::{LocalChain, Mutation, RequestId};
+use threefs_storage::{LocalChain, Mutation, ReadRange, RequestId};
 
 const NODES: u32 = 3;
 const WRITERS: u32 = 64;
@@ -50,6 +56,19 @@ fn value(key: u32, bytes: usize) -> Bytes {
     value.into()
 }
 
+const CHANGE: usize = 4096;
+
+/// What overwrites a value, oldest first.
+fn changes(key: u32, bytes: usize, count: u32) -> Vec<(usize, Bytes)> {
+    let mut random = Random(!u64::from(key));
+    (0..count)
+        .map(|n| {
+            let at = random.next() as usize % (bytes - CHANGE);
+            (at, value(key ^ (n + 1) << 16, CHANGE))
+        })
+        .collect()
+}
+
 /// User and system time of this process, in ticks of 10 ms.
 fn cpu() -> Duration {
     let stat = fs::read_to_string("/proc/self/stat").expect("needs Linux");
@@ -69,6 +88,7 @@ struct Load {
     next: AtomicUsize,
     keys: u32,
     values: Arc<[Bytes]>,
+    range: Option<usize>,
     started: Instant,
     deadline: Duration,
 }
@@ -92,9 +112,21 @@ async fn lane(load: Arc<Load>, seed: u64) -> Result<Vec<(Duration, Duration)>> {
         let (key, node) = (pick / NODES, NodeId(1 + pick % NODES));
         let id = ChunkId::new(key.to_be_bytes());
         let started = Instant::now();
-        let got = load.local.chain().read(node, &id).await?;
+        let want = &load.values[key as usize];
+        let (got, want) = if let Some(len) = load.range {
+            let at = random.next() as usize % (want.len() - len + 1);
+            let range = ReadRange {
+                id,
+                offset: at as u32,
+                len: len as u32,
+            };
+            let mut got = load.local.chain().read_batch(node, &[range]).await?;
+            (got.remove(0), want.slice(at..at + len))
+        } else {
+            (load.local.chain().read(node, &id).await?, want.clone())
+        };
         samples.push((load.started.elapsed(), started.elapsed()));
-        if got.as_ref() != Some(&load.values[key as usize]) {
+        if got != Some(want) {
             return Err(ThreeFsError::new(
                 StatusCode::ChecksumMismatch,
                 format!("wrong bytes for key {key} on {node:?}"),
@@ -126,25 +158,30 @@ fn report(label: &str, mut latencies: Vec<Duration>, wall: Duration, cpu: Option
     println!("{label},{count},{rate:.0},{},{},{cpu}", us(50), us(99));
 }
 
-async fn fill(root: &Path, values: &Arc<[Bytes]>) -> Result<()> {
+async fn fill(root: &Path, bytes: usize, keys: u32, layers: u32) -> Result<()> {
     let local = Arc::new(LocalChain::open(root).await?);
     let writers: Vec<_> = (0..WRITERS)
         .map(|writer| {
-            let (local, values) = (Arc::clone(&local), Arc::clone(values));
+            let local = Arc::clone(&local);
             tokio::spawn(async move {
-                for key in (writer..values.len() as u32).step_by(WRITERS as usize) {
-                    let request = RequestId {
-                        client: ClientId(1),
-                        channel: ChannelId(writer as u16),
-                        sequence: ChannelSeqNum(u64::from(key) + 1),
-                    };
-                    let write = Mutation::Write {
-                        offset: 0,
-                        data: values[key as usize].clone(),
-                    };
-                    let id = ChunkId::new(key.to_be_bytes());
-                    let flags = FeatureFlags::DEFAULT;
-                    local.chain().update(&id, request, write, flags).await?;
+                let mut sequence = 0;
+                for key in (writer..keys).step_by(WRITERS as usize) {
+                    let whole = (0, value(key, bytes));
+                    for (at, data) in [whole].into_iter().chain(changes(key, bytes, layers)) {
+                        sequence += 1;
+                        let request = RequestId {
+                            client: ClientId(1),
+                            channel: ChannelId(writer as u16),
+                            sequence: ChannelSeqNum(sequence),
+                        };
+                        let write = Mutation::Write {
+                            offset: at as u32,
+                            data,
+                        };
+                        let id = ChunkId::new(key.to_be_bytes());
+                        let flags = FeatureFlags::DEFAULT;
+                        local.chain().update(&id, request, write, flags).await?;
+                    }
                 }
                 Result::Ok(())
             })
@@ -156,18 +193,47 @@ async fn fill(root: &Path, values: &Arc<[Bytes]>) -> Result<()> {
     Ok(())
 }
 
-async fn measure(
-    root: &Path,
-    mode: &str,
+struct Shape {
     bytes: usize,
     keys: u32,
     width: usize,
     rounds: u64,
-) -> Result<()> {
-    let values: Arc<[Bytes]> = (0..keys).map(|key| value(key, bytes)).collect();
-    fill(root, &values).await?;
+    layers: u32,
+    range: Option<usize>,
+}
+
+async fn measure(root: &Path, mode: &str, shape: Shape) -> Result<()> {
+    let Shape {
+        bytes,
+        keys,
+        width,
+        rounds,
+        layers,
+        range,
+    } = shape;
+    let values: Arc<[Bytes]> = (0..keys)
+        .map(|key| {
+            let mut value = Vec::from(value(key, bytes));
+            for (at, data) in changes(key, bytes, layers) {
+                value[at..at + CHANGE].copy_from_slice(&data);
+            }
+            value.into()
+        })
+        .collect();
+    fill(root, bytes, keys, layers).await?;
     let open = || async {
         let local = LocalChain::open(root).await?;
+        if let Some(len) = range {
+            for pick in 0..keys * NODES {
+                let range = ReadRange {
+                    id: ChunkId::new((pick / NODES).to_be_bytes()),
+                    offset: 0,
+                    len: len as u32,
+                };
+                let node = NodeId(1 + pick % NODES);
+                local.chain().read_batch(node, &[range]).await?;
+            }
+        }
         // Everything written is durable, so these pages are clean.
         fs::write("/proc/sys/vm/drop_caches", "3")?;
         Result::Ok(local)
@@ -179,10 +245,12 @@ async fn measure(
         next: AtomicUsize::new(0),
         keys,
         values: Arc::clone(&values),
+        range,
         started: Instant::now(),
         deadline,
     };
-    let label = format!("{mode},{bytes},{keys},{width}");
+    let part = range.unwrap_or(bytes);
+    let label = format!("{mode},{bytes},{keys},{width},{layers},{part}");
     if mode == "cold" {
         let (mut latencies, mut wall, mut used) = (Vec::new(), Duration::ZERO, Duration::ZERO);
         for _ in 0..rounds {
@@ -219,7 +287,7 @@ async fn main() -> Result<()> {
     let usage = || {
         ThreeFsError::new(
             StatusCode::InvalidArgument,
-            "usage: cold_reads cold|repeat BYTES KEYS CONCURRENCY ROUNDS",
+            "usage: cold_reads cold|repeat BYTES KEYS CONCURRENCY ROUNDS [CHANGES [RANGE]]",
         )
     };
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -228,12 +296,22 @@ async fn main() -> Result<()> {
     };
     let numbers: Vec<u32> = numbers
         .iter()
-        .map(|n| n.parse().ok().filter(|&n| n > 0))
+        .enumerate()
+        .map(|(i, n)| n.parse().ok().filter(|&n| n > 0 || i == 4))
         .collect::<Option<_>>()
         .ok_or_else(usage)?;
-    let [bytes, keys, width, rounds] = numbers[..] else {
+    let [bytes, keys, width, rounds, ref more @ ..] = numbers[..] else {
         return Err(usage());
     };
+    let (layers, range) = match *more {
+        [] => (0, None),
+        [layers] => (layers, None),
+        [layers, range] if range <= bytes => (layers, Some(range as usize)),
+        _ => return Err(usage()),
+    };
+    if layers > 0 && bytes as usize <= CHANGE {
+        return Err(usage());
+    }
     if !matches!(mode.as_str(), "cold" | "repeat") || keys > 4000 {
         return Err(usage());
     }
@@ -244,15 +322,15 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&parent)?;
     let root = parent.join(format!("cold-reads-{}", std::process::id()));
     fs::create_dir(&root)?;
-    let result = measure(
-        &root,
-        mode,
-        bytes as usize,
+    let shape = Shape {
+        bytes: bytes as usize,
         keys,
-        width as usize,
-        rounds.into(),
-    )
-    .await;
+        width: width as usize,
+        rounds: rounds.into(),
+        layers,
+        range,
+    };
+    let result = measure(&root, mode, shape).await;
     fs::remove_dir_all(&root)?;
     result
 }

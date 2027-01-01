@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use super::*;
@@ -365,4 +367,70 @@ fn damage_below_a_patch_stays_visible_and_can_be_repaired() {
     assert_eq!(chunk.read_blocks(&sums, 0..1).unwrap().1, data[..BLOCK]);
     let chunk = db.commit_from(&id(0), ChunkVer(2), &data).unwrap();
     assert_eq!((chunk.layers(), chunk.read().unwrap()), (0, data));
+}
+
+/// Pieces that io_uring reads together give the same bytes as one by one, and
+/// damage in any of them makes it decline.
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+#[test]
+fn direct_reads_of_patched_chunks_agree_with_the_others() {
+    let scratch = Scratch::new("direct");
+    let db = scratch.open();
+    let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut data: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+    let mut chunk = db.put(id(0), ChunkVer(1), &data).unwrap();
+    if !chunk.has_direct_reads() {
+        eprintln!("direct reads are not available here");
+        return;
+    }
+    for n in 0..MAX_LAYERS {
+        let new = vec![n as u8; 1 + rng.below(5000)];
+        // Some overlap, one extends the chunk.
+        let at = [
+            data.len() - 50,
+            40_000 + rng.below(6000),
+            9 + rng.below(90_000),
+        ][n.min(2)];
+        let changes = [(0, &new[..1]), (at as u32, &new[..])];
+        chunk = db
+            .put_patch(id(0), &patch(&chunk, &data, &changes))
+            .unwrap();
+        apply(&mut data, &changes);
+        assert_eq!(chunk.layers(), n + 1);
+        assert_eq!(runtime.block_on(chunk.read_direct()).unwrap(), data);
+        let sums = chunk.block_sums(&data).unwrap();
+        for _ in 0..50 {
+            let start = rng.below(data.len());
+            let range = start..start + rng.below(data.len() - start) + 1;
+            let read = chunk.read_blocks_direct(&sums, range.clone());
+            let direct = runtime.block_on(read).unwrap();
+            assert_eq!(direct, chunk.read_blocks(&sums, range).unwrap());
+        }
+    }
+    // More readers than buffers, each with many pieces.
+    runtime.block_on(async {
+        let reads = (0..600).map(|_| {
+            let chunk = chunk.clone();
+            tokio::spawn(async move { chunk.read_direct().await })
+        });
+        for read in reads.collect::<Vec<_>>() {
+            assert_eq!(read.await.unwrap().unwrap(), data);
+        }
+    });
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(scratch.0.join("extents.bin"))
+        .unwrap();
+    for (at, len) in chunk.meta().extents() {
+        let at = CONFIG.offset(at) + u64::from(len) - 1;
+        let mut old = [0];
+        file.read_exact_at(&mut old, at).unwrap();
+        file.write_all_at(&[!old[0]], at).unwrap();
+        // The last byte of a layer can be hidden by a later one.
+        let direct = runtime.block_on(chunk.read_direct());
+        assert_eq!(direct.is_some(), chunk.read().is_ok());
+        file.write_all_at(&old, at).unwrap();
+    }
 }
