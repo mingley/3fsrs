@@ -78,7 +78,14 @@ mod tests {
         // With nothing left for this engine, only its own space counts.
         let crowded = space(&engine, &dir, usize::MAX).unwrap();
         assert_eq!(crowded.capacity - crowded.free, 256 << 10);
-        assert!(crowded.free < 4096);
+        // Plus what the file system gave the file beyond its chunks, which can
+        // be a lot on macOS.
+        let file = dir.join("extents.bin").metadata().unwrap();
+        let spare = (file.blocks() * 512).saturating_sub(256 << 10);
+        assert_eq!(crowded.free, spare.min(alone.free));
+        if cfg!(target_os = "linux") {
+            assert!(crowded.free < 4096);
+        }
         drop(engine);
         std::fs::remove_dir_all(&dir).unwrap();
     }
