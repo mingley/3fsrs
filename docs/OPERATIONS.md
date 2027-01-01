@@ -25,8 +25,11 @@ One host can run a manager, a metadata server and a storage server.
 
 - **Losing one of three.** Three managers and three metadata servers survive the
   loss of one. With two metadata servers, writes wait as soon as one is gone.
-- **Memory.** A metadata server holds all metadata in memory, about 550 bytes for
-  a file. 64 GiB are enough for roughly 120 million files.
+- **Memory.** A metadata server keeps metadata in memory up to half of what the machine
+  has, and reads the rest from its disk, [more slowly](METADATA.md#more-metadata-than-memory).
+  A file with a short name takes up to 550 bytes in memory and about 200 on disk. If
+  other services share the machine, set a limit with `--memory MIB` in `OPTIONS` of
+  `meta.env`.
 - **Targets.** A target is a directory on one disk, and belongs to one chain. A
   chain keeps the same data on all its targets, each on another host. Several
   targets per disk let more hosts share the repair of a lost one. The targets of
@@ -428,8 +431,9 @@ the three on different power supplies, and back up the files themselves.
 ## Upgrade
 
 Neighbouring versions work together, in both directions, so the cluster stays up.
-See [Compatibility](COMPATIBILITY.md) for what you can rely on. Release notes say if
-a stored format changes, which you cannot undo by going back.
+See [Compatibility](COMPATIBILITY.md) for what you can rely on. There are no releases
+or release notes yet, so look in the commits for changes of stored formats. Such a
+change can keep you from going back.
 
 Upgrade one host at a time in this order. Before each step `threefs mgmtd check $M`
 must say `healthy`.
@@ -446,12 +450,15 @@ must say `healthy`.
 with the old program. But they start with the new one after a crash. Managers
 therefore go first everywhere.
 
-**Builds from before protocol numbers** cannot talk to later ones. For this one step,
-and if an error says that a version is not supported: unmount everywhere, stop
+**Builds from before f0d9351** cannot talk to later ones. They only report
+`TCP peer disconnected`. For this one step, and if an error says that a version is not
+supported: unmount everywhere, stop
 workers, metadata servers, storage servers and managers in this order, install, and
 start them in reverse.
 
-To go back, do the same steps with the old program.
+To go back, do the same steps with the old program. Take an export first, because an
+older manager may not be able to read what a newer one wrote. Going back was not tried
+here.
 
 ## Erasure coding
 
@@ -489,7 +496,9 @@ docker build -f deploy/container/Dockerfile -t threefs .
 
 The image contains `threefs` and `threefs-deploy`, no shell, and runs as user 65532.
 In production, run it with the host's network, the same arguments as in the units,
-the disks as volumes that this user owns, and a time to stop of 60 seconds.
+the disks as volumes that this user owns, and a time to stop of 60 seconds. Docker's
+default security profile refuses io_uring. Storage then reads through ordinary threads,
+which is slower for data that is not in memory.
 
 [`compose.yaml`](../deploy/container/compose.yaml) starts a trial cluster on one
 machine. It has no certificates, and all replicas are on one disk.
@@ -521,9 +530,10 @@ run cli fs read cluster:$M /greeting
 - Restoring metadata from a backup, and snapshots of files.
 - An upgrade between two released versions that was tried in practice. See
   [Compatibility](COMPATIBILITY.md#what-was-tried) for what was.
-- Starting a storage server while one of its disks is missing.
+- Starting a storage server while a disk hangs as it is opened. A missing or broken one
+  does not matter.
 - Rebalancing after growth, and removing chains that were in use.
-- Adding or removing a target without restarting its server.
+- Adding a target that `TARGETS` did not list, without restarting its server.
 - Changing the list of metadata servers without restarting them.
 - Packages for distributions. Nothing is published, so you build it yourself.
 
@@ -539,6 +549,8 @@ and writes over 0.5 seconds.
 | --- | --- |
 | Install with three hosts | Ready in 17 seconds |
 | Disk emptied while in use, then replaced | No slow write, no mismatch |
+| The steps under Replace a disk, with the build of f0d9351, without writes | Complete one second after the last step. |
+| Full stop and upgrade of three hosts from b8c7780 to f0d9351 | All data readable, all chains healthy |
 | Growth from three to six storage servers | New files used all chains |
 | Loss of a host with one process of each kind | One write took 10.8 seconds. Replaced as above |
 | Change of the metadata list | No slow write |

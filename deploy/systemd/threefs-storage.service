@@ -30,6 +30,8 @@ ReadWritePaths=/srv/threefs
 # It finishes current requests and hands its chains over.
 TimeoutStopSec=60
 LimitNOFILE=65536
+# Cold reads go through registered buffers, 20 MiB for each target.
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target
