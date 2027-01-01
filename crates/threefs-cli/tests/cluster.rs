@@ -750,15 +750,15 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
     site.client.import(export, BUDGET).await?;
     site.verify(&expected).await;
     let addr = site.managers[0].args[3].clone();
-    let mut check = cli(&["mgmtd", "check", &addr]);
-    if let Some(dir) = site.certificates.issue("admin", 2) {
-        check.env("THREEFS_CERTIFICATE_DIR", dir);
-    }
-    let deadline = Instant::now() + BUDGET;
-    while !check.status().unwrap().success() {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let certificate = site.certificates.issue("admin", 2);
+    let check = |args: &[&str]| {
+        let mut check = cli(&[&["mgmtd", "check", &addr], args].concat());
+        if let Some(dir) = &certificate {
+            check.env("THREEFS_CERTIFICATE_DIR", dir);
+        }
+        check.status().unwrap().code()
+    };
+    assert_eq!(check(&["60"]), Some(0));
     println!("{:?}: continued with new managers", start.elapsed());
     println!(
         "{:?}: verified {} writes and {} reads",
@@ -766,5 +766,9 @@ async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {
         progress.writes.load(Ordering::SeqCst),
         progress.reads.load(Ordering::SeqCst)
     );
+    // The managers do not miss a server at once, but the patient check does.
+    site.storage[0].kill();
+    assert_eq!(check(&[]), Some(0));
+    assert_eq!(check(&["20"]), Some(1));
     Ok(())
 }

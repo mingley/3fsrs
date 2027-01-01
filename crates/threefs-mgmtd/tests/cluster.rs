@@ -855,8 +855,17 @@ async fn a_large_import_survives_like_any_other_command() -> Result<()> {
     let mut cluster = Cluster::new().await?;
     let client = cluster.client();
     client.import(export.clone(), BUDGET).await?;
-    let again = client.import(export, BUDGET).await.unwrap_err();
-    assert_eq!(again.code(), StatusCode::InvalidArgument);
+    // On a busy machine the leader can change meanwhile, and then the client
+    // cannot tell whether its own attempt or the first import was in the way.
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let again = client.import(export.clone(), BUDGET).await.unwrap_err();
+        match again.code() {
+            StatusCode::InvalidArgument => break,
+            StatusCode::TimedOut | StatusCode::Unavailable if Instant::now() < deadline => {}
+            _ => return Err(again),
+        }
+    }
     // It survives like any other command.
     let leader = cluster.leader().await;
     cluster.running.remove(&leader);

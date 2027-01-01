@@ -224,8 +224,8 @@ journalctl -u threefs-storage -n 20
 With [Prometheus](#7-monitoring), alerts tell you most of this.
 
 `check` prints `healthy` and exits with 0 when all is well. It exits with 1 if a node,
-disk or chain does not work, and with 2 if it could not find out, so scripts can wait
-for it. Spare targets are listed but are no problem. It does not know about managers and metadata servers. A missing line in
+disk or chain does not work, and with 2 if it could not find out, so scripts can use
+it. Right after a restart, let it wait with `check $M 300`. Spare targets are listed but are no problem. It does not know about managers and metadata servers. A missing line in
 `meta show` is a server that does not take part. Storage servers log damaged
 chunks, which they restore from another replica by themselves.
 
@@ -384,7 +384,7 @@ hosts, but the number of its chains never shrinks.
 
 To only restart a host for maintenance, stop `threefs-storage` first. It hands
 over within a second or so, where a crash would stall writes for ten. Afterwards,
-wait until `check` says `healthy` before you go on to the next host.
+run `threefs mgmtd check $M 300` and go on to the next host when it succeeds.
 
 ## Back up and restore
 
@@ -468,14 +468,15 @@ See [Compatibility](COMPATIBILITY.md) for what you can rely on. There are no rel
 or release notes yet, so look in the commits for changes of stored formats. Such a
 change can keep you from going back.
 
-Upgrade one host at a time in this order. Before each step `threefs mgmtd check $M`
-must say `healthy`. Wait five seconds after a restart before you ask, because the
-managers need a moment to notice it, and until then the answer is still `healthy`.
+Upgrade one host at a time in this order. After each restart,
+`threefs mgmtd check $M 300` must succeed. The number lets it wait up to five
+minutes until all was well for 12 seconds, because managers need up to 10 seconds to
+notice that a server is gone. Without it, `check` can say `healthy` too early.
 
 1. Take an export, and keep the old program.
 2. **All managers**, the leader last:
    `sudo install threefs /usr/local/bin/ && sudo systemctl restart threefs-manager`.
-3. **Storage servers**: the same with `threefs-storage`, and wait for `check`. This
+3. **Storage servers**: the same with `threefs-storage`, and wait for `check $M 300`. This
    took under two seconds without writes, but up to a minute and a half or more while clients wrote.
    See [What is missing](#what-is-missing).
 4. **Metadata servers**: backups first, then the primary. Wait for `meta show` to

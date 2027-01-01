@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::auth::{security, server_security};
 use crate::metrics;
@@ -40,7 +40,7 @@ Usage: threefs mgmtd format DIR CLUSTER ID [ID=ADDR ...]
        threefs mgmtd remove MANAGERS ID
        threefs mgmtd show MANAGERS
        threefs mgmtd send MANAGERS < command.json
-       threefs mgmtd check MANAGERS
+       threefs mgmtd check MANAGERS [SECONDS]
        threefs mgmtd export MANAGERS > state.json
        threefs mgmtd import MANAGERS < state.json
        threefs mgmtd configs MANAGERS
@@ -71,6 +71,9 @@ for example {\"SetChain\":{\"id\":1,\"targets\":[1,2,3]}}.
 Check lists what needs attention: nodes that are offline, refused disks,
 chains that do not serve, and targets that no chain uses. It exits with 1 if a
 node, disk or chain does not work, and with 2 if it could not find out.
+Managers notice only after some seconds that a server is gone. With SECONDS,
+check therefore waits up to that long until all was well for 12 seconds and no
+server or manager changed. Use this after each restart.
 
 Export writes everything that the managers know. Keep a recent one elsewhere,
 at least after every change of chains or tables. If all managers are lost for
@@ -370,6 +373,47 @@ fn problems(routing: &RoutingInfo, out: &mut impl Write) -> Result<bool> {
     Ok(healthy)
 }
 
+/// A manager waits for 10 seconds before it takes a silent server offline, and a
+/// new leader starts to count anew.
+const SETTLED: Duration = Duration::from_secs(12);
+
+/// The routing table, and whether it was healthy and the same for long enough.
+/// Without a limit, any healthy table will do.
+async fn check(managers: &str, limit: Option<u32>) -> Result<(Arc<RoutingInfo>, bool)> {
+    let deadline = Instant::now() + Duration::from_secs(limit.unwrap_or(0).into());
+    let client = connect(managers).await?;
+    let mut since = None;
+    loop {
+        // Before the table, so that a later change of leader is noticed.
+        let asked = Instant::now();
+        let state = async {
+            let term = client.managers(BUDGET).await?.term;
+            let routing = client.routing(RoutingInfoVersion(0), BUDGET).await?;
+            Ok::<_, ThreeFsError>((term, routing.unwrap_or_default()))
+        };
+        let state = state.await;
+        let over = Instant::now() >= deadline;
+        match state {
+            Ok((_, routing)) if limit.is_none() => return Ok((routing, true)),
+            Ok((term, routing)) => {
+                let now = (term, routing.version);
+                let start = match since {
+                    Some((known, start)) if known == now => start,
+                    _ => asked,
+                };
+                let settled = start.elapsed() >= SETTLED;
+                if over || (settled && problems(&routing, &mut io::sink())?) {
+                    return Ok((routing, settled));
+                }
+                since = Some((now, start));
+            }
+            Err(error) if over => return Err(error),
+            Err(_) => since = None,
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn configs(managers: &str, stdout: &mut impl Write) -> Result<()> {
     let client = connect(managers).await?;
     let request = ListConfigs {
@@ -549,12 +593,14 @@ pub(super) fn run(args: &[String], stdout: &mut impl Write) -> Result<bool> {
             })?;
             writeln!(stdout, "version={}", version.get())?;
         }
-        ("check", [managers]) => {
-            let routing = client_runtime()?.block_on(async {
-                let client = connect(managers).await?;
-                client.routing(RoutingInfoVersion(0), BUDGET).await
-            })?;
-            healthy = problems(&routing.unwrap_or_default(), stdout)?;
+        ("check", [managers, limit @ ..]) if limit.len() <= 1 => {
+            let limit = limit.first().map(|v| number(v, "SECONDS")).transpose()?;
+            let routing = client_runtime()?.block_on(check(managers, limit))?;
+            healthy = problems(&routing.0, stdout)?;
+            if healthy && !routing.1 {
+                writeln!(stdout, "but not for long enough yet")?;
+                healthy = false;
+            }
         }
         ("export", [managers]) => {
             let state = client_runtime()?
