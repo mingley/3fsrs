@@ -242,10 +242,10 @@ tokio::task_local! {
     static END: Instant;
 }
 
-/// Run an operation with a common end for all its steps.
-async fn bounded<T>(limit: Duration, operation: impl Future<Output = T>) -> T {
-    END.scope(Instant::now() + time_left(limit), operation)
-        .await
+/// Run an operation with a common end for all its steps. The steps are deeply
+/// nested, and on the heap they stay out of the futures of all callers.
+fn bounded<T>(limit: Duration, operation: impl Future<Output = T>) -> impl Future<Output = T> {
+    END.scope(Instant::now() + time_left(limit), Box::pin(operation))
 }
 
 /// How long a step may repeat, at most `limit`.

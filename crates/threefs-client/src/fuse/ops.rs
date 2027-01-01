@@ -1,6 +1,7 @@
 //! Kernel requests as calls of the file client.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -138,6 +139,13 @@ pub struct Filesystem<M: MetaService + Send, S: FileStore> {
     maps_direct: bool,
 }
 
+/// Keep a future on the heap. It is built in this frame, not in that of the
+/// caller, which without optimization has room for every future it awaits. All
+/// of them together would not fit on the stack of a worker.
+fn heap<F: Future>(build: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(build())
+}
+
 impl<M, S> Filesystem<M, S>
 where
     M: MetaService + Send + Sync + 'static,
@@ -177,7 +185,7 @@ where
         let node = inode_id(request.node);
         let mut body = request.body.clone();
         if is_blob(request.node) {
-            if let Some(answer) = self.serve_blob(&request, body.clone()).await {
+            if let Some(answer) = heap(|| self.serve_blob(&request, body.clone())).await {
                 return answer;
             }
         } else if matches!(
@@ -192,17 +200,16 @@ where
                 | wire::RMDIR
                 | wire::RENAME
                 | wire::RENAME2
-        ) && let Some(answer) = self.serve_names(&request, body.clone()).await?
+        ) && let Some(answer) = heap(|| self.serve_names(&request, body.clone())).await?
         {
             return Ok(answer);
         }
         match request.opcode {
             wire::LOOKUP => {
                 let name = body.name()?;
-                let found = self
-                    .fs
-                    .stat(&self.user(&request), PathAt::new(node, name), false)
-                    .await;
+                let user = self.user(&request);
+                let path = PathAt::new(node, name);
+                let found = heap(|| self.fs.stat(&user, path, false)).await;
                 match found {
                     Ok(inode) => self.entry(inode).await,
                     Err(error)
@@ -215,7 +222,7 @@ where
                 }
             }
             wire::GETATTR => Ok(self.attributes_reply(&self.attributes(node).await?)),
-            wire::SETATTR => self.set_attributes(&request, node, body).await,
+            wire::SETATTR => heap(|| self.set_attributes(&request, node, body)).await,
             wire::READLINK => match self.attributes(node).await?.data {
                 InodeData::Symlink(target) => Ok(target),
                 _ => Err(Errno::INVAL),
@@ -224,16 +231,16 @@ where
                 let path = PathAt::new(node, body.name()?);
                 let target = body.name()?;
                 let user = self.user(&request);
-                let made = self.fs.make_symlink(&user, path, target).await;
+                let made = heap(|| self.fs.make_symlink(&user, path, target)).await;
                 self.entry(made.map_err(errno)?).await
             }
-            wire::MKNOD => self.make_node(&request, node, body).await,
+            wire::MKNOD => heap(|| self.make_node(&request, node, body)).await,
             wire::MKDIR => {
                 let mode = body.u32()? & PERMISSION_BITS;
                 body.skip(4)?;
                 let path = PathAt::new(node, body.name()?);
                 let user = self.user(&request);
-                let made = self.fs.make_directory(&user, path, mode, false, None).await;
+                let made = heap(|| self.fs.make_directory(&user, path, mode, false, None)).await;
                 self.entry(made.map_err(errno)?).await
             }
             wire::UNLINK | wire::RMDIR => {
@@ -243,7 +250,8 @@ where
                     RemoveKind::File
                 };
                 let path = PathAt::new(node, body.name()?);
-                let removed = self.fs.remove(&self.user(&request), path, kind).await;
+                let user = self.user(&request);
+                let removed = heap(|| self.fs.remove(&user, path, kind)).await;
                 removed.map_err(errno).map(|()| Bytes::new())
             }
             wire::RENAME | wire::RENAME2 => {
@@ -262,23 +270,22 @@ where
                 let from = PathAt::new(node, body.name()?);
                 let to = PathAt::new(target, body.name()?);
                 let user = self.user(&request);
-                let moved = self.fs.rename(&user, from, to, kind).await;
+                let moved = heap(|| self.fs.rename(&user, from, to, kind)).await;
                 moved.map_err(errno).map(|_| Bytes::new())
             }
             wire::LINK => {
                 let existing = PathAt::inode(inode_id(body.u64()?));
                 let path = PathAt::new(node, body.name()?);
                 let user = self.user(&request);
-                let linked = self.fs.make_link(&user, existing, false, path).await;
+                let linked = heap(|| self.fs.make_link(&user, existing, false, path)).await;
                 self.entry(linked.map_err(errno)?).await
             }
             wire::OPEN => {
                 let flags = body.u32()?;
                 let mut options = OpenOptions::new(access(flags)?);
                 options.truncate = flags & O_TRUNC != 0 && options.access.writes();
-                let (_, handle) = self
-                    .open(&self.user(&request), PathAt::inode(node), options)
-                    .await?;
+                let user = self.user(&request);
+                let (_, handle) = heap(|| self.open(&user, PathAt::inode(node), options)).await?;
                 Ok(self.open_reply(handle, self.direct(flags)))
             }
             wire::CREATE => {
@@ -289,7 +296,8 @@ where
                 options.exclusive = flags & O_EXCL != 0;
                 options.truncate = flags & O_TRUNC != 0 && options.access.writes();
                 let path = PathAt::new(node, body.name()?);
-                let (inode, handle) = self.open(&self.user(&request), path, options).await?;
+                let user = self.user(&request);
+                let (inode, handle) = heap(|| self.open(&user, path, options)).await?;
                 let mut out = BytesMut::from(&self.entry(inode).await?[..]);
                 out.extend_from_slice(&self.open_reply(handle, self.direct(flags)));
                 Ok(out.freeze())
@@ -308,30 +316,30 @@ where
                 let len = body.u32()?;
                 body.skip(20)?;
                 let data = body.take(len as usize)?;
-                file.write_at(offset, data).await.map_err(errno)?;
+                heap(|| file.write_at(offset, data)).await.map_err(errno)?;
                 let mut out = BytesMut::with_capacity(8);
                 out.put_u32_ne(len);
                 out.put_u32_ne(0);
                 Ok(out.freeze())
             }
-            wire::STATFS => self.stat_filesystem(&request).await,
+            wire::STATFS => heap(|| self.stat_filesystem(&request)).await,
             // Runs at every close of a descriptor, which reports the error.
             wire::FLUSH | wire::FSYNC => {
                 let file = self.file(body.u64()?)?;
-                file.sync().await.map_err(errno)?;
+                heap(|| file.sync()).await.map_err(errno)?;
                 Ok(Bytes::new())
             }
             wire::RELEASE => {
                 let Some(Handle::File(file)) = self.take(body.u64()?) else {
                     return Err(Errno::BADF);
                 };
-                self.release(&file).await?;
+                heap(|| self.release(&file)).await?;
                 Ok(Bytes::new())
             }
-            wire::OPENDIR => self.open_directory(&request, node).await,
+            wire::OPENDIR => heap(|| self.open_directory(&request, node)).await,
             wire::READDIR | wire::READDIRPLUS => {
-                self.read_directory(body, request.opcode == wire::READDIRPLUS)
-                    .await
+                let plus = request.opcode == wire::READDIRPLUS;
+                heap(|| self.read_directory(body, plus)).await
             }
             wire::RELEASEDIR => {
                 self.take(body.u64()?);
@@ -340,15 +348,15 @@ where
             // Every change of a directory is durable once it is acknowledged.
             wire::FSYNCDIR => Ok(Bytes::new()),
             wire::DESTROY => {
-                self.close_all().await;
+                heap(|| self.close_all()).await;
                 Ok(Bytes::new())
             }
-            wire::IOCTL => self.ioctl(&request, body).await,
-            wire::FALLOCATE => self.allocate(node, body).await,
-            wire::SETXATTR => self.set_attribute(&request, body).await,
-            wire::GETXATTR => self.get_attribute(request.node, body).await,
-            wire::LISTXATTR => self.list_attributes(request.node, body).await,
-            wire::REMOVEXATTR => self.remove_attribute(&request, body).await,
+            wire::IOCTL => heap(|| self.ioctl(&request, body)).await,
+            wire::FALLOCATE => heap(|| self.allocate(node, body)).await,
+            wire::SETXATTR => heap(|| self.set_attribute(&request, body)).await,
+            wire::GETXATTR => heap(|| self.get_attribute(request.node, body)).await,
+            wire::LISTXATTR => heap(|| self.list_attributes(request.node, body)).await,
+            wire::REMOVEXATTR => heap(|| self.remove_attribute(&request, body)).await,
             // The kernel then falls back to a generic way, if there is one.
             _ => Err(Errno::NOSYS),
         }
