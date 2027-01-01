@@ -2,7 +2,8 @@
 //! servers, all started from the command line. Each storage server is killed
 //! in turn, and once the leading manager with it, while clients keep writing.
 //! In the end every replica must hold every acknowledged write. Another test
-//! takes targets out and back in while all processes keep running.
+//! takes targets out and back in while all processes keep running, and one
+//! starts a server that has lost one of its disks.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,8 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use threefs_core::{ChainId, ChainVersion, ChunkId, NodeId, Result, StatusCode, ThreeFsError};
-use threefs_mgmtd::ManagerClient;
+use bytes::Bytes;
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, NodeId, Result, StatusCode, TargetId, ThreeFsError,
+};
+use threefs_mgmtd::{Fault, ManagerClient};
 use threefs_net::{Protection, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{ChainEpoch, ChunkRange, ReadChunks, RpcRequest, WriteChunk};
 use threefs_storage::{
@@ -60,6 +64,8 @@ impl Certificates {
 struct Process {
     certificate: Option<PathBuf>,
     args: Vec<String>,
+    /// Receives standard error, if set.
+    log: Option<PathBuf>,
     child: Option<Child>,
 }
 
@@ -69,6 +75,7 @@ impl Process {
         let mut process = Self {
             certificate,
             args,
+            log: None,
             child: None,
         };
         process.restart();
@@ -83,6 +90,9 @@ impl Process {
             let mut command = cli(&args);
             if let Some(dir) = &self.certificate {
                 command.env("THREEFS_CERTIFICATE_DIR", dir);
+            }
+            if let Some(log) = &self.log {
+                command.stderr(fs::File::create(log).unwrap());
             }
             let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
             let mut line = String::new();
@@ -325,6 +335,12 @@ fn read(chunk: &ChunkId, version: ChainVersion) -> ReadChunks {
     }
 }
 
+fn value(counter: u64) -> Bytes {
+    let mut data = vec![counter.to_be_bytes()[7]; VALUE];
+    data[..8].copy_from_slice(&counter.to_be_bytes());
+    data.into()
+}
+
 fn parse(value: &[u8]) -> u64 {
     assert!(
         value[8..].iter().all(|&byte| byte == value[7]),
@@ -368,15 +384,13 @@ async fn write(client: Client, progress: Arc<Progress>, writer: u8) -> Result<()
     let lane = client.lane()?;
     for counter in 1.. {
         let chunk = ChunkId::new([writer, (counter % u64::from(KEYS)) as u8]);
-        let mut data = vec![counter.to_be_bytes()[7]; VALUE];
-        data[..8].copy_from_slice(&counter.to_be_bytes());
         let request = WriteChunk {
             at: at(ChainVersion(0)),
             chunk: chunk.clone(),
             tag: lane.tag(),
             flags: 0,
             offset: 0,
-            data: data.into(),
+            data: value(counter),
         };
         client.call(request, BUDGET).await?;
         progress.acknowledged.lock().unwrap().insert(chunk, counter);
@@ -533,6 +547,121 @@ async fn targets_leave_and_return_while_their_servers_run() -> Result<()> {
             assert_eq!(value?.as_deref(), Some(&expected[..]), "{}", member.node);
         }
     }
+    Ok(())
+}
+
+/// A machine comes back without one of its disks, and the file system that
+/// should be mounted there is an empty directory. Later the disk appears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_starts_without_one_of_its_disks() -> Result<()> {
+    const ALONE: ChainId = ChainId(2);
+    let mut site = Site::new(false)?;
+    let disk = site._root.0.join("target2");
+    let (second, kept) = (disk.with_file_name("target12"), disk.with_file_name("kept"));
+    let log = disk.with_file_name("log");
+    let text = || fs::read_to_string(&log).unwrap();
+    format(&["storage", "format", second.to_str().unwrap(), "77", "12"]);
+    site.storage[1].terminate();
+    site.storage[1].log = Some(log.clone());
+    site.storage[1]
+        .args
+        .insert(6, format!("12={}", second.display()));
+    site.storage[1].restart();
+    for command in [
+        r#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#,
+        r#"{"SetChain":{"id":2,"targets":[12]}}"#,
+    ] {
+        let command = serde_json::from_str(command).unwrap();
+        site.client.apply(&command, BUDGET).await?;
+    }
+    let client = StorageClient::new(Arc::clone(&site.routes), ClientConfig::default())?;
+    let lane = client.lane()?;
+    let put = async |chain, n: u64| {
+        let request = WriteChunk {
+            at: ChainEpoch {
+                chain,
+                version: ChainVersion(0),
+            },
+            chunk: ChunkId::new(b"key"),
+            tag: lane.tag(),
+            flags: 0,
+            offset: 0,
+            data: value(n),
+        };
+        client.call(request, BUDGET).await.map(drop)
+    };
+    for chain in [CHAIN, ALONE] {
+        put(chain, 1).await?;
+    }
+    site.serving(&[1, 2, 3]).await;
+
+    site.storage[1].kill();
+    fs::rename(&disk, &kept)?;
+    fs::create_dir(&disk)?;
+    site.storage[1].restart();
+    site.serving(&[1, 3]).await;
+    for chain in [CHAIN, ALONE] {
+        put(chain, 2).await?;
+    }
+    let fault = async || {
+        let routing = site.client.routing(Default::default(), BUDGET).await?;
+        Ok::<_, ThreeFsError>(routing.unwrap().targets[&TargetId(2)].fault)
+    };
+    assert_eq!(fault().await?, Some(Fault::Missing));
+    let lines = || {
+        let lines = text();
+        let about = |line: &&str| {
+            line.starts_with("target 2: does not serve")
+                && line.contains("has no formatted disk")
+                && line.contains("waits for an operator")
+        };
+        lines
+            .lines()
+            .filter(about)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    eventually(async || match lines().len() {
+        0 => Err(not_yet(text())),
+        _ => Ok(()),
+    })
+    .await;
+    let found = lines();
+    assert_eq!(found.len(), 1, "{}", text());
+    assert!(found[0].contains(disk.to_str().unwrap()), "{found:?}");
+
+    // Too early. It says so again and leaves the directory alone.
+    site.storage[1].signal("-USR1");
+    eventually(async || match lines().len() {
+        2 => Ok(()),
+        _ => Err(not_yet(text())),
+    })
+    .await;
+    assert_eq!(fs::read_dir(&disk)?.count(), 0);
+    put(ALONE, 3).await?;
+
+    fs::remove_dir(&disk)?;
+    fs::rename(&kept, &disk)?;
+    site.storage[1].signal("-USR1");
+    site.serving(&[1, 2, 3]).await;
+    assert_eq!(fault().await?, None);
+    site.verify(&BTreeMap::from([(ChunkId::new(b"key"), 2)]))
+        .await;
+
+    // Without any disk, or with somebody else's, it does not start.
+    site.storage[1].terminate();
+    fs::rename(&disk, &kept)?;
+    let refused = |site: &Site, reason: &str| {
+        let args: Vec<_> = site.storage[1].args.iter().map(String::as_str).collect();
+        let output = cli(&args).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success() && text.contains(reason), "{text}");
+    };
+    fs::rename(&second, &disk)?;
+    refused(&site, "found the disk of");
+    fs::rename(&disk, disk.with_file_name("other"))?;
+    refused(&site, "no target can be opened");
+    assert!(!disk.exists() && !second.exists());
     Ok(())
 }
 

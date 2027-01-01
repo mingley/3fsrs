@@ -147,7 +147,12 @@ fn is_valid(layout: EngineConfig) -> bool {
 fn load(path: &Path, id: TargetId) -> Result<Record> {
     let len = match regular(path)? {
         Some(len) => len,
-        None => return Err(refuse(format!("{id} has no formatted disk"))),
+        None => {
+            let dir = path.parent().unwrap_or(path).display();
+            return Err(refuse(format!(
+                "{id} has no formatted disk at {dir}, or it is not mounted"
+            )));
+        }
     };
     let mut bytes = Vec::new();
     File::open(path)?
@@ -172,6 +177,39 @@ fn load(path: &Path, id: TargetId) -> Result<Record> {
         bytes = data;
     }
     Record::decode(bytes[..].try_into().map_err(|_| corrupt())?)
+}
+
+impl Record {
+    fn claim(&self) -> Claim {
+        Claim {
+            target: self.target,
+            disk: self.disk,
+            adopted: (self.contents != Contents::Blank).then_some((self.chain, self.version)),
+            complete: self.contents == Contents::Complete,
+        }
+    }
+
+    /// Anything else means that someone mixed up the disks.
+    fn expect(&self, cluster: u64, id: TargetId) -> Result<()> {
+        if self.cluster == cluster && self.target == id {
+            return Ok(());
+        }
+        Err(refuse(format!(
+            "found the disk of {} instead of {id}, or of another cluster",
+            self.target
+        )))
+    }
+}
+
+/// What the disk in this directory says about itself. Only reads. The outer
+/// error means that it is a disk, but another one.
+pub(crate) fn identify(dir: &Path, cluster: u64, id: TargetId) -> Result<Result<Claim>> {
+    let record = match load(&dir.join(FILE), id) {
+        Ok(record) => record,
+        Err(error) => return Ok(Err(error)),
+    };
+    record.expect(cluster, id)?;
+    Ok(Ok(record.claim()))
 }
 
 /// Prepare an empty directory as a new disk for `target`. A server refuses a
@@ -273,12 +311,7 @@ impl Target {
     ) -> Result<Self> {
         let path = dir.join(FILE);
         let record = load(&path, id)?;
-        if record.cluster != cluster || record.target != id {
-            return Err(refuse(format!(
-                "found the disk of {} instead of {id}, or of another cluster",
-                record.target
-            )));
-        }
+        record.expect(cluster, id)?;
         let blank = record.contents == Contents::Blank;
         if !blank && !matches!(regular(&dir.join("metadata.wal"))?, Some(1..)) {
             return Err(refuse(format!("{id} lost its chunk metadata")));
@@ -411,13 +444,7 @@ impl Target {
     }
 
     pub fn claim(&self) -> Claim {
-        let record = self.identity.record.lock().unwrap();
-        Claim {
-            target: self.id,
-            disk: record.disk,
-            adopted: (record.contents != Contents::Blank).then_some((record.chain, record.version)),
-            complete: record.contents == Contents::Complete,
-        }
+        self.identity.record.lock().unwrap().claim()
     }
 
     /// Record a chain version before taking part in it. Returns whether the

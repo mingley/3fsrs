@@ -12,16 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cluster::{CHAIN, CLUSTER, LAYOUT, config, copy_dir, read, scratch};
-use threefs_core::{ChainVersion, ChunkId, NodeId, Result, StatusCode, TargetId, ThreeFsError};
+use threefs_core::{
+    ChainId, ChainVersion, ChunkId, NodeId, Result, StatusCode, TargetId, ThreeFsError,
+};
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member, Timing};
 use threefs_mgmtd::{
-    Command, ManagerClient, ManagerServer, Replica, ReplicaConfig, ServerOptions, SteadyClock,
-    initial_snapshot,
+    Command, Fault, ManagerClient, ManagerServer, Replica, ReplicaConfig, ServerOptions,
+    SteadyClock, initial_snapshot,
 };
 use threefs_proto::services::{ChainEpoch, WriteChunk};
 use threefs_storage::{
     ChainRoute, ClientConfig, ManagedMembership, RouteSource, StorageClient, StorageServer,
-    format_target,
+    TargetPath, format_target,
 };
 use tokio::time::{Instant, sleep};
 
@@ -44,6 +46,8 @@ fn not_yet(reason: impl Into<String>) -> ThreeFsError {
 
 struct Site {
     root: PathBuf,
+    /// Distinguishes the ports of tests in the same process.
+    number: u16,
     client: Arc<ManagerClient>,
     routes: Arc<ManagedMembership>,
     storage: StorageClient<ManagedMembership>,
@@ -58,14 +62,14 @@ impl Drop for Site {
 }
 
 impl Site {
-    async fn new(name: &str, nodes: u32) -> Result<Self> {
+    async fn new(name: &str, number: u16, nodes: u32) -> Result<Self> {
         let root = scratch(name);
         let dir = root.join("manager");
         let identity = Identity {
             cluster: CLUSTER,
             node: NodeId(1),
         };
-        let listen = SocketAddr::from(([127, 0, 0, 1], node_port(0)));
+        let listen = SocketAddr::from(([127, 0, 0, 1], node_port(number, 0)));
         let member = Member {
             addr: listen.to_string(),
             voter: true,
@@ -90,6 +94,7 @@ impl Site {
         let routes = Arc::new(ManagedMembership::new(Arc::clone(&client)));
         let mut site = Self {
             root,
+            number,
             storage: StorageClient::new(Arc::clone(&routes), ClientConfig::default())?,
             routes,
             client,
@@ -115,8 +120,15 @@ impl Site {
     async fn try_start(&self, node: u32) -> Result<StorageServer<ManagedMembership>> {
         let mut config = config(&self.root, node, true);
         // Another address would have to wait for the old lease.
-        config.client.set_port(node_port(node));
-        config.peer.set_port(node_port(node) + 1);
+        config.client.set_port(node_port(self.number, node));
+        config.peer.set_port(node_port(self.number, node) + 1);
+        let second = self.path(node + 10);
+        if second.exists() {
+            config.targets.push(TargetPath {
+                id: TargetId(u64::from(node) + 10),
+                path: second,
+            });
+        }
         config.advertise = Some((config.client, config.peer));
         let membership = Arc::new(ManagedMembership::new(Arc::clone(&self.client)));
         StorageServer::start(config, membership, Arc::new(SteadyClock::default())).await
@@ -182,13 +194,13 @@ fn at(route: &ChainRoute) -> ChainEpoch {
 }
 
 /// Below the usual ephemeral range, and different for parallel processes.
-fn node_port(node: u32) -> u16 {
-    10_000 + (std::process::id() % 2000) as u16 * 10 + node as u16 * 2
+fn node_port(site: u16, node: u32) -> u16 {
+    10_000 + (std::process::id() % 1000) as u16 * 20 + site * 10 + node as u16 * 2
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn servers_follow_the_managers_through_failover_and_return() -> Result<()> {
-    let mut site = Site::new("managed", 3).await?;
+    let mut site = Site::new("managed", 0, 3).await?;
     site.write("one").await?;
     site.check(&[1, 2, 3], "one").await;
 
@@ -250,5 +262,153 @@ async fn servers_follow_the_managers_through_failover_and_return() -> Result<()>
     for server in std::mem::take(&mut site.servers).into_values() {
         server.shutdown().await?;
     }
+    Ok(())
+}
+
+/// Each server has a target in two chains. One of them loses a disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_starts_without_a_disk_and_gets_it_back() -> Result<()> {
+    const SECOND: ChainId = ChainId(2);
+    const LOST: TargetId = TargetId(12);
+    let mut site = Site::new("missing", 1, 3).await?;
+    for node in 1..=3 {
+        let target = TargetId(u64::from(node) + 10);
+        format_target(&site.path(node + 10), CLUSTER, target, LAYOUT)?;
+        site.servers.remove(&node).unwrap().shutdown().await?;
+        site.start(node).await;
+    }
+    let create = Command::SetChain {
+        id: SECOND,
+        targets: [11, 12, 13].map(TargetId).to_vec(),
+    };
+    site.client.apply(&create, BUDGET).await?;
+    let serving = async |site: &Site, first, second| {
+        eventually(async || {
+            let snapshot = site.routes.snapshot().await?;
+            let count = |chain| snapshot.chains[&chain].serving().count();
+            match (count(CHAIN), count(SECOND)) {
+                found if found == (first, second) => Ok(()),
+                found => Err(not_yet(format!("{found:?} serve"))),
+            }
+        })
+        .await;
+    };
+    let fault = async |site: &Site| {
+        let routing = site.client.routing(Default::default(), BUDGET).await?;
+        Ok::<_, ThreeFsError>(routing.unwrap().targets[&LOST].fault)
+    };
+    serving(&site, 3, 3).await;
+    site.write("one").await?;
+    let (disk, kept, old) = (site.path(12), site.root.join("kept"), site.root.join("old"));
+    let server = site.servers.remove(&2).unwrap();
+    eventually(async || {
+        let ready = server.status().iter().all(|target| target.reads);
+        ready.then_some(()).ok_or_else(|| not_yet("still joining"))
+    })
+    .await;
+    server.shutdown().await?;
+    serving(&site, 2, 2).await;
+    copy_dir(&disk, &old);
+    // It catches up under a later chain version than the copy has.
+    site.start(2).await;
+    serving(&site, 3, 3).await;
+
+    // A crash, and a start before the managers have noticed it.
+    drop(site.servers.remove(&2));
+    eventually(async || {
+        let extents = fs::File::open(disk.join("extents.bin"))?;
+        let free = extents.try_lock().is_ok();
+        free.then_some(()).ok_or_else(|| not_yet("still open"))
+    })
+    .await;
+    fs::rename(&disk, &kept)?;
+    fs::create_dir(&disk)?;
+    let server = site.try_start(2).await?;
+    site.servers.insert(2, server);
+    serving(&site, 3, 2).await;
+    assert_eq!(fault(&site).await?, Some(Fault::Missing));
+    site.write("two").await?;
+    let version = site.route().await?.version;
+
+    let trouble = |site: &Site| {
+        let status = site.servers[&2].status().remove(1);
+        assert_eq!(status.target, LOST);
+        format!("{status:?}")
+    };
+    assert!(trouble(&site).contains("waits for an operator"));
+    for reason in ["no formatted disk", "instead of", "OtherDisk", "RolledBack"] {
+        match reason {
+            "instead of" => format_target(&disk, CLUSTER, TargetId(13), LAYOUT)?,
+            "OtherDisk" => {
+                fs::remove_dir_all(&disk)?;
+                format_target(&disk, CLUSTER, LOST, LAYOUT)?;
+            }
+            "RolledBack" => copy_dir(&old, &disk),
+            _ => {}
+        }
+        site.servers[&2].reopen_target(LOST)?;
+        eventually(async || match trouble(&site) {
+            text if text.contains(reason) && text.contains("waits for an operator") => Ok(()),
+            text => Err(not_yet(format!("{reason}: {text}"))),
+        })
+        .await;
+        if reason == "no formatted disk" {
+            assert_eq!(fs::read_dir(&disk)?.count(), 0, "nothing is written");
+        }
+        assert_eq!(fault(&site).await?, Some(Fault::Missing));
+        // The other target has not even noticed.
+        let route = site.route().await?;
+        assert_eq!((route.version, route.serving().count()), (version, 3));
+        for member in route.serving() {
+            let value = read(member.client, at(&route), "k").await?;
+            assert_eq!(value.as_deref(), Some("two"), "at {}", member.node);
+        }
+    }
+    copy_dir(&kept, &disk);
+    site.servers[&2].reopen_target(LOST)?;
+    serving(&site, 3, 3).await;
+    assert_eq!(fault(&site).await?, None);
+    assert_eq!(site.route().await?.version, version);
+    eventually(async || match site.servers[&2].status().remove(1).trouble {
+        None => Ok(()),
+        Some(trouble) => Err(trouble),
+    })
+    .await;
+
+    // A new disk in its place, without another restart.
+    site.servers.remove(&2).unwrap().shutdown().await?;
+    fs::remove_dir_all(&disk)?;
+    fs::create_dir(&disk)?;
+    site.start(2).await;
+    let set = |targets: &[u64]| Command::SetChain {
+        id: SECOND,
+        targets: targets.iter().copied().map(TargetId).collect(),
+    };
+    for command in [set(&[11, 13]), Command::RemoveTarget(LOST)] {
+        site.client.apply(&command, BUDGET).await?;
+    }
+    format_target(&disk, CLUSTER, LOST, LAYOUT)?;
+    site.servers[&2].reopen_target(LOST)?;
+    let refill = set(&[11, 13, 12]);
+    eventually(|| site.client.apply(&refill, BUDGET)).await;
+    serving(&site, 3, 3).await;
+    assert_eq!(fault(&site).await?, None);
+
+    // Mixed up disks, and a server without any, are for a person to solve.
+    site.servers.remove(&2).unwrap().shutdown().await?;
+    fs::remove_dir_all(&disk)?;
+    format_target(&disk, CLUSTER, TargetId(13), LAYOUT)?;
+    let refused = site.try_start(2).await.err().expect("another disk");
+    assert!(refused.message().contains("instead of"), "{refused}");
+    for disk in [&disk, &site.path(2)] {
+        fs::remove_dir_all(disk)?;
+    }
+    fs::create_dir(&disk)?;
+    let refused = site.try_start(2).await.err().expect("no disk");
+    assert!(
+        refused.message().contains("no target can be opened"),
+        "{refused}"
+    );
+    assert!(!site.path(2).exists() && fs::read_dir(&disk)?.count() == 0);
     Ok(())
 }

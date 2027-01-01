@@ -232,7 +232,7 @@ chunks, which they restore from another replica by themselves.
 | `ChainId(7): 2 of 3 serve. TargetId(301) offline.` | The data is safe on two targets. Bring the third back or replace it |
 | `ChainId(7): 2 of 3 serve. TargetId(301) Syncing.` | It is catching up. Wait before you stop another server |
 | `0 of 3 serve. Needs TargetId(101), which was the last one.` | Writes reached only target 101 in the end. Start that server |
-| `disk refused, Missing` | The server runs without a target that it used to have |
+| `disk refused, Missing` | The server runs without a target that it used to have. Its log says why |
 | `disk refused, OtherDisk` | A new disk is in place of the old one. See [Replace a disk](#replace-a-disk) |
 | `disk refused, RolledBack` | The disk lost writes that it had confirmed. Replace it |
 | `in no chain` | An unused target. See [Grow the cluster](#grow-the-cluster) |
@@ -275,14 +275,19 @@ makes the server open all targets again that left, and they copy what they misse
 After a broken connection or a short hang this happens by itself. The log of the
 server says which targets wait for you. Otherwise replace the disk:
 
-1. Take the target out of `TARGETS` in `storage.env`, and restart the server.
-   **Without this, the server does not start again and its other disks stay
-   offline too.** This also applies after a reboot with a dead disk.
+1. Unmount or pull the old disk, and restart the server. It starts without the
+   target and serves with its other disks. After a reboot with a dead disk this is
+   already done. An empty directory in the place of the disk stays empty.
 
    ```sh
    sudo systemctl restart threefs-storage
+   journalctl -u threefs-storage -n 20   # target 201: does not serve (... no formatted disk at ...)
    threefs mgmtd check $M      # TargetId(201) ... disk refused, Missing
    ```
+
+   If the old disk has to stay where it is, take the target out of `TARGETS` in
+   `storage.env` before the restart, and put it back in step 3. If it was only
+   loose, mount it again and send `USR1` as above. Nothing else is needed.
 
 2. Take it out of its chain:
 
@@ -291,13 +296,14 @@ server says which targets wait for you. Otherwise replace the disk:
    while read -r line; do echo "$line" | threefs mgmtd send $M || break; done < commands
    ```
 
-3. Mount the new disk, format the target with the same size as before, put it back
-   into `TARGETS`, and restart. The number can be the same.
+3. Mount the new disk, format the target with the same size as before, and let the
+   server look for it. The number can be the same. A restart instead of `USR1`
+   does the same.
 
    ```sh
    sudo chown threefs:threefs /srv/threefs/disk1
    sudo -u threefs threefs storage format /srv/threefs/disk1/201 77 201 --gib 3000
-   sudo systemctl restart threefs-storage
+   sudo systemctl kill -s USR1 threefs-storage
    ```
 
 4. Fill the chain again, and wait until `check` says `healthy`:

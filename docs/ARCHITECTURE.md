@@ -681,6 +681,28 @@ write, damaged chunks or a lack of space wait for an operator. That is `SIGUSR1`
 to `threefs storage run`, or `EnableTarget` after the server has noticed a
 `DisableTarget`. A disabled target releases its directory until then.
 
+**Starting without a disk.** A server starts with the targets that it can open, as
+long as there is one. It leaves the others out of its registration, so the
+managers list them as `Missing` and their chains go on without them. If an old
+lease still covers such a target, for instance right after a crash, the server
+repeats the registration until that has ended. Nothing is created in a directory
+without a valid identity, as it may be the mount point of a disk that is not
+there. Once an operator asks for the target, the server reads only the identity,
+registers again with this disk in addition, and then opens it like any returning
+target. If the managers refuse the disk, the server takes it out of the
+registration at once. The other targets keep their lease meanwhile. A directory
+with the disk of another target or cluster, and a disk that the managers refuse at
+the start, still stop the server, because then somebody mixed up disks. So does a
+disk that another process uses.
+
+**Busy servers.** A server passes on only so many writes at a time
+([places](../crates/threefs-storage/src/relays.rs)) and refuses more, without any
+effect. The sender then waits, within the time of the request, until another of
+its writes to that server has ended. It waits on its side because requests that
+wait at the receiver would take the slots that the tail of another chain needs
+there. Writes that go through further servers get only a part of the places.
+Otherwise two chains of four servers in opposite order could stop each other.
+
 **Failing disks.** Not every error costs the whole disk
 ([rules](../crates/threefs-storage/src/ledger.rs)). A chunk whose bytes cannot be
 read is treated like one with a wrong checksum, namely as damaged at this

@@ -40,6 +40,17 @@
 //! The last member that served is the exception to catching up, as at a start.
 //! Nobody has anything newer, and what it acknowledged was synced before.
 //!
+//! # Without a disk from the start
+//!
+//! A server starts without the targets whose disk is missing or broken, so that
+//! the others serve. Such a target is closed like one that failed, and only an
+//! operator can bring it in. The server does not announce it before it has read
+//! the identity of the disk, so the managers list it as missing. Then it
+//! registers once more, with this disk, and the managers say whether it is the
+//! one they know. From there on all is as above. Nothing is ever written to a
+//! directory without a valid identity, as it may be the empty one below a file
+//! system that is not mounted.
+//!
 //! # Who decides
 //!
 //! * A target whose disk is not in question returns by itself: one that lost the
@@ -73,8 +84,9 @@ const STEADY: u64 = 24 * 3_600_000_000;
 /// What is left of a target whose engine was dropped.
 #[derive(Clone)]
 pub(crate) struct Closed {
-    /// Still announced, because the target belongs to this server.
-    pub claim: Claim,
+    /// Still announced, because the target belongs to this server. `None` if
+    /// this process has not seen the disk yet.
+    pub claim: Option<Claim>,
     pub failure: ThreeFsError,
     /// Only an operator can bring it back.
     pub lasting: bool,
@@ -126,6 +138,25 @@ impl Comeback {
         }
     }
 
+    /// For a target that cannot be opened when the server starts.
+    pub fn without_disk(disk_timeout: Duration, error: &ThreeFsError) -> Self {
+        let comeback = Self::new(disk_timeout);
+        comeback.close(Closed {
+            claim: None,
+            failure: cannot_open(error),
+            lasting: true,
+            ledger: Arc::default(),
+        });
+        comeback
+    }
+
+    /// The managers accepted this disk.
+    pub fn found(&self, claim: Claim) {
+        if let Some(closed) = &mut self.state.lock().unwrap().closed {
+            closed.claim = Some(claim);
+        }
+    }
+
     pub fn closed(&self) -> Option<Closed> {
         self.state.lock().unwrap().closed.clone()
     }
@@ -140,10 +171,7 @@ impl Comeback {
         (state.asked, state.disabled) = (false, false);
         if let Some(closed) = &mut state.closed {
             closed.lasting = true;
-            closed.failure = ThreeFsError::new(
-                error.code(),
-                format!("target failed: cannot open it again: {}", error.message()),
-            );
+            closed.failure = cannot_open(error);
         }
     }
 
@@ -235,6 +263,11 @@ impl Comeback {
     }
 }
 
+fn cannot_open(error: &ThreeFsError) -> ThreeFsError {
+    let reason = format!("target failed: cannot open it: {}", error.message());
+    ThreeFsError::new(error.code(), reason)
+}
+
 /// Whether an error of [`Target::reopen`] only means that it is too early.
 pub(crate) fn too_early(error: &ThreeFsError) -> bool {
     error.code() == StatusCode::Unavailable
@@ -247,12 +280,12 @@ mod tests {
 
     fn closed(lasting: bool) -> Closed {
         Closed {
-            claim: Claim {
+            claim: Some(Claim {
                 target: TargetId(1),
                 disk: [0; 16],
                 adopted: None,
                 complete: false,
-            },
+            }),
             failure: unavailable("target failed: test"),
             lasting,
             ledger: Arc::default(),

@@ -69,6 +69,13 @@ space, or damages 16 chunks within an hour, and a target that gives other server
 no answer for that long or has lost the connection to one of them, unless it is
 the last one of its chain. The other targets keep serving.
 
+A server starts without the targets whose disk is missing or cannot be read, if
+at least one is left. Standard error names each, and its directory is not touched.
+Such a target waits for you as described below, also if the disk appears later. But
+a server does not start if a directory holds the disk of another target or cluster,
+if another process uses a disk, or if the managers know another or a newer disk of
+a target.
+
 A target that left returns without a restart. The server opens its directory
 again and copies what it missed. After a lost connection or a hang that ended
 well this happens by itself, 30 s later and after twice that each further time,
@@ -357,7 +364,11 @@ async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
         known = current;
         tokio::select! {
             () = tokio::time::sleep(WATCH) => {}
-            _ = returns.recv() => reopen(&server),
+            _ = returns.recv() => {
+                reopen(&server);
+                // Whoever asked wants to know, even if nothing changes.
+                known.clear();
+            }
             () = stop.requested() => break,
         }
     }

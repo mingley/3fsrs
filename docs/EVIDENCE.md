@@ -193,6 +193,13 @@ turned read-only. The engine's own tests fail reads of single chunks. Real wrong
 
 `tests/managed.rs` registers the servers with a real manager over TCP. It also
 refuses a replaced and a rolled back disk, and disables and enables a target.
+Another test crashes a server with a target in each of two chains, takes one disk
+away and starts the server again. It offers an empty directory, the disk of
+another target, a new disk and an old copy. Each is refused while the other chain
+stays at its version. Then the right disk returns, and later a new one replaces it.
+`tests/crowded.rs` removes 200 chunks at once, and writes to chains of three to
+five servers that cross in opposite order. Without places for the shorter way,
+chains of four servers blocked each other until the time limit.
 `tests/client.rs` scripts the servers to check every attempt of the client.
 `tests/layout.rs` mixes maximum chunk sizes within a chain and within a server.
 `tests/hung.rs` starts servers whose peer port accepts connections but never
@@ -210,7 +217,9 @@ the target left, treating a bad disk like a broken connection, forgetting damage
 that was found before, skipping the check of the connections, no limit, and accepting
 a rolled back disk. Dropping the page cache is not tested. In
 `crates/threefs-cli/tests/cluster.rs` targets are disabled and enabled, and the data
-of one is overwritten, while three server processes keep running under load. No test makes a
+of one is overwritten, while three server processes keep running under load. A
+server process that was killed starts again with an empty directory in the place of
+one of its two disks, and gets the disk back later. No test makes a
 disk fail a sync underneath a running server. They fail the target by hand
 instead. `cargo test --locked -p threefs-cli --test cluster` starts three
 managers and three storage servers as processes. It kills each storage server
