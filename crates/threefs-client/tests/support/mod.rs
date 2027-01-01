@@ -116,7 +116,7 @@ impl Flaky {
         panic!("data not found");
     }
 
-    /// Run once, right before the read or put that follows `skip` others.
+    /// Run once, right before the read or the update that follows `skip` others.
     pub fn before(&self, reads: bool, skip: usize, run: impl FnOnce() + Send + 'static) {
         let run = Box::new(run);
         *self.0.hook.lock().unwrap() = Some(Hook { reads, skip, run });
@@ -209,6 +209,7 @@ impl ChunkStore for Flaky {
     }
 
     async fn remove(&self, chain: ChainId, id: ChunkId, version: ChunkVer) -> Result<Decision> {
+        self.trigger(false);
         self.pause().await;
         let fault = self.fault();
         let applied = match fault {

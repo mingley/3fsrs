@@ -50,11 +50,37 @@ key. New values use all chains of the current version, but records do not move
 to the new ones. A cached blob whose chain choice changes is a miss, and is
 written again.
 
+## Tables of the KVCache
+
+A table is a name in front of its keys, and nothing has to be declared. Upstream
+describes each table in the configuration of every client, because its chain
+table, tree width and limits decide where a blob is found. A client with other
+settings misses the data, and a command that scans for undeclared tables finds
+what was left behind. Here all tables of a cluster use the same placement, so
+there are no settings that could disagree.
+
+| Command | Effect |
+| --- | --- |
+| `threefs kvcache tables DIR` | Names of all tables that hold anything |
+| `threefs kvcache ls DIR TABLE [PREFIX]` | Blobs, also those on chains that new blobs no longer go to |
+| `threefs kvcache drop DIR TABLE [PREFIX]` | Counts what would be removed |
+| `threefs kvcache drop DIR TABLE [PREFIX] --yes` | Removes it |
+
+`DIR` can be `cluster:MANAGERS`. `tables` seeks from one name to the next, two
+short listings per name and chain, and does not read through the blobs. `drop`
+removes each blob only in the version it listed. A blob that is replaced during
+the call stays and is counted. Clients may keep writing, so stop them first to
+end up with an empty table. Parts of unfinished writes stay until
+`threefs kvcache collect` or the garbage collector removes them after the grace
+period, and until then `tables` still shows the name.
+
 ## Not implemented
 
-- Access timestamps, writing new blobs directly as stripes, and migration
+- Writing new blobs directly as stripes, and migration
   between layouts. Values that the erasure coding worker converted read normally
-- A named table catalog, table statistics, and dropping a table
+- Statistics and last reads of a table as a command. The garbage collector
+  reports both for the table it works on, see [GARBAGE_COLLECTION.md](GARBAGE_COLLECTION.md)
+- Limits stored with a table. They are options of `threefs gc-worker cache`
 - Streaming reads and writes of a single BlobKV value
 
 Storage keeps a tombstone for every removed chunk for an hour by default, see

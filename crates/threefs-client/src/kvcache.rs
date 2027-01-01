@@ -4,14 +4,14 @@
 //! `(root, depth)` pair and the key select a chain. See [`layout`] for the
 //! persisted format and [`crate::Placement`] for the mapping.
 //!
-//! Not provided, because the storage service does not offer it yet: access
-//! timestamps on reads and erasure-coded placement.
+//! Storage servers remember when a blob was last read. `threefs-gc` asks them.
+//! Not provided: writing new blobs directly as stripes.
 
 mod layout;
 
 pub use layout::{BlobKey, BlobMeta, MAX_BLOB, MAX_BLOB_KEY};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -24,7 +24,9 @@ use crate::codec::{Attrs, corrupt, invalid};
 use crate::placement::Placement;
 use crate::stamp::{Stamp, Stamper, WallClock, system_clock};
 use crate::store::{ChunkStore, Decision, Expect, Fetch, Task, Versioned, fetch, join_all};
-use layout::{HEAD_BYTES, Table, decode_head, encode_head, inline_len};
+use layout::{
+    HEAD_BYTES, KINDS, Table, decode_head, encode_head, end_of_table, inline_len, table_of,
+};
 
 /// Attempts to settle one key against concurrent writers.
 const ATTEMPTS: usize = 8;
@@ -135,6 +137,36 @@ pub struct Collected {
     /// Parts that could not be examined or removed. They stay in place.
     pub failures: Vec<(ChunkId, ThreeFsError)>,
     pub next: Option<ChunkId>,
+}
+
+/// What [`KvCacheClient::clear`] did with one page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cleared {
+    pub removed: usize,
+    /// Data of the removed blobs.
+    pub bytes: u64,
+    /// Blobs that were replaced or removed meanwhile. They stay as they are.
+    pub changed: usize,
+    /// Blobs that could not be read or removed. They may still be in place.
+    pub failures: Vec<(ChunkId, ThreeFsError)>,
+    pub next: Option<ChunkId>,
+}
+
+/// Names of all tables with anything on this chain, in byte order. A table
+/// exists as long as it has a blob, or a part that waits for
+/// [`KvCacheClient::collect`]. This takes two short listings for each name,
+/// however much the tables hold. Not a snapshot.
+pub async fn tables<S: ChunkStore>(store: &S, chain: ChainId) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for kind in KINDS {
+        let mut after = None;
+        while let Some(id) = store.list(chain, vec![kind], after, 1).await?.pop() {
+            let name = table_of(&id)?;
+            after = Some(end_of_table(kind, name));
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// A head and its chain, or a miss.
@@ -575,10 +607,21 @@ impl<S: ChunkStore> KvCacheClient<S> {
         after: Option<ChunkId>,
         limit: usize,
     ) -> Result<Page<Listed>> {
+        self.list_prefix(chain, b"", after, limit).await
+    }
+
+    /// [`Self::list`] for the keys that start with `prefix`.
+    pub async fn list_prefix(
+        &self,
+        chain: ChainId,
+        prefix: &[u8],
+        after: Option<ChunkId>,
+        limit: usize,
+    ) -> Result<Page<Listed>> {
         if limit == 0 {
             return Err(invalid("expected a nonzero page size"));
         }
-        let prefix = self.table.head_prefix();
+        let prefix = [&self.table.head_prefix(), prefix].concat();
         let rows = self
             .store
             .survey(chain, prefix, after, limit, HEAD_BYTES as u32)
@@ -662,6 +705,39 @@ impl<S: ChunkStore> KvCacheClient<S> {
             chunk: id.clone(),
             version: head.version,
         }))
+    }
+
+    /// Remove one page of the blobs on `chain` whose keys start with `prefix`,
+    /// with their parts. Writers can go on meanwhile, so blobs written during
+    /// the call may stay. Parts of unfinished writes are left to
+    /// [`Self::collect`].
+    pub async fn clear(
+        &self,
+        chain: ChainId,
+        prefix: &[u8],
+        after: Option<ChunkId>,
+        limit: usize,
+    ) -> Result<Cleared> {
+        let page = self.list_prefix(chain, prefix, after, limit).await?;
+        let removals = page.items.iter();
+        let removals = removals.map(|blob| -> Task<'_, _> { Box::pin(self.remove_listed(blob)) });
+        let outcomes = join_all(self.config.concurrency, removals.collect()).await;
+        let mut done = Cleared {
+            failures: page.failures,
+            next: page.next,
+            ..Cleared::default()
+        };
+        for (blob, outcome) in page.items.iter().zip(outcomes) {
+            match outcome {
+                Ok(true) => {
+                    done.removed += 1;
+                    done.bytes += blob.meta.len;
+                }
+                Ok(false) => done.changed += 1,
+                Err(error) => done.failures.push((blob.chunk.clone(), error)),
+            }
+        }
+        Ok(done)
     }
 
     async fn page(

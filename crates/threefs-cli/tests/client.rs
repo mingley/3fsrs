@@ -423,6 +423,13 @@ fn outlive_a_storage_server(certified: bool) {
     run(&["fs", "truncate", "g", "40000"], b"");
     assert_eq!(run(&["fs", "read", "g"], b""), data[..40_000]);
     assert_eq!(run(&["kvcache", "get", "t", "k"], b""), b"cached");
+    run(&["kvcache", "put", "t2", "k"], b"other");
+    assert_eq!(run(&["kvcache", "tables"], b""), b"t\nt2\n");
+    let counted = run(&["kvcache", "drop", "t2"], b"");
+    assert!(counted.starts_with(b"1 blobs with 5 bytes, add --yes"));
+    let dropped = run(&["kvcache", "drop", "t2", "--yes"], b"");
+    assert_eq!(dropped, b"removed 1 blobs with 5 bytes\n");
+    assert_eq!(run(&["kvcache", "tables"], b""), b"t\n");
     run(&["kvcache", "rm", "t", "k"], b"");
     assert!(run(&["kvcache", "ls", "t"], b"").is_empty());
     run(&["blobkv", "put", "t", "k"], b"newer");

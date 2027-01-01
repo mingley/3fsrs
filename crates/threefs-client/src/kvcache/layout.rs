@@ -101,6 +101,29 @@ impl BlobMeta {
 #[derive(Debug, Clone)]
 pub(crate) struct Table(Vec<u8>);
 
+/// The first byte of all keys of this cache, for heads and for parts.
+pub(super) const KINDS: [u8; 2] = [HEAD, PART];
+
+/// The table that a key belongs to.
+pub(super) fn table_of(id: &ChunkId) -> Result<&str> {
+    let bytes = id.as_bytes();
+    let rest = match bytes.split_first() {
+        Some((kind, rest)) if KINDS.contains(kind) => rest,
+        _ => return Err(corrupt("not a KVCache key")),
+    };
+    let end = rest.iter().take(MAX_TABLE + 1).position(|&b| b == b':');
+    end.filter(|&end| end > 0)
+        .and_then(|end| std::str::from_utf8(&rest[..end]).ok())
+        .ok_or_else(|| corrupt("KVCache key without a table"))
+}
+
+/// Comes after every key of this kind and table, and before those of any later
+/// table. No key can be equal to it, because it has no colon.
+pub(super) fn end_of_table(kind: u8, table: &str) -> ChunkId {
+    const AFTER_COLON: u8 = b':' + 1;
+    ChunkId::new([&[kind], table.as_bytes(), &[AFTER_COLON]].concat())
+}
+
 impl Table {
     pub fn new(name: &str) -> Result<Self> {
         let name = name.as_bytes();

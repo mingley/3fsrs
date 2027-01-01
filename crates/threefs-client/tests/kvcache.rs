@@ -2,13 +2,14 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use support::{Flaky, Rng, chains, manual_clock, pattern, run};
-use threefs_client::kvcache::{Blob, BlobKey, ReadBlob, WriteBlob, Written};
+use threefs_client::kvcache::{self, Blob, BlobKey, ReadBlob, WriteBlob, Written};
 use threefs_client::{
     Attrs, ChunkStore, Expect, KvCacheClient, KvCacheConfig, Placement, Spread, WallClock,
 };
@@ -214,6 +215,151 @@ fn listing_pages_through_heads_and_conditional_removal_detects_change() {
         assert_eq!(client.remove_listed(&found[0]).await, Ok(false));
         assert_eq!(client.remove_listed(&found[1]).await, Ok(true));
         assert_eq!(client.match_prefix(&keys).await, 1);
+    });
+}
+
+fn table(store: &Flaky, name: &str, clock: &WallClock) -> KvCacheClient<Flaky> {
+    let placement = Placement::new(chains(1..=5), 3, Spread::Key).unwrap();
+    let config = KvCacheConfig {
+        clock: clock.clone(),
+        orphan_grace: Duration::from_secs(60),
+        ..KvCacheConfig::new(name, placement)
+    };
+    KvCacheClient::new(store.clone(), ClientId(9), config).unwrap()
+}
+
+async fn all_tables(store: &Flaky) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for chain in chains(1..=5) {
+        names.extend(kvcache::tables(store, chain).await.unwrap());
+    }
+    names.into_iter().collect()
+}
+
+#[test]
+fn tables_are_found_whatever_their_names_and_keys() {
+    run(async {
+        let store = Flaky::default();
+        let (_, clock) = manual_clock();
+        assert_eq!(all_tables(&store).await, [""; 0]);
+        // Around the separator and its successor, and each other's prefixes.
+        let mut names = [
+            "a",
+            "a!",
+            "a9",
+            "a;",
+            "a;b",
+            "a<",
+            "aa",
+            "b",
+            "\u{e9}",
+            "sixteen-bytes-16",
+            "\0",
+            "~",
+        ];
+        for name in names {
+            let client = table(&store, name, &clock);
+            for key in ["k", ":", ";", "a:", "\u{10ffff}"] {
+                let write = WriteBlob::new(BlobKey::root(key), key);
+                assert!(matches!(put(&client, write).await, Written::Stored(_)));
+            }
+        }
+        names.sort_unstable();
+        assert_eq!(all_tables(&store).await, names);
+
+        // Only as long as something is left of it.
+        let client = table(&store, "a;", &clock);
+        for chain in chains(1..=5) {
+            let done = client.clear(chain, b"", None, 100).await.unwrap();
+            assert_eq!((done.changed, done.failures, done.next), (0, vec![], None));
+        }
+        names = names.map(|name| if name == "a;" { "" } else { name });
+        let left: Vec<_> = names.into_iter().filter(|name| !name.is_empty()).collect();
+        assert_eq!(all_tables(&store).await, left);
+
+        // Parts without a head, as an interrupted write leaves them.
+        let client = table(&store, "parts", &clock);
+        store.0.cut.store(3, Ordering::Relaxed);
+        let write = WriteBlob::new(BlobKey::root("k"), pattern(3 * MIB, 1));
+        assert!(client.write(&[write]).await.remove(0).is_err());
+        store.0.cut.store(0, Ordering::Relaxed);
+        assert!(all_tables(&store).await.contains(&"parts".to_owned()));
+    });
+}
+
+#[test]
+fn clearing_removes_exactly_the_blobs_with_the_prefix() {
+    run(async {
+        let store = Flaky::default();
+        let (_, clock) = manual_clock();
+        let (mine, other) = (table(&store, "t", &clock), table(&store, "t2", &clock));
+        let mut live = Vec::new();
+        for i in 0..60_u8 {
+            // One of them has parts.
+            let data = pattern(if i == 7 { 3 * MIB } else { 10 }, i.into());
+            let key = BlobKey::root(vec![b'a' + i % 3, b'/', i]);
+            put(&mine, WriteBlob::new(key.clone(), data.clone())).await;
+            put(&other, WriteBlob::new(key.clone(), data)).await;
+            live.push(key);
+        }
+        let clear = async |prefix: &[u8]| {
+            let (mut removed, mut bytes) = (0, 0);
+            for chain in chains(1..=5) {
+                let mut after = None;
+                loop {
+                    let done = mine.clear(chain, prefix, after, 3).await.unwrap();
+                    assert_eq!((done.changed, done.failures), (0, vec![]));
+                    removed += done.removed;
+                    bytes += done.bytes;
+                    after = done.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+            }
+            (removed, bytes)
+        };
+        let before = store.live();
+        assert_eq!(clear(b"b/").await, (20, 19 * 10 + 3 * MIB as u64));
+        assert!(store.live() < before - 20, "parts went with their head");
+        assert_eq!(clear(b"b/").await, (0, 0));
+        for (i, key) in live.iter().enumerate() {
+            assert_eq!(get(&mine, key, 0).await.is_some(), i % 3 != 1);
+            assert!(get(&other, key, 0).await.is_some());
+        }
+        assert_eq!(clear(b"").await, (40, 400));
+        assert_eq!(all_tables(&store).await, ["t2"]);
+    });
+}
+
+#[test]
+fn clearing_leaves_a_blob_that_was_just_replaced() {
+    run(async {
+        let store = Flaky::default();
+        let (_, clock) = manual_clock();
+        let client = table(&store, "t", &clock);
+        let key = BlobKey::root("k");
+        put(&client, WriteBlob::new(key.clone(), "old")).await;
+        let chain = {
+            let mut found = chains(1..=5).into_iter();
+            loop {
+                let chain = found.next().unwrap();
+                if !(kvcache::tables(&store, chain).await.unwrap()).is_empty() {
+                    break chain;
+                }
+            }
+        };
+        let (writer, again) = (table(&store, "t", &clock), key.clone());
+        store.before(false, 0, move || {
+            let write = WriteBlob {
+                overwrite: true,
+                ..WriteBlob::new(again, "new")
+            };
+            support::immediately(put(&writer, write));
+        });
+        let done = client.clear(chain, b"", None, 10).await.unwrap();
+        assert_eq!((done.removed, done.changed), (0, 1));
+        assert_eq!(get(&client, &key, 0).await.unwrap().data, "new");
     });
 }
 
