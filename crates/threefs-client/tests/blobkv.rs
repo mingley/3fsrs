@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use support::{Flaky, Rng, chains, immediately, manual_clock, pattern, run};
-use threefs_client::blobkv::{MIN_CHUNK, MaintainOptions, PutValue, Settled};
+use threefs_client::blobkv::{MIN_CHUNK, MaintainOptions, PutValue, Settled, ValueReader};
 use threefs_client::{Attrs, BlobKvClient, BlobKvConfig, WallClock};
-use threefs_core::{ClientId, StatusCode};
+use threefs_core::{ClientId, Result, StatusCode};
 
 type Client = BlobKvClient<Flaky>;
 
@@ -24,6 +24,7 @@ fn client(store: &Flaky, id: u128, clock: &WallClock) -> Client {
     config.chunk_size = MIN_CHUNK;
     config.inline_max = 100;
     config.max_value = 1 << 20;
+    config.stream_chunks = 4;
     config.write_grace = Duration::from_secs(60);
     config.clock = clock.clone();
     BlobKvClient::new(store.clone(), ClientId(id), config).unwrap()
@@ -361,6 +362,251 @@ fn damaged_values_are_reported_and_never_compacted_away() {
     });
 }
 
+async fn stream(client: &Client, name: &str, data: &Bytes, piece: usize) -> Settled {
+    let mut writer = client.writer(key(name), Attrs::new(), true).unwrap();
+    for start in (0..data.len()).step_by(piece) {
+        let end = data.len().min(start + piece);
+        writer.write(data.slice(start..end)).await.unwrap();
+    }
+    assert_eq!(writer.written(), data.len() as u64);
+    writer.commit().await.unwrap()
+}
+
+async fn read_all(reader: &mut ValueReader<'_, Flaky>) -> Result<Vec<u8>> {
+    let mut all = Vec::new();
+    while let Some(piece) = reader.next().await? {
+        assert!(!piece.is_empty());
+        all.extend_from_slice(&piece);
+        assert_eq!(reader.position(), all.len() as u64);
+    }
+    Ok(all)
+}
+
+#[test]
+fn streamed_values_are_the_same_as_others() {
+    run(async {
+        let store = Flaky::default();
+        let (time, clock) = manual_clock();
+        let client = client(&store, 1, &clock);
+        // Room for a part under a key of one byte.
+        let room = MIN_CHUNK - 35;
+        let mut rng = Rng(7);
+        for (i, len) in [0, 1, 100, 101, room - 1, room, room + 1, 5 * room, 900_000]
+            .into_iter()
+            .enumerate()
+        {
+            let data = pattern(len, i as u64);
+            for piece in [7777, room - 1, room, room + 1, 400_000] {
+                stream(&client, "s", &data, piece).await;
+                assert_eq!(
+                    get(&client, "s").await.as_ref(),
+                    Some(&data),
+                    "{len} {piece}"
+                );
+            }
+            put(&client, "p", data.clone(), i as u64 + 1).await;
+            for name in ["s", "p"] {
+                let mut reader = client.reader(key(name)).await.unwrap().unwrap();
+                assert_eq!(reader.meta().len, len as u64);
+                assert_eq!(read_all(&mut reader).await.unwrap(), data);
+                assert_eq!(reader.next().await, Ok(None));
+                for _ in 0..20 {
+                    let from = rng.below(len as u64 + 1) as usize;
+                    let count = rng.below((len - from) as u64 + 1) as usize;
+                    let found = reader.read_at(from as u64, count).await.unwrap();
+                    assert_eq!(found, data.slice(from..from + count));
+                }
+                for (from, count) in [(0, len + 1), (len as u64 + 1, 0), (u64::MAX, 2)] {
+                    assert!(reader.read_at(from, count).await.is_err());
+                }
+            }
+        }
+        // Maintenance understands chunks of an unknown number of parts.
+        time.fetch_add(HOUR, Ordering::Relaxed);
+        maintain(&client, 0.5).await;
+        assert_eq!(get(&client, "s").await, Some(pattern(900_000, 8)));
+        client.delete(&[key("s"), key("p")]).await;
+        maintain(&client, 0.5).await;
+        assert_eq!(store.live(), 2, "only the two deletions");
+    });
+}
+
+#[test]
+fn a_stream_is_invisible_until_its_commit_and_can_be_taken_back() {
+    run(async {
+        let store = Flaky::default();
+        let (time, clock) = manual_clock();
+        let client = client(&store, 1, &clock);
+        let old = pattern(150_000, 1);
+        put(&client, "k", old.clone(), 1).await;
+        let before = store.live();
+
+        let mut writer = client.writer("k", Attrs::new(), true).unwrap();
+        writer.write(pattern(300_000, 2)).await.unwrap();
+        assert!(store.live() > before, "chunks are stored early");
+        assert_eq!(get(&client, "k").await, Some(old.clone()));
+        // Too much is refused, but harms nothing.
+        assert!(writer.write(pattern(800_000, 3)).await.is_err());
+        writer.abort().await.unwrap();
+        assert_eq!(store.live(), before);
+
+        // Only the commit looks for a value that is there.
+        let mut writer = client.writer("k", Attrs::new(), false).unwrap();
+        writer.write(pattern(200_000, 2)).await.unwrap();
+        assert_eq!(writer.commit().await, Ok(Settled::Exists));
+        assert_eq!(get(&client, "k").await, Some(old.clone()));
+
+        // A dropped one is left to maintenance.
+        let mut writer = client.writer("k", Attrs::new(), true).unwrap();
+        writer.write(pattern(200_000, 2)).await.unwrap();
+        drop(writer);
+        time.fetch_add(HOUR, Ordering::Relaxed);
+        maintain(&client, 0.5).await;
+        assert_eq!(store.live(), before);
+
+        // One that takes too long stops, and cleans up after itself.
+        let mut writer = client.writer("k", Attrs::new(), true).unwrap();
+        writer.write(pattern(100_000, 2)).await.unwrap();
+        time.fetch_add(HOUR, Ordering::Relaxed);
+        let late = writer.write(pattern(100_000, 2)).await.unwrap_err();
+        assert_eq!(late.code(), StatusCode::TimedOut);
+        assert_eq!(writer.write(Bytes::new()).await, Err(late.clone()));
+        assert_eq!(writer.commit().await, Err(late));
+        assert_eq!(store.live(), before);
+        assert_eq!(get(&client, "k").await, Some(old));
+    });
+}
+
+#[test]
+fn a_stream_cut_at_any_step_changes_nothing() {
+    run(async {
+        let (old, new) = (pattern(150_000, 1), pattern(300_000, 2));
+        // Five chunks, and the record once it is known what it replaces.
+        for cut in 1..=8 {
+            let store = Flaky::default();
+            let (time, clock) = manual_clock();
+            let client = client(&store, 1, &clock);
+            put(&client, "k", old.clone(), 1).await;
+            let before = store.live();
+            store.0.cut.store(cut, Ordering::Relaxed);
+            let mut writer = client.writer("k", Attrs::new(), true).unwrap();
+            let mut outcome = Ok(());
+            for start in (0..new.len()).step_by(50_000) {
+                outcome = outcome.and(writer.write(new.slice(start..start + 50_000)).await);
+            }
+            let committed = writer.commit().await;
+            store.0.cut.store(0, Ordering::Relaxed);
+            assert_eq!(committed.is_ok(), cut == 8, "{cut}");
+            assert!(outcome.is_ok() || committed.is_err());
+            time.fetch_add(HOUR, Ordering::Relaxed);
+            maintain(&client, 0.5).await;
+            let expected = if cut == 8 { &new } else { &old };
+            assert_eq!(get(&client, "k").await.as_ref(), Some(expected));
+            assert_eq!(store.live(), if cut == 8 { 6 } else { before });
+        }
+    });
+}
+
+#[test]
+fn a_dropped_write_cannot_publish_a_value_with_a_gap() {
+    run(async {
+        // Seeded stores wait now and then.
+        let store = Flaky::seeded(3, 0);
+        let (_, clock) = manual_clock();
+        let client = client(&store, 1, &clock);
+        let mut cut = 0;
+        for polls in 0..40 {
+            let mut writer = client.writer("k", Attrs::new(), true).unwrap();
+            let waker = std::task::Waker::noop();
+            let mut context = std::task::Context::from_waker(waker);
+            let data = pattern(MIN_CHUNK * 15, 4);
+            writer.write(data.slice(..data.len() / 2)).await.unwrap();
+            let done = {
+                let mut write = std::pin::pin!(writer.write(data.slice(data.len() / 2..)));
+                (0..polls).any(|_| write.as_mut().poll(&mut context).is_ready())
+            };
+            cut += usize::from(!done);
+            assert_eq!(writer.commit().await.is_ok(), done || polls == 0);
+        }
+        assert!(cut > 1, "nothing was interrupted");
+    });
+}
+
+#[test]
+fn a_stream_follows_a_moved_value_and_notices_a_replaced_one() {
+    run(async {
+        for change in ["move", "replace", "delete"] {
+            let store = Flaky::default();
+            let (time, clock) = manual_clock();
+            let client = client(&store, 1, &clock);
+            let len = if change == "move" { 5000 } else { 1_000_000 };
+            let data = pattern(len, 1);
+            let values = [
+                PutValue::new("k", data.clone()),
+                PutValue::new("dead", pattern(9000, 2)),
+            ];
+            client.put(&values, true).await;
+            client.delete(&[key("dead")]).await;
+            let mut reader = client.reader("k").await.unwrap().unwrap();
+            let mut position = 0;
+            if change != "move" {
+                position = reader.next().await.unwrap().unwrap().len();
+            }
+            time.fetch_add(HOUR, Ordering::Relaxed);
+            match change {
+                "replace" => {
+                    let value = [PutValue::new("k", pattern(len, 3))];
+                    assert_eq!(client.put(&value, true).await, [Ok(REPLACED)]);
+                }
+                "delete" => {
+                    client.delete(&[key("k")]).await;
+                }
+                _ => {}
+            }
+            assert!(maintain(&client, 0.5).await.0 > 0);
+            let ranged = reader.read_at(100, 200).await;
+            let rest = read_all_from(&mut reader, position).await;
+            if change == "move" {
+                assert_eq!(rest.unwrap(), data);
+                assert_eq!(ranged.unwrap(), data.slice(100..300));
+                continue;
+            }
+            // What was read ahead may still arrive.
+            assert_eq!(ranged.unwrap_err().code(), StatusCode::PreconditionFailed);
+            assert_eq!(rest.unwrap_err().code(), StatusCode::PreconditionFailed);
+        }
+    });
+}
+
+async fn read_all_from(reader: &mut ValueReader<'_, Flaky>, start: usize) -> Result<Vec<u8>> {
+    assert_eq!(reader.position(), start as u64);
+    let mut all = Vec::new();
+    while let Some(piece) = reader.next().await? {
+        all.extend_from_slice(&piece);
+    }
+    Ok(all)
+}
+
+#[test]
+fn a_damaged_stream_never_ends_well() {
+    run(async {
+        let store = Flaky::default();
+        let (_, clock) = manual_clock();
+        let client = client(&store, 1, &clock);
+        let data = pattern(400_000, 1);
+        stream(&client, "k", &data, 50_000).await;
+        store
+            .corrupt_last_match(b"\x21", &data[200_000..200_100])
+            .await;
+        let mut reader = client.reader("k").await.unwrap().unwrap();
+        let error = read_all(&mut reader).await.unwrap_err();
+        assert_eq!(error.code(), StatusCode::ChecksumMismatch);
+        assert!(reader.position() < 400_000);
+        // Trying again does not get past it either.
+        assert!(reader.next().await.is_err());
+    });
+}
+
 /// Racing writers, readers and maintainers with lost requests and replies.
 /// Every confirmed write happened, reads never go back in time, the highest
 /// timestamp that surely applied survives, and maintenance frees the rest.
@@ -406,15 +652,29 @@ fn seeded_races_converge_to_the_newest_write_without_leaks() {
                         }
                         if rng.below(2) == 0 {
                             let floor = model.lock().unwrap().decided[usize::from(k)];
-                            let Ok(found) = client.get(&[name]).await.remove(0) else {
-                                continue;
+                            let found = if rng.below(2) == 0 {
+                                let found = client.get(&[name]).await.remove(0);
+                                found.map(|value| value.map(|it| (it.meta.timestamp, it.data)))
+                            } else {
+                                match client.reader(name).await {
+                                    Ok(Some(mut reader)) => {
+                                        let at = reader.meta().timestamp;
+                                        let all = read_all(&mut reader).await;
+                                        all.map(|data| Some((at, data.into())))
+                                    }
+                                    Ok(None) => Ok(None),
+                                    Err(error) => Err(error),
+                                }
                             };
+                            if let Err(error) = &found {
+                                assert_ne!(error.code(), StatusCode::ChecksumMismatch);
+                            }
+                            let Ok(found) = found else { continue };
                             let model = model.lock().unwrap();
                             match found {
-                                Some(value) => {
-                                    let at = value.meta.timestamp;
+                                Some((at, data)) => {
                                     assert!(at >= floor, "seed {seed}: went back in time");
-                                    assert_eq!(model.attempts[&(k, at)], Some(value.data));
+                                    assert_eq!(model.attempts[&(k, at)], Some(data));
                                 }
                                 None => assert!(
                                     floor == 0
@@ -442,6 +702,14 @@ fn seeded_races_converge_to_the_newest_write_without_leaks() {
                             let names: Vec<_> =
                                 targets.iter().map(|&k| Bytes::from(vec![k])).collect();
                             client.delete_at(&names, at).await
+                        } else if targets.len() == 1 && rng.below(2) == 0 {
+                            let data = pattern(len, at << 2 | u64::from(k));
+                            let mut writer = client.writer(name, Attrs::new(), true).unwrap();
+                            let half = data.len() / 2;
+                            // The commit repeats what went wrong before it.
+                            let _ = writer.write(data.slice(..half)).await;
+                            let _ = writer.write(data.slice(half..)).await;
+                            vec![writer.commit_at(at).await]
                         } else {
                             let values: Vec<_> = targets
                                 .iter()

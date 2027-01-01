@@ -30,8 +30,9 @@ const LOCATION: usize = 16 + 4 + 4 + 4;
 
 /// Longest user key. The empty key is valid.
 pub const MAX_USER_KEY: usize = 1024;
-/// Largest value of one key.
-pub const MAX_USER_VALUE: usize = 64 << 20;
+/// Largest value of one key. Its record lists every chunk, and still has to
+/// fit into one chunk itself with the smallest chunk size.
+pub const MAX_USER_VALUE: usize = 1 << 30;
 /// Largest configurable value stored next to its record.
 pub const MAX_INLINE: usize = 16 << 10;
 /// Smallest configurable packed chunk.

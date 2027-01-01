@@ -23,6 +23,7 @@ Upstream refers to `deepseek-ai/3FS` at `690c46a`.
 | BlobKV put | Pending record, chunks, key records, closing update | Chunks, key records | No durable intent to write and close |
 | BlobKV garbage | Pending and candidate records drive maintenance | Maintenance scans chunks | Pays for the shorter put with a periodic scan |
 | Chunk directory | Footer | Header | Readable without knowing the chunk length |
+| Streaming writer | Needs the exact size when it is opened | Any size up to the limit, known or not | Works for pipes |
 | Location of a value | Chain table and version | Chain ID | Independent of later table changes |
 
 The scan is the main cost of the simpler BlobKV put. It reads each chunk's
@@ -49,6 +50,39 @@ of the first version of chain table 1. Adding chains later therefore loses no
 key. New values use all chains of the current version, but records do not move
 to the new ones. A cached blob whose chain choice changes is a miss, and is
 written again.
+
+## Streaming BlobKV values
+
+`BlobKvClient::writer` takes a value piece by piece, and `reader` returns it
+that way or reads any ranges of it. The format is that of an ordinary put, so
+both ways of writing and reading mix freely. `threefs blobkv put` and `get`
+stream from standard input and to standard output. A value can have up to 1 GiB.
+
+- Chunks are stored as soon as they are full. The record follows on commit, so
+  other clients see the old value or the whole new one.
+- From the first full chunk to the commit there is half of `write_grace`, five
+  minutes by default. A writer that takes longer fails and removes its chunks.
+- `abort` removes the chunks at once. Those of a client that died are left to
+  maintenance.
+- The reader checks the whole value before it returns the last piece. An
+  earlier piece can therefore be out before damage is noticed, as upstream.
+- A reader keeps to the value it opened. After that is replaced or deleted, the
+  next maintenance pass may remove its chunks. The reader then fails with
+  `PreconditionFailed` and never mixes two values.
+
+Measured on 2027-01-01 with the commands on one machine with 4 vCPUs, which also
+ran three storage servers with three replicas on one disk. A value of 60 MiB,
+six runs each in alternation, medians:
+
+| Command | Before: time, peak memory | Streaming: time, peak memory |
+| --- | --- | --- |
+| `put` | 0.164 s, 160 MiB | 0.133 s, 32 MiB |
+| `get` | 0.110 s, 77 MiB | 0.074 s, 30 MiB |
+
+Peak memory stays at 36 MiB for 384 MiB, which reads at about 1.1 GiB/s. Writes
+vary from 150 to 510 MiB/s with the state of the disk. `stream_chunks` is 16,
+because reads gained nothing from 64, and the difference for writes was within
+that noise. Upstream was not measured.
 
 ## Tables of the KVCache
 
@@ -91,7 +125,7 @@ worker.
 - Writing new blobs directly as stripes, and migration
   between layouts. Values that the erasure coding worker converted read normally
 - Limits stored with a table. They are options of `threefs gc-worker cache`
-- Streaming reads and writes of a single BlobKV value
+- Statistics of a BlobKV table
 
 Storage keeps a tombstone for every removed chunk for an hour by default, see
 `--forget-minutes`. Compaction names each chunk only once, so that much space

@@ -2,10 +2,11 @@
 
 use std::io::Write;
 
-use bytes::Bytes;
-use threefs_client::blobkv::{MaintainOptions, PutValue};
-use threefs_client::{BlobKvClient, BlobKvConfig, ChunkStore};
+use bytes::{Bytes, BytesMut};
+use threefs_client::blobkv::{MaintainOptions, Settled};
+use threefs_client::{Attrs, BlobKvClient, BlobKvConfig, ChunkStore};
 use threefs_core::{Result, StatusCode, ThreeFsError};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::local::{self, Chains, Place, Space, invalid};
 
@@ -16,11 +17,13 @@ Usage: threefs blobkv put DIR TABLE KEY < file
        threefs blobkv ls DIR TABLE
        threefs blobkv maintain DIR TABLE
 
-TABLE is a name of 1 to 16 bytes. Put replaces an existing value. Maintain
-packs chunks and frees the space of old values.";
+TABLE is a name of 1 to 16 bytes. Put replaces an existing value once all of its
+input is stored, and keeps it if that fails. A value can have up to 1 GiB. Get
+fails after writing a part if the value is damaged, or was replaced and cleaned
+up meanwhile. Maintain packs chunks and frees the space of old values.";
 
-/// The largest value that these commands accept.
-const MAX_INPUT: usize = 1 << 30;
+/// How much input is collected before it is passed on.
+const PIECE: usize = 1 << 20;
 const PAGE: usize = 256;
 
 pub fn client(store: Chains, table: &str) -> Result<BlobKvClient<Chains>> {
@@ -61,6 +64,32 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     })
 }
 
+async fn store<S: ChunkStore>(
+    kv: &BlobKvClient<S>,
+    key: Bytes,
+    mut input: impl AsyncRead + Unpin,
+) -> Result<Settled> {
+    let mut writer = kv.writer(key, Attrs::new(), true)?;
+    let mut piece = BytesMut::new();
+    loop {
+        piece.reserve(PIECE);
+        let mut done = match input.read_buf(&mut piece).await {
+            Ok(0) => break,
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+        if done.is_ok() {
+            done = writer.write(piece.split().freeze()).await;
+        }
+        if let Err(error) = done {
+            // Maintenance removes what this does not.
+            let _ = writer.abort().await;
+            return Err(error);
+        }
+    }
+    writer.commit().await
+}
+
 async fn work<S: ChunkStore>(
     space: Space<S>,
     op: &str,
@@ -75,14 +104,21 @@ async fn work<S: ChunkStore>(
     let kv = open(space, table)?;
     match op {
         "put" => {
-            let value = PutValue::new(key, local::input(MAX_INPUT)?);
-            kv.put(&[value], true).await.remove(0)?;
+            let settled = store(&kv, key, tokio::io::stdin()).await?;
+            if !matches!(settled, Settled::Written { .. }) {
+                return Err(ThreeFsError::new(
+                    StatusCode::AlreadyExists,
+                    "a newer value or deletion was kept",
+                ));
+            }
         }
         "get" => {
-            let found = kv.get(&[key]).await.remove(0)?;
-            let value =
+            let found = kv.reader(key).await?;
+            let mut value =
                 found.ok_or_else(|| ThreeFsError::new(StatusCode::NotFound, "no such key"))?;
-            out.write_all(&value.data)?;
+            while let Some(piece) = value.next().await? {
+                out.write_all(&piece)?;
+            }
             out.flush()?;
         }
         "rm" => {
@@ -126,8 +162,7 @@ mod tests {
         let name = dir.to_str().unwrap();
         local::run(async {
             let kv = client(local::chains(name).await?, "t")?;
-            let value = PutValue::new(&b"k"[..], vec![7; 100_000]);
-            kv.put(&[value], true).await.remove(0)
+            store(&kv, "k".into(), &vec![7; 100_000][..]).await
         })
         .unwrap();
         let call = |op: &str, rest: &[&str]| {

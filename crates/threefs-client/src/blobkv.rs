@@ -12,9 +12,11 @@
 
 mod layout;
 mod maintain;
+mod stream;
 
 pub use layout::{MAX_INLINE, MAX_USER_KEY, MAX_USER_VALUE, MIN_CHUNK};
 pub use maintain::{MaintainOptions, Maintained, Purged};
+pub use stream::{ValueReader, ValueWriter};
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -52,6 +54,9 @@ pub struct BlobKvConfig {
     pub max_value: usize,
     /// Storage calls in flight for one client call.
     pub concurrency: usize,
+    /// Chunks in flight for one [`ValueWriter`] or [`ValueReader`]. Each
+    /// takes up to this many times `chunk_size` of memory.
+    pub stream_chunks: usize,
     /// Age at which an unreferenced chunk counts as abandoned. A put that
     /// takes longer than half of this fails instead of publishing. Must
     /// exceed the worst clock skew and storage timeout combined.
@@ -70,6 +75,7 @@ impl BlobKvConfig {
             max_key: 128,
             max_value: MAX_USER_VALUE,
             concurrency: 64,
+            stream_chunks: 16,
             write_grace: Duration::from_secs(600),
             clock: system_clock(),
         }
@@ -83,6 +89,7 @@ impl BlobKvConfig {
             && self.max_key <= MAX_USER_KEY
             && self.max_value <= MAX_USER_VALUE
             && self.concurrency > 0
+            && self.stream_chunks > 0
             && !self.write_grace.is_zero();
         if valid {
             Ok(())
@@ -416,7 +423,8 @@ impl<S: ChunkStore> BlobKvClient<S> {
         }
     }
 
-    async fn store_chunk(&self, chunk: &Packed) -> Result<()> {
+    /// The version of the new chunk, unless the reply that had it was lost.
+    async fn store_chunk(&self, chunk: &Packed) -> Result<Option<ChunkVer>> {
         let mut uncertain = None;
         for _ in 0..ATTEMPTS {
             let id = layout::chunk_id(&self.config.table, chunk.stamp);
@@ -424,9 +432,9 @@ impl<S: ChunkStore> BlobKvClient<S> {
                 .store
                 .put(chunk.chain, id, chunk.bytes.clone(), Expect::Absent);
             match put.await {
-                Ok(Decision::Applied(_)) => return Ok(()),
+                Ok(Decision::Applied(version)) => return Ok(Some(version)),
                 // Only a lost reply explains finding our own unique name.
-                Ok(Decision::Conflict) if uncertain.is_some() => return Ok(()),
+                Ok(Decision::Conflict) if uncertain.is_some() => return Ok(None),
                 Ok(Decision::Conflict) => {
                     return Err(ThreeFsError::new(
                         StatusCode::AlreadyExists,
