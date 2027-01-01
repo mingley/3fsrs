@@ -594,10 +594,13 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "futures-util",
+ "threefs-chunk",
  "threefs-client",
  "threefs-core",
  "threefs-ec",
  "threefs-meta",
+ "threefs-mgmtd",
+ "threefs-net",
  "threefs-proto",
  "threefs-storage",
  "tokio",

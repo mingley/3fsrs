@@ -14,7 +14,7 @@ not its business. The [metadata service](METADATA.md) collects those itself.
 
 **Status.** `threefs gc-worker` works on a running cluster, as one pass or as a
 daemon, and on a local directory. It evicts by last use on a cluster. [Timings](#speed-of-a-pass) exist for
-tables of up to 100,000 blobs on one machine, not for several machines.
+tables of up to 300,000 blobs on one machine, not for several machines.
 
 ```sh
 export THREEFS_CERTIFICATE_DIR=worker-1    # if the cluster has certificates
@@ -142,8 +142,7 @@ of 256 KiB, two before the change and two after, alternating:
 Later passes gain nothing here, because a server remembers
 [block checksums](READ_DESIGN.md#parts-of-large-values) for about 120 GB of large
 values per replica. By design, replicas with more data than that forget and would
-load whole values on every pass. No replica that large was tried. Neither was one
-whose data had left the page cache, where a survey should save the most.
+load whole values on every pass. No replica that large was tried.
 
 - **What a survey does not check:** the checksum of the whole value. Metadata of
   a blob has a checksum of its own, and whatever fails that is read again in the
@@ -155,6 +154,33 @@ whose data had left the page cache, where a survey should save the most.
 With passes back to back, which is far more than any real schedule, the median
 delay of reads rose by 0.6 to 1.8 ms and that of writes by 4 to 7 ms, with either
 way of listing. Two runs cannot tell the two apart.
+
+**More data than memory.** The three storage servers shared 2.5 GiB, and 1.75 GiB
+for the second run with small blobs. Their own caches took about 1.1 GiB of that.
+Four chains of three copies, on one fast disk (3 GB/s). Each line has two runs:
+
+| Table | On disk | Pass, steady | First after a restart | Read from disk per steady pass |
+| --- | --- | --- | --- | --- |
+| 16,000 blobs of 256 KiB | about 12 GB | 0.21 to 0.35 s | 0.37 and 0.39 s | 65 to 146 MiB |
+| 300,000 blobs of 1000 bytes | 3.6 GB | 1.2 to 1.6 s | 1.5 and 1.7 s | 184 to 616 MiB |
+
+The cached data of the servers was dropped before the restart. A pass thus costs
+5 to 25 µs for each blob, in memory or not. Evicting half of the table took 2.5
+and 2.7 s for the large blobs, and 24.7 and 23.8 s for the small ones.
+
+Client delays over both runs, as p50 / p99 in milliseconds. Eviction of large blobs
+has only one run, because the benchmark itself failed in the other.
+
+| Calls | Alone | Passes back to back | Evicting |
+| --- | --- | --- | --- |
+| Reads of 256 KiB, 500/s | 2.4 to 2.5 / 6.2 to 8.5 | 2.2 to 2.9 / 6.7 to 8.1 | 2.4 / 8.3 |
+| Writes of 256 KiB, 50/s | 3.9 to 4.1 / 6.8 to 19.9 | 5.2 to 6.0 / 9.3 to 11.2 | 3.9 / 30.8 |
+| Reads of 1000 bytes, 1000/s | 0.9 to 1.1 / 1.7 to 1.9 | 1.2 to 1.3 / 2.3 to 2.7 | 2.1 to 2.4 / 6.4 to 6.5 |
+| Writes of 1000 bytes, 100/s | 2.2 to 2.3 / 3.2 | 2.9 to 3.3 / 4.7 to 5.7 | 7.9 / 16.1 to 16.7 |
+
+A slower disk would change this, above all for small blobs, where a pass reads a
+block of 4 KiB for most of them. Scans for orphaned file chunks list in the same
+way, but were not timed.
 
 Every removal is a durable write, so eviction takes longer than a scan. Evicting
 30,000 of 60,000 blobs of 1000 bytes, one run each, by removals at once per chain
@@ -203,6 +229,9 @@ limit.
   replica served outlives newer ones, passes do not count as reads, an orphaned
   chunk goes while the files next to it stay, and the daemon outlives a killed
   storage server.
+- Storage servers that forget removals during a pass. In one test another client
+  removes, replaces and recreates blobs between their listing and their removal.
+  In another, two collectors, three clients and constant forgetting race.
 - Striped blobs on durable chains. The fragments go once their keys are evicted.
 
 Eleven deliberate defects, such as asking only one replica, ignoring a restart or

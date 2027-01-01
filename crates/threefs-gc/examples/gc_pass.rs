@@ -6,18 +6,23 @@
 //! storage servers from it, each a process of its own, with four chains over
 //! all three servers. It fills a table, times a few passes, restarts the storage
 //! servers and times a pass again, because they then know nothing about the data
-//! any more. It is still in the page cache, though. After that it compares windows of the same
-//! client load, READS and WRITES per second, with and without `threefs
+//! any more. After that it compares windows of the same client load, READS and WRITES per second, with and without `threefs
 //! gc-worker cache` running. The load is paced and each latency counts from
 //! the time at which the call was due, so a stall delays all calls behind it.
 //! PAIRS windows of each kind alternate. The last one evicts half of the table,
-//! with any OPTION for the collector. DIR is created and
-//! left behind. Everything shares one machine, and so its processors and disk.
+//! with any OPTION for the collector. DIR is created and left behind. Everything
+//! shares one machine, and so its processors and disk.
+//!
+//! The data is normally in the page cache. To prevent that, set GC_PASS_CGROUP to
+//! the directory of a cgroup (version 1) whose `memory.limit_in_bytes` is far
+//! below the size of the table. The storage servers run in it, and what it holds
+//! is dropped at the restart. The bytes that they read from the disk are
+//! reported for each pass, and include those of clients at the same time.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +53,8 @@ impl Drop for Process {
 struct Site<'a> {
     binary: &'a str,
     dir: &'a Path,
+    /// Limits the memory of the storage servers.
+    group: Option<PathBuf>,
 }
 
 impl Site<'_> {
@@ -82,8 +89,12 @@ impl Site<'_> {
         }
     }
 
-    fn serve_owned(&self, args: &[String]) -> Process {
-        self.serve(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    fn serve_storage(&self, args: &[String]) -> Process {
+        let server = self.serve(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        if let Some(group) = &self.group {
+            fs::write(group.join("cgroup.procs"), server.0.id().to_string()).unwrap();
+        }
+        server
     }
 
     fn serve(&self, args: &[&str]) -> Process {
@@ -135,7 +146,10 @@ fn start(site: &Site, max_chunk_kib: &str) -> (String, Process, Vec<Vec<String>>
         args.extend(["--client", &addresses[at - 1], "--peer", &addresses[at]]);
         commands.push(args.into_iter().map(str::to_owned).collect());
     }
-    let servers = commands.iter().map(|args| site.serve_owned(args)).collect();
+    let servers = commands
+        .iter()
+        .map(|args| site.serve_storage(args))
+        .collect();
     for chain in 1..=CHAINS {
         // Another server leads each chain.
         let targets: Vec<_> = (0..SERVERS)
@@ -150,6 +164,18 @@ fn start(site: &Site, max_chunk_kib: &str) -> (String, Process, Vec<Vec<String>>
     let table = r#"{"SetTable":{"id":1,"chains":[1,2,3,4]}}"#;
     site.call(&["mgmtd", "send", &managers], table);
     (managers, manager, commands, servers)
+}
+
+/// What these processes have read from the disk so far.
+fn disk_reads(processes: &[u32]) -> u64 {
+    let read = |id: &u32| {
+        let counters = fs::read_to_string(format!("/proc/{id}/io")).unwrap_or_default();
+        let line = counters
+            .lines()
+            .find_map(|l| l.strip_prefix("read_bytes: "));
+        line.map_or(0, |bytes| bytes.parse().unwrap())
+    };
+    processes.iter().map(read).sum()
 }
 
 fn cache(cluster: &Cluster, table: &str) -> Result<Arc<Cache>> {
@@ -272,6 +298,7 @@ fn main() -> Result<()> {
     let site = Site {
         binary,
         dir: Path::new(dir),
+        group: std::env::var_os("GC_PASS_CGROUP").map(PathBuf::from),
     };
     let (managers, _manager, commands, mut servers) = start(&site, max_chunk_kib);
     let runtime = tokio::runtime::Runtime::new()?;
@@ -311,8 +338,9 @@ fn main() -> Result<()> {
         let half = format!("--max-bytes={}", blobs / 2 * len);
         let pairs = rate(2, 3);
         let options: Vec<_> = rates.iter().skip(3).map(String::as_str).collect();
-        let gc = |limit: &str| {
-            let begun = Instant::now();
+        let ids = |servers: &[Process]| servers.iter().map(|s| s.0.id()).collect::<Vec<_>>();
+        let gc = |processes: &[u32], limit: &str| {
+            let (begun, before) = (Instant::now(), disk_reads(processes));
             let report = site.call(
                 &[&["gc-worker", "cache", &target, "t", limit][..], &options].concat(),
                 "",
@@ -320,17 +348,38 @@ fn main() -> Result<()> {
             let line = |name| report.lines().find(|l| l.trim().starts_with(name));
             let found = [line("blobs:"), line("evicted:")].map(Option::unwrap_or_default);
             let found = found.map(str::trim).join(" ");
-            eprintln!("pass of {:.2?}: {found}", begun.elapsed());
+            let read = (disk_reads(processes) - before) >> 20;
+            eprintln!(
+                "pass of {:.2?}: {found} {read} MiB from disk",
+                begun.elapsed()
+            );
         };
+        let processes = ids(&servers);
         for _ in 0..3 {
-            gc("--max-age=100000000");
+            gc(&processes, "--max-age=100000000");
         }
         servers.clear();
-        servers.extend(commands.iter().map(|args| site.serve_owned(args)));
+        if let Some(group) = &site.group {
+            fs::write(group.join("memory.force_empty"), "0").unwrap();
+        }
+        servers.extend(commands.iter().map(|args| site.serve_storage(args)));
         // Until they serve all chains again.
         tokio::time::sleep(Duration::from_secs(10)).await;
         eprint!("after a restart: ");
-        gc("--max-age=100000000");
+        let processes = &ids(&servers)[..];
+        gc(processes, "--max-age=100000000");
+        // The servers have forgotten what was used last. The load below reads the
+        // newer half, so let the older one go first in the end.
+        let newer: Vec<_> = (blobs / 2..blobs).collect();
+        for some in newer.chunks(64) {
+            let reads = some.iter().map(|&n| ReadBlob {
+                key: key(n),
+                len_hint: 0,
+            });
+            for blob in load.table.read(&reads.collect::<Vec<_>>()).await {
+                blob?;
+            }
+        }
         println!("window,turn,kind,calls,p50_ms,p99_ms,max_ms");
         load.window("warmup", 0).await;
         for pair in 0..pairs {
@@ -344,7 +393,7 @@ fn main() -> Result<()> {
                     let (stop, stopped) = std::sync::mpsc::channel::<()>();
                     scope.spawn(move || {
                         while stopped.try_recv().is_err() {
-                            gc("--max-age=100000000");
+                            gc(processes, "--max-age=100000000");
                         }
                     });
                     let window = load.window("with_gc", turn);
@@ -356,7 +405,7 @@ fn main() -> Result<()> {
             }
         }
         std::thread::scope(|scope| {
-            scope.spawn(|| gc(&half));
+            scope.spawn(|| gc(processes, &half));
             let window = load.window("evicting", 2 * pairs + 1);
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(window);
