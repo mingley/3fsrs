@@ -245,6 +245,23 @@ limit.
   back 80 to 86 s after the removals. Storage remembers removals for a minute there.
   An audit with its own reading of the key formats finds any chunk without an
   owner, any stripe that lacks a fragment and any difference between replicas.
+- Full disks with faults: `faults_on_full_disks_lose_no_data_and_no_space` in
+  [reclaim_faults.rs](../crates/threefs-cli/tests/reclaim_faults.rs), run with
+  `--ignored`, Linux only. Six writers keep files, cached blobs and key-value
+  blobs on four storage servers with sixteen targets of 160 MiB. Two erasure
+  coding workers, four collector daemons and the collectors in the test itself run
+  at the same time, while servers, workers and daemons are killed, paused and
+  restarted, targets are disabled and disks are taken away. Afterwards everything
+  confirmed has to be there, every chunk needs an owner, and once all is removed,
+  every replica needs all its space back. Four runs of 10 minutes each, with seeds
+  11 to 14 and 579 faults together, all passed. The replicated targets were 70% in
+  use on average and 90% at most, and writers were refused 21,695 times. All space
+  was back 212 to 222 s after the removals, of which 150 s is the wait for parts of
+  unfinished blobs. Short runs prove little: a planted defect, an erasure coding
+  worker that does not wait for unfinished stripes, lost a file in one of two
+  runs of 45 seconds, and the other run was stopped before its last checks. Another,
+  collectors that do not wait for unfinished cached blobs, went unnoticed in two
+  such runs, also stopped before the end.
 - Striped blobs on durable chains. The fragments go once their keys are evicted.
 
 Eleven deliberate defects, such as asking only one replica, ignoring a restart or
