@@ -6,7 +6,6 @@
 #
 # JOBS=N          runs at the same time (1)
 # REPLICAS=N      check N more times, each with another storage server down (4)
-# BUSY=1          replicas have to catch up while the workers go on
 # RESULTS=DIR     where reports go (target/faults)
 #
 # A seed decides which faults happen, but not how the processes react, so a
@@ -23,7 +22,7 @@ program=$(cargo test --release --locked -p threefs-cli --all-features --test fau
     --no-run --message-format=json |
     sed -n 's/.*"executable":"\([^"]*\/faults-[^"]*\)".*/\1/p')
 export THREEFS_FAULT_SECONDS=$seconds THREEFS_FAULT_REPLICAS=${REPLICAS:-4}
-export THREEFS_FAULT_BUSY=${BUSY:-0} program results
+export program results
 
 one() {
     report=$results/seed-$1.log

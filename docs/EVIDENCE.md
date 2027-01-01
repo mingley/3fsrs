@@ -50,10 +50,15 @@ check with each storage server down.
 A planted defect, a client that reports a failed chunk write as done, was found in
 one of two runs of 30 seconds. So one short run proves little.
 
+On 2027-01-01 at f8c54ce, `bench/faults.sh 300 40 150` passed all 40 seeds on one
+machine with 4 CPUs: 1,825 faults, 3.3 million operations and 752,000 confirmed
+syncs. The slowest operation took 51 s, with several servers down at once. Earlier
+runs found a replica that never caught up with busy keys, a time limit in the
+client that started again at every step, and a mount that ran out of stack in debug
+builds. All three are fixed.
+
 Not covered: a killed process does not lose what the kernel holds, so missing disk
 syncs stay unnoticed here. Everything runs on one machine without network faults.
-Known problem: a replica may not catch up while its keys change all the time
-(`BUSY=1`).
 
 ### Core primitives
 

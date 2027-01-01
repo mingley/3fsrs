@@ -28,15 +28,9 @@ fn nothing_confirmed_is_lost_while_everything_fails() {
     };
     let mut load = Load::start(&site, seed, WORKERS);
     site.torment(Duration::from_secs(seconds));
-    // With `THREEFS_FAULT_BUSY=1`, replicas have to catch up while the workers
-    // go on. That is not in the ordinary test, because today a replica may
-    // never catch up with keys that change all the time.
-    if number("THREEFS_FAULT_BUSY", 0) == 1 {
-        site.heal(Duration::from_secs(240));
-    }
-    site.relent();
-    let done = load.finish(Duration::from_secs(120)).unwrap();
+    // Replicas have to catch up while the workers go on.
     site.heal(Duration::from_secs(240));
+    let done = load.finish(Duration::from_secs(120)).unwrap();
     println!("{} faults, {done}", site.faults);
 
     // Nothing may fail any more, and a new mount knows nothing from before.
