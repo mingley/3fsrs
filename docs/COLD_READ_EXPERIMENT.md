@@ -188,8 +188,9 @@ between reads, gave the same ordering for the pool and `uring` at 4 KiB.
   of the replica's 64 MiB cache would go to disk each time. The benchmark leaves
   that open. The service has a policy for it, described below.
 * Registered buffers stay pinned and count against `RLIMIT_MEMLOCK` for a user
-  without `CAP_IPC_LOCK`. Containers often forbid io_uring altogether. Setup
-  reports either as an error so that the caller can fall back.
+  without `CAP_IPC_LOCK`. Here that is an error. The storage service reads
+  without registration instead, as described below. Containers often forbid
+  io_uring altogether, and then the caller falls back to the pool.
 * The current replica copies the value once more into its reply. This experiment
   stops before that and does not include the network.
 
@@ -222,11 +223,12 @@ CPU covers the client too.
 | 64 KiB | 64 | 14,828 | 18,325 | 1.24 | 6,815 | 8,210 | 155 | 112 |
 | 512 KiB | 16 | 2,511 | 3,107 | 1.24 | 9,026 | 7,978 | 802 | 638 |
 
-p99 at 64 KiB got worse. That was not explained.
+p99 at 64 KiB got worse here. That was not explained. It did not happen on
+networked servers, and this setup was not measured again.
 
 **Repeated reads.** Direct reads alone would leave a working set on disk that is
 larger than the replica cache but fits in memory. So only the first read of an extent
-bypasses the page cache. The next one within roughly 65,000 other extents reads
+bypasses the page cache. (Reads of up to 8 KiB no longer do. See the next section.) The next one within roughly 65,000 other extents reads
 through it, still without a thread. Random keys after a cold start, two runs per build:
 
 | Value | Data per replica | First second, pool | First second, io_uring | Eighth second, pool | Eighth second, io_uring |
@@ -241,12 +243,60 @@ is read again comes from the disk twice. Reads of hot keys did not change
 
 These runs used the local chain before it was merged with disk failure detection. On
 networked servers each such read also gets its own task, so that a hung disk is still
-noticed after its caller has gone. The speed of that path was not measured.
+noticed after its caller has gone. The next section measures that path.
 
 A read takes effect when it finds a clean version under the key lock, and the chunk
 handle then pins those bytes, so the lock is not held during the disk read. The
 result is cached only if that version is still the committed one. Each engine that
-serves such reads pins 20 MiB of buffers.
+serves such reads holds 20 MiB of buffers.
+
+## On networked storage servers
+
+Three storage servers in one process, clients in another, over loopback TCP. Every
+read misses the replica cache and the page cache. Medians of four runs per build,
+alternating which goes first. CPU is that of the servers only.
+
+| Value | Callers | Reads/s, pool | Reads/s, io_uring | Ratio | p99 pool, us | p99 io_uring, us | CPU pool, us | CPU io_uring, us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 7,978 | 8,483 | 1.06 | 239 | 219 | 84 | 78 |
+| 4 KiB | 16 | 43,863 | 51,859 | 1.18 | 980 | 802 | 57 | 45 |
+| 4 KiB | 64 | 49,113 | 72,145 | 1.47 | 3,117 | 2,197 | 54 | 38 |
+| 4 KiB | 256 | 49,353 | 83,560 | 1.69 | 12,167 | 6,947 | 54 | 35 |
+| 64 KiB | 16 | 19,712 | 19,822 | 1.01 | 1,402 | 1,395 | 96 | 84 |
+| 64 KiB | 64 | 21,666 | 28,960 | 1.34 | 5,378 | 4,329 | 92 | 71 |
+| 64 KiB | 256 | 29,446 | 41,335 | 1.40 | 18,685 | 12,718 | 90 | 68 |
+| 512 KiB | 16 | 3,635 | 5,140 | 1.41 | 6,569 | 5,622 | 435 | 325 |
+| 512 KiB | 64 | 4,171 | 6,887 | 1.65 | 27,572 | 20,990 | 448 | 310 |
+
+Random keys after a cold start, two runs per build, reads per second:
+
+| Value | Callers | First second, pool | First second, io_uring | Sixth second, pool | Sixth second, io_uring |
+|---|---:|---:|---:|---:|---:|
+| 64 KiB | 64 | 34.0k, 36.3k | 36.9k, 37.3k | 48.1k, 48.1k | 55.6k, 55.6k |
+| 512 KiB | 16 | 7.2k, 7.0k | 6.0k, 6.0k | 8.7k, 8.9k | 9.0k, 8.8k |
+
+So the slow warm-up remains at 512 KiB, at about 16% for the first second.
+
+**Small reads fill the page cache at once.** Going through the page cache on the
+first read, still on the ring, was faster at 4 KiB in three runs per variant: 8,766
+against 7,369 reads/s with one caller and 72,579 against 66,533 with 64. At 8 and
+16 KiB it made no difference beyond noise, and at 32 KiB and above direct reads won,
+30,354 against 19,914 at 64 KiB with 64 callers. So reads that fit the 8 KiB buffers
+fill the page cache the first time, and larger ones the second time.
+
+**Registration is optional.** Most servers do not run as root, and the usual limit on
+locked memory is 8 MiB. Registering 20 MiB then failed, and the service silently used
+the pool. Now it reads into the same buffers unregistered. In four alternating runs
+that was within 4% of registered buffers, except at 64 KiB with 64 callers, where
+registered ones were 10% faster and had a 19% lower p99, and at 512 KiB with 64
+callers, where their p99 was 23% lower. To get registered buffers, raise the limit
+(`LimitMEMLOCK=` in systemd) by 20 MiB per storage target.
+
+**Tried and dropped:** watching for hung disks without a task per read gained 1 to 4%,
+which is within noise and not worth the extra code.
+
+Not measured: separate hosts, a real network, and a fast NVMe drive. All of this ran on
+the virtual disk described under Method.
 
 ## Reproduce
 
@@ -266,4 +316,6 @@ For the storage service, build this with and without the feature and alternate:
 ```sh
 cargo run --release --locked -p threefs-storage --features io-uring --example cold_reads -- cold 4096 4000 64 5
 cargo run --release --locked -p threefs-storage --features io-uring --example cold_reads -- repeat 65536 4000 64 8
+cargo run --release --locked -p threefs-storage --features io-uring --example networked_reads -- cold 4096 20000 1 1 16 64 256
+cargo run --release --locked -p threefs-storage --features io-uring --example networked_reads -- repeat 524288 800 6 16
 ```

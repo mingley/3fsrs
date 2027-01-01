@@ -43,8 +43,12 @@ impl Fixture {
     /// `None` where the kernel or container has no io_uring. The callers then
     /// have nothing to compare, exactly as in production.
     fn reader(&self) -> Option<ExtentReader> {
+        self.reader_with(true)
+    }
+
+    fn reader_with(&self, register: bool) -> Option<ExtentReader> {
         let direct = open_direct(&self.path).ok()?;
-        match ExtentReader::new(File::open(&self.path).unwrap(), direct) {
+        match ExtentReader::with(File::open(&self.path).unwrap(), direct, register) {
             Ok(reader) => Some(reader),
             Err(error) => {
                 eprintln!("skipped, no io_uring: {error}");
@@ -70,7 +74,7 @@ fn is_cached(file: &Fixture, offset: u64) -> bool {
 }
 
 #[test]
-fn only_a_repeated_read_fills_the_page_cache() {
+fn small_and_repeated_reads_fill_the_page_cache() {
     let file = Fixture::new("repeat");
     let Some(reader) = file.reader() else { return };
     file.evict();
@@ -84,10 +88,14 @@ fn only_a_repeated_read_fills_the_page_cache() {
         if !is_cached(&file, 1 << 20) {
             return;
         }
-        for (read, cached) in [(1, false), (2, true)] {
-            let got = reader.read(8192, 5000, Arc::new(())).await.unwrap();
-            assert!(got[..] == file.data[8192..][..5000]);
-            assert_eq!(is_cached(&file, 8192), cached, "after read {read}");
+        for (offset, len, cached) in [
+            (8192, 5000, true),
+            (1 << 19, 20_000, false),
+            (1 << 19, 20_000, true),
+        ] {
+            let got = reader.read(offset, len, Arc::new(())).await.unwrap();
+            assert!(got[..] == file.data[offset as usize..][..len]);
+            assert_eq!(is_cached(&file, offset), cached, "{len} at {offset}");
         }
     });
 }
@@ -117,8 +125,20 @@ fn eventually(condition: impl Fn() -> bool) {
 
 #[test]
 fn reads_match_at_any_offset_and_length_cold_and_cached() {
-    let file = Fixture::new("match");
-    let Some(reader) = file.reader() else { return };
+    reads_match(true);
+}
+
+/// As on a server whose limit on locked memory is too low.
+#[test]
+fn reads_match_without_registered_buffers() {
+    reads_match(false);
+}
+
+fn reads_match(register: bool) {
+    let file = Fixture::new(&format!("match-{register}"));
+    let Some(reader) = file.reader_with(register) else {
+        return;
+    };
     block_on(async {
         for len in [
             0,

@@ -53,10 +53,14 @@ impl ExtentReader {
     /// `open_direct`. Fails where the kernel lacks or forbids io_uring, or will
     /// not pin the buffers.
     pub fn new(buffered: File, direct: File) -> io::Result<Self> {
+        Self::with(buffered, direct, true)
+    }
+
+    pub(crate) fn with(buffered: File, direct: File, register: bool) -> io::Result<Self> {
         let small = Arena::new(SMALL.0, SMALL.1);
         let large = Arena::new(LARGE.0, LARGE.1);
         let files = [direct, buffered.try_clone()?];
-        let driver = Driver::start(files, vec![small.clone(), large.clone()])?;
+        let driver = Driver::start(files, vec![small.clone(), large.clone()], register)?;
         Ok(Self {
             buffered,
             recent: Recent::default(),
@@ -69,8 +73,9 @@ impl ExtentReader {
     /// Read exactly `len` bytes. They must not change while `pin` is held.
     /// Waits for a buffer when too many reads are in progress.
     ///
-    /// The first read from disk bypasses the page cache. A repeated one fills
-    /// it, so a working set that fits in memory ends up there.
+    /// Small reads from disk fill the page cache. The first large one of an
+    /// extent bypasses it, which is much faster, and a repeated one fills it. So
+    /// a working set that fits in memory ends up there.
     pub async fn read(&self, offset: u64, len: usize, pin: Pin) -> io::Result<Buffer> {
         if len > MAX_READ {
             return Err(ErrorKind::Unsupported.into());
@@ -86,7 +91,8 @@ impl ExtentReader {
         let mut slot = arena.acquire().await;
         if !cache::copy(&self.buffered, &mut slot[range.clone()], offset) {
             let start = offset - lead as u64;
-            let source = if self.recent.insert(offset) {
+            let small = range.end <= SMALL.1;
+            let source = if small || self.recent.insert(offset) {
                 CACHED
             } else {
                 DIRECT

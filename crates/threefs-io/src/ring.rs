@@ -1,4 +1,4 @@
-//! Direct reads through io_uring into registered buffers.
+//! Direct reads through io_uring, into registered buffers where allowed.
 #![allow(unsafe_code)]
 
 use std::fs::File;
@@ -31,6 +31,8 @@ struct Ring {
     ops: Vec<Option<Op>>,
     live: usize,
     wake: Option<OwnedFd>,
+    /// Whether the kernel has the buffers registered.
+    registered: bool,
     // Declared last: buffers and file outlive the ring that refers to them.
     _files: [File; 2],
     arenas: Vec<Arc<Arena>>,
@@ -38,15 +40,22 @@ struct Ring {
 
 impl Ring {
     /// `file` must be open for direct reads.
-    fn new(files: [File; 2], arenas: Vec<Arc<Arena>>) -> io::Result<Self> {
+    fn new(files: [File; 2], arenas: Vec<Arc<Arena>>, register: bool) -> io::Result<Self> {
         let iovecs: Vec<_> = arenas.iter().flat_map(|a| a.iovecs()).collect();
         // One entry per buffer and one for the wakeup, so the queue never fills.
         let io = IoUring::builder()
             .setup_single_issuer()
             .setup_defer_taskrun()
             .build(iovecs.len() as u32 + 1)?;
+        // Registered buffers are locked memory, which is limited for a server
+        // that does not run as root. Plain reads are only slightly slower.
         // SAFETY: the arenas outlive the ring, which holds an `Arc` to each.
-        unsafe { io.submitter().register_buffers(&iovecs)? };
+        let registered = register
+            && match unsafe { io.submitter().register_buffers(&iovecs) } {
+                Ok(()) => true,
+                Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => false,
+                Err(e) => return Err(e),
+            };
         io.submitter()
             .register_files(&[files[DIRECT].as_raw_fd(), files[CACHED].as_raw_fd()])?;
         Ok(Self {
@@ -54,6 +63,7 @@ impl Ring {
             ops: iovecs.iter().map(|_| None).collect(),
             live: 0,
             wake: None,
+            registered,
             _files: files,
             arenas,
         })
@@ -107,15 +117,19 @@ impl Ring {
         let Op { request, done } = self.ops[index].as_ref().expect("a queued read");
         // Direct I/O needs whole blocks. The slot has room for the last one.
         let len = request.len.next_multiple_of(PAGE) - done;
-        let entry = opcode::ReadFixed::new(
-            types::Fixed(request.source as u32),
-            request.slot.as_ptr().wrapping_add(*done),
-            len as u32,
-            index as u16,
-        )
-        .offset(request.offset + *done as u64)
-        .build()
-        .user_data(index as u64);
+        let file = types::Fixed(request.source as u32);
+        let to = request.slot.as_ptr().wrapping_add(*done);
+        let offset = request.offset + *done as u64;
+        let entry = if self.registered {
+            opcode::ReadFixed::new(file, to, len as u32, index as u16)
+                .offset(offset)
+                .build()
+        } else {
+            opcode::Read::new(file, to, len as u32)
+                .offset(offset)
+                .build()
+        };
+        let entry = entry.user_data(index as u64);
         // SAFETY: `ops` keeps the slot until the completion is reaped, and
         // `Drop` waits for every read. `Driver::read` checked that the rounded
         // range lies inside that slot.
@@ -220,8 +234,9 @@ pub struct Driver {
 
 impl Driver {
     /// Fails where the kernel forbids or lacks io_uring. Callers can then use
-    /// the blocking pool.
-    pub fn start(files: [File; 2], arenas: Vec<Arc<Arena>>) -> io::Result<Self> {
+    /// the blocking pool. `register` asks for registered buffers, and is only
+    /// a wish: a limit on locked memory can rule them out.
+    pub fn start(files: [File; 2], arenas: Vec<Arc<Arena>>, register: bool) -> io::Result<Self> {
         // SAFETY: takes no pointers. The result is checked before use.
         let event = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if event < 0 {
@@ -240,7 +255,7 @@ impl Driver {
         // The ring belongs to the thread that creates it.
         let thread = thread::Builder::new().name("uring".into()).spawn(move || {
             let ring = theirs.event.try_clone().and_then(|event| {
-                let mut ring = Ring::new(files, buffers)?;
+                let mut ring = Ring::new(files, buffers, register)?;
                 ring.wake_on(event);
                 Ok(ring)
             });
