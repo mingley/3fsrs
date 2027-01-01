@@ -2,29 +2,31 @@
 //! [`StoragePeerService`] on each other. Methods 98 to 119 belong to the
 //! private replication RPCs of the storage crate, which carry raw images.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, Result,
     ThreeFsError,
 };
 
 use super::RpcRequest;
-use super::wire::Body;
+use super::wire::{Body, Reader, Writer};
 use crate::{MessagePacket, ServiceId, invalid};
 
 // A tag byte, then the fields of that variant.
 macro_rules! choice {
     ($(#[$doc:meta])* $name:ident {
-        $($(#[$note:meta])* $variant:ident $(($($field:ident: $ty:ty),+))? = $tag:literal),+ $(,)?
+        $($(#[$note:meta])* $variant:ident $(($($field:ident: $ty:ty),+))?
+            = $tag:literal $(since $since:literal)?),+ $(,)?
     }) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub enum $name { $($(#[$note])* $variant $(($($ty),+))?),+ }
 
         impl Body for $name {
-            fn write(&self, out: &mut BytesMut) -> Result<()> {
+            fn write(&self, out: &mut Writer) -> Result<()> {
                 match self {
                     $(Self::$variant $(($($field),+))? => {
+                        $(out.need($since);)?
                         <u8 as Body>::write(&$tag, out)?;
                         $($($field.write(out)?;)+)?
                     })+
@@ -32,11 +34,20 @@ macro_rules! choice {
                 Ok(())
             }
 
-            fn read(input: &mut Bytes) -> Result<Self> {
+            fn read(input: &mut Reader) -> Result<Self> {
                 Ok(match u8::read(input)? {
                     $($tag => Self::$variant $(($(<$ty as Body>::read(input)?),+))?,)+
                     _ => return Err(invalid("unknown RPC variant")),
                 })
+            }
+
+            #[cfg(test)]
+            fn sample(seed: &mut crate::services::golden::Seed) -> Self {
+                let known = [$((1_u8 $(.max($since))?, $tag)),+];
+                match seed.choose(&known) {
+                    $($tag => Self::$variant $(($(<$ty as Body>::sample(seed)),+))?,)+
+                    _ => unreachable!(),
+                }
             }
         }
     };

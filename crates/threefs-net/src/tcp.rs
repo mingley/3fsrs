@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_proto::MessagePacket;
+use threefs_proto::{MessagePacket, protocol};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::auth::{Identity, Peer, Role, Security, Stream};
+use crate::auth::{Identity, Opened, Peer, Role, Security, Stream};
 use crate::metrics::{CONNECTIONS, MADE, SERVED, outcome};
 use crate::{Clock, Transport, validate_response};
 
@@ -206,6 +206,9 @@ pub struct TcpTransport {
     local: NodeId,
     peer: NodeId,
     start: Instant,
+    /// What both sides speak. If the server restarted while the connections
+    /// opened, the lower number, which the later build understands as well.
+    protocol: u8,
     group: Arc<Group>,
 }
 
@@ -222,15 +225,10 @@ impl TcpTransport {
         addr: SocketAddr,
         connections: usize,
     ) -> Result<Self> {
-        check_count(connections)?;
-        let mut streams = Vec::with_capacity(connections);
-        for _ in 0..connections {
-            let stream = timeout(DEFAULT_TIMEOUT, connect(addr))
-                .await
-                .map_err(|_| expired())??;
-            streams.push((Stream::Plain(stream), Peer::Trusted));
-        }
-        Ok(Self::from_streams(local, peer, streams))
+        let trusting = Security::trusted_network();
+        // Nobody proves this role there.
+        let role = Role::Client;
+        Self::connect_secure(&trusting, local, peer, false, role, addr, connections).await
     }
 
     /// Like [`TcpTransport::connect_many`], but check who answers and prove
@@ -262,15 +260,18 @@ impl TcpTransport {
         Ok(Self::from_streams(local, peer, streams))
     }
 
-    fn from_streams(local: NodeId, peer: NodeId, streams: Vec<(Stream, Peer)>) -> Self {
+    fn from_streams(local: NodeId, peer: NodeId, streams: Vec<Opened>) -> Self {
+        let numbers = streams.iter().map(|(.., number)| *number);
+        let protocol = numbers.min().unwrap_or(protocol::OLDEST);
         Self {
             local,
             peer,
             start: Instant::now(),
+            protocol,
             group: Arc::new(Group {
                 connections: streams
                     .into_iter()
-                    .map(|(stream, peer)| Connection::open(stream, peer))
+                    .map(|(stream, peer, _)| Connection::open(stream, peer))
                     .collect(),
                 reply: AtomicUsize::new(0),
             }),
@@ -283,6 +284,13 @@ impl TcpTransport {
     pub fn is_connected(&self) -> bool {
         let connections = &self.group.connections;
         connections.iter().any(|c| !c.outgoing.is_closed())
+    }
+
+    /// The [protocol number](protocol) for messages to this peer. It cannot
+    /// change, as a restarted peer needs a new connection.
+    #[must_use]
+    pub fn protocol(&self) -> u8 {
+        self.protocol
     }
 
     async fn exchange(
@@ -356,6 +364,7 @@ impl Transport for TcpTransport {
                 "expected RPC request",
             ));
         }
+        msg.header.check_peer(self.protocol)?;
         let deadline = match msg.header.deadline_micros {
             0 => Instant::now() + DEFAULT_TIMEOUT,
             us => self
@@ -521,7 +530,7 @@ impl TcpServer {
             }
             client.set_nodelay(true)?;
             server.set_nodelay(true)?;
-            clients.push((Stream::Plain(client), Peer::Trusted));
+            clients.push((Stream::Plain(client), Peer::Trusted, protocol::CURRENT));
             accepted.push(server);
         }
         drop(listener);
@@ -532,7 +541,13 @@ impl TcpServer {
         for stream in accepted {
             let (reader, writer) = stream.into_split();
             let (handler, slots) = (Arc::clone(&handler), Arc::clone(&slots));
-            streams.spawn(serve(reader, writer, Peer::Trusted, handler, slots));
+            streams.spawn(serve(
+                reader,
+                writer,
+                (Peer::Trusted, protocol::CURRENT),
+                handler,
+                slots,
+            ));
         }
         // Aborting this task drops the set and with it every connection.
         let task = tokio::spawn(async move { while streams.join_next().await.is_some() {} });
@@ -655,7 +670,7 @@ where
     Fut: Future<Output = Result<MessagePacket>> + Send + 'static,
 {
     stream.set_nodelay(true).map_err(broken)?;
-    let (stream, peer) = timeout(HANDSHAKE_TIMEOUT, security.answer(stream))
+    let (stream, peer, protocol) = timeout(HANDSHAKE_TIMEOUT, security.answer(stream))
         .await
         .map_err(|_| expired())
         .flatten()
@@ -664,11 +679,11 @@ where
     match stream {
         Stream::Plain(stream) => {
             let (reader, writer) = stream.into_split();
-            serve(reader, writer, peer, handler, slots).await
+            serve(reader, writer, (peer, protocol), handler, slots).await
         }
         Stream::Encrypted(stream) => {
             let (reader, writer) = tokio::io::split(stream);
-            serve(reader, writer, peer, handler, slots).await
+            serve(reader, writer, (peer, protocol), handler, slots).await
         }
     }
 }
@@ -676,7 +691,7 @@ where
 async fn serve<F, Fut>(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
-    peer: Peer,
+    (peer, protocol): (Peer, u8),
     handler: Arc<F>,
     slots: Arc<Semaphore>,
 ) -> Result<()>
@@ -698,15 +713,19 @@ where
                 let request = requests.receive(&mut reader).await?;
                 Ok::<_, ThreeFsError>((request, slot))
             }, if jobs.len() + responses.len() < MAX_IN_FLIGHT => {
-                let (request, slot) = match packet {
+                let (mut request, slot) = match packet {
                     Ok(packet) => packet,
                     Err(error) => break error,
                 };
                 if request.header.is_response {
                     break ThreeFsError::new(StatusCode::InvalidArgument, "expected RPC request");
                 }
+                request.header.peer = protocol;
                 let handler = Arc::clone(&handler);
-                let (allowed, caller) = (peer.check(&request), peer.identity());
+                // A message that this build may misunderstand must not reach
+                // the checks either.
+                let allowed = request.header.check_peer(protocol).and_then(|()| peer.check(&request));
+                let caller = peer.identity();
                 let call = SERVED.start(&request.header, request.payload.as_bytes().len());
                 jobs.spawn(async move {
                     let start = Instant::now();

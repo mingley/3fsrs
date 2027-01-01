@@ -1,10 +1,10 @@
 //! Copies of the metadata log on other servers.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use threefs_core::{NodeId, Result, ThreeFsError};
 
 use super::super::RpcRequest;
-use super::super::wire::Body;
+use super::super::wire::{Body, Reader, Writer};
 use crate::{MessagePacket, ServiceId};
 
 message! {

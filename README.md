@@ -23,6 +23,7 @@ Run `threefs status` for per-crate progress and see the
 | Document | Purpose |
 | --- | --- |
 | [Operator's guide](docs/OPERATIONS.md) | Install, grow, repair, back up and upgrade a cluster, with service units and a container image |
+| [Compatibility](docs/COMPATIBILITY.md) | Which builds work together, and how to change messages and stored formats |
 | [Specification](docs/SPEC.md) | Scope, clean-room Rust rules, consistency invariants, portability matrix, performance gates |
 | [Architecture](docs/ARCHITECTURE.md) | Upstream `3FS` (`vnext`) to `threefs-*` crate mapping, data flows, and Rust design boundaries |
 | [Role changes and recovery](docs/RECONFIGURATION.md) | Safety argument, upstream comparison and limits of local authority |

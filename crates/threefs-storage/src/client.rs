@@ -403,10 +403,10 @@ impl<S: RouteSource> StorageClient<S> {
         limit: Instant,
         sent: &mut bool,
     ) -> Result<R::Response> {
-        let mut packet = request.encode_request(1)?;
         let transport = within(limit, self.connection(member))
             .await
             .inspect_err(|_| self.shun(member.node))?;
+        let mut packet = request.encode_request_for(transport.protocol(), 1)?;
         // The connection has a clock of its own.
         let left = limit.saturating_duration_since(Instant::now());
         packet.header.deadline_micros = transport.now_micros() + left.as_micros().max(1) as u64;

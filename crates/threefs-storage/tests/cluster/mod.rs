@@ -26,6 +26,7 @@ use threefs_storage::{
     ChainRoute, Claim, Grant, Member, Membership, Registration, RouteSource, Snapshot,
     StorageConfig, StorageServer, TargetPath, format_target,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const CLUSTER: u64 = 7;
@@ -413,7 +414,11 @@ impl Cluster {
             slots: 2,
         };
         self.start_with(config).await?;
-        Ok(TcpStream::connect(self.servers[&node].addresses().1).await?)
+        let mut stream = TcpStream::connect(self.servers[&node].addresses().1).await?;
+        // Say hello, so that the server does not hang up.
+        stream.write_all(b"3FHI\x01\x01\0\0").await?;
+        stream.read_exact(&mut [0; 8]).await?;
+        Ok(stream)
     }
 
     pub async fn start_with(&mut self, config: StorageConfig) -> Result<()> {

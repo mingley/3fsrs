@@ -164,14 +164,30 @@ async fn neither_side_accepts_the_wrong_peer() -> Result<()> {
     // Neither side can lower the protection of the other.
     assert_denied(connect(&cluster.security(USER, Protection::Handshake)?, addr).await);
     // No certificate at all, in either direction.
-    let plain = TcpTransport::connect(USER.node, SERVER.node, addr).await?;
-    assert_denied(plain.call(SERVER.node, read("")).await);
+    assert_denied(TcpTransport::connect(USER.node, SERVER.node, addr).await);
     let open = serve(&Security::trusted_network()).await?;
     let secured = timeout(PATIENCE, connect(&user, open.local_addr())).await;
     assert!(secured.unwrap().is_err());
     // Strangers that say nothing keep nobody else out.
     let _silent = TcpStream::connect(addr).await?;
     connect(&user, addr).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_low_protocol_number_changes_no_permission() -> Result<()> {
+    let cluster = Cluster::new()?;
+    for protection in BOTH {
+        for (one, two) in [(1, 2), (2, 1), (1, 1)] {
+            let server = serve(&cluster.security(SERVER, protection)?.speaking(one)).await?;
+            let user = cluster.security(USER, protection)?.speaking(two);
+            let link = connect(&user, server.local_addr()).await?;
+            assert_eq!(link.protocol(), 1);
+            link.call(SERVER.node, read("")).await?;
+            let admin_only = MessagePacket::request(ServiceId::Mgmtd, Mutate::METHOD_ID, 1, "");
+            assert_denied(link.call(SERVER.node, admin_only).await);
+        }
+    }
     Ok(())
 }
 

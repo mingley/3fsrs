@@ -41,7 +41,8 @@
 //! It applies only to the version and checksum that it names, so what a hop
 //! stages is the image that its predecessor has staged. A hop without this base
 //! refuses and changes nothing. Its predecessor then reads back the image that it
-//! has just staged and forwards that.
+//! has just staged and forwards that. The same goes for a successor of a build
+//! without patches. So each pair of neighbours uses what both know.
 //!
 //! Hence what is staged at a successor is staged at its predecessor, and what
 //! is published is staged everywhere before, as without preparing. Recovery
@@ -150,10 +151,13 @@ impl<T: Transport> Successor<T> {
         Ok((sent, self.transport.call(self.peer, packet).await?))
     }
 
-    /// Whether the successor took a patch.
+    /// Whether the successor took a patch. One of an older build cannot, and
+    /// the transport knows so. It then gets the image, as if it lacked the base.
     async fn send_patch(&self, packet: MessagePacket, deadline: u64) -> Result<bool> {
-        let (sent, reply) = self.call(packet, deadline).await?;
-        took(&sent, reply)
+        match self.call(packet, deadline).await {
+            Err(error) if error.code() == StatusCode::Unimplemented => Ok(false),
+            result => result.and_then(|(sent, reply)| took(&sent, reply)),
+        }
     }
 }
 

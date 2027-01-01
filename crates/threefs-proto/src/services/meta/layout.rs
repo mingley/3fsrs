@@ -7,10 +7,9 @@
 //! chains take turns. A small file therefore touches few chains, and chunks
 //! never move when the file grows.
 
-use bytes::{Bytes, BytesMut};
 use threefs_core::{ChainTableId, ChainTableVersion, Result, StatusCode, ThreeFsError};
 
-use super::wire::Body;
+use super::wire::{Body, Reader, Writer};
 use crate::invalid;
 
 /// Most chains in one stripe.
@@ -45,7 +44,7 @@ pub enum ChainSelection {
 }
 
 impl Body for ChainSelection {
-    fn write(&self, out: &mut BytesMut) -> Result<()> {
+    fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
             Self::Unassigned => 0_u8.write(out),
             Self::Range { first, seed } => {
@@ -60,7 +59,7 @@ impl Body for ChainSelection {
         }
     }
 
-    fn read(input: &mut Bytes) -> Result<Self> {
+    fn read(input: &mut Reader) -> Result<Self> {
         Ok(match u8::read(input)? {
             0 => Self::Unassigned,
             1 => Self::Range {
@@ -70,6 +69,18 @@ impl Body for ChainSelection {
             2 => Self::List(Body::read(input)?),
             _ => return Err(invalid("unknown chain selection")),
         })
+    }
+
+    #[cfg(test)]
+    fn sample(seed: &mut crate::services::golden::Seed) -> Self {
+        match seed.pick(3) {
+            0 => Self::Unassigned,
+            1 => Self::Range {
+                first: Body::sample(seed),
+                seed: Body::sample(seed),
+            },
+            _ => Self::List(Body::sample(seed)),
+        }
     }
 }
 

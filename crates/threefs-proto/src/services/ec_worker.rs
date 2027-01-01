@@ -1,10 +1,10 @@
 //! Erasure-coding worker messages.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use threefs_core::{Result, ThreeFsError};
 
 use super::RpcRequest;
-use super::wire::Body;
+use super::wire::{Body, Reader, Writer};
 use crate::{MessagePacket, ServiceId};
 
 message! { EcEcho { message: Bytes } }

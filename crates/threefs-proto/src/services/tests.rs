@@ -1,12 +1,13 @@
 use std::fmt::Debug;
 use std::task::{Context, Poll, Waker};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use threefs_core::{
     ChainId, ChainVersion, ChannelId, ChannelSeqNum, ChunkId, ChunkVer, ClientId, InodeId,
     LocalTargetState, NodeId, RoutingInfoVersion, StatusCode, TargetId,
 };
 
+use super::wire::{Reader, Writer};
 use super::*;
 
 fn round_trip<R>(request: R, response: R::Response)
@@ -589,7 +590,7 @@ fn opaque_fields_share_payload_and_check_version_and_size() {
         echo.message.as_ptr(),
         request.payload.as_bytes()[5..].as_ptr()
     );
-    let unknown = request.response(Bytes::from_static(&[2, 0, 0, 0, 0]));
+    let unknown = request.response(Bytes::from_static(&[255, 0, 0, 0, 0]));
     assert_eq!(
         EcEcho::decode_response(1, &unknown).unwrap_err().code(),
         StatusCode::VersionMismatch
@@ -697,7 +698,7 @@ fn registrations_without_complete_targets_keep_their_first_form() -> Result<()> 
     let old = request.encode_request(1)?;
     let bytes = old.payload.bytes();
     let first_form = [
-        &[RegisterNode::VERSION][..],
+        &[1][..],
         &1u64.to_be_bytes(),
         &2u32.to_be_bytes(),
         &[0, 0, 0, 1, b'a', 0],
@@ -710,8 +711,12 @@ fn registrations_without_complete_targets_keep_their_first_form() -> Result<()> 
     assert_eq!(RegisterNode::decode_request(&old)?, request);
     request.targets[0].complete = true;
     let new = request.encode_request(1)?;
-    assert_eq!(new.payload.bytes()[..first_form.len()], first_form);
+    assert_eq!((new.header.needs, new.payload.bytes()[0]), (2, 2));
     assert_eq!(RegisterNode::decode_request(&new)?, request);
+    // Managers of the first form assume an incomplete target, which is safe.
+    let for_old = request.encode_request_for(1, 1)?;
+    assert_eq!(for_old.header.needs, 1);
+    assert_eq!(for_old.payload.bytes()[..], first_form);
     Ok(())
 }
 

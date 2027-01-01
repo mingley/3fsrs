@@ -122,6 +122,11 @@ impl Link {
         Err(error)
     }
 
+    /// The protocol number for messages to this manager.
+    pub(crate) async fn protocol(&self, budget: Duration) -> Result<u8> {
+        within(budget, async { Ok(self.connect().await?.1.protocol()) }).await
+    }
+
     pub(crate) async fn call(
         &self,
         mut packet: MessagePacket,
@@ -297,8 +302,9 @@ impl Shared {
     }
 }
 
-/// The managers as one caller sees them, if it presented a certificate.
-struct Service(Arc<Shared>, Option<Identity>);
+/// The managers as one caller sees them, if it presented a certificate. The
+/// number is the protocol that it speaks.
+struct Service(Arc<Shared>, Option<Identity>, u8);
 
 impl Service {
     async fn serve(self, packet: MessagePacket) -> Result<MessagePacket> {
@@ -641,7 +647,8 @@ impl MgmtdService for Service {
         if !is_admin(request.method) {
             return Err(invalid("not an administrative request"));
         }
-        let inner = MessagePacket::request(ServiceId::Mgmtd, request.method, 0, request.body);
+        let mut inner = MessagePacket::request(ServiceId::Mgmtd, request.method, 0, request.body);
+        inner.header.peer = self.2;
         // Not recursive in fact, as `Authorized` is no administrative method.
         let reply: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
             Box::pin(self.dispatch(&inner));
@@ -709,7 +716,9 @@ impl ManagerServer {
             complaints: Complaints::new(SETTLE),
         });
         let service = Arc::clone(&shared);
-        let handler = move |caller, packet| Service(Arc::clone(&service), caller).serve(packet);
+        let handler = move |caller, packet: MessagePacket| {
+            Service(Arc::clone(&service), caller, packet.header.peer).serve(packet)
+        };
         let tcp = TcpServer::bind_secure(listen, LIMITS, &options.security, handler).await?;
         let ticker = tokio::spawn({
             let shared = Arc::clone(&shared);

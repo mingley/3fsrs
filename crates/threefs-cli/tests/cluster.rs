@@ -435,9 +435,9 @@ async fn certified_processes_survive_the_same_and_refuse_strangers() -> Result<(
         for flag in ["--client", "--peer"] {
             let addr = storage.args[at(flag)].parse().unwrap();
             let request = read(&ChunkId::new([0]), ChainVersion(1)).encode_request(1)?;
-            let stranger = connect(&open, node, addr).await?;
-            let answer = stranger.call(node, request.clone()).await;
-            assert_eq!(answer.unwrap_err().code(), StatusCode::PermissionDenied);
+            let refused = connect(&open, node, addr).await.err();
+            let refused = refused.expect("a stranger got through");
+            assert_eq!(refused.code(), StatusCode::PermissionDenied);
             // A client gets through, but may not replicate.
             let known = connect(&client, node, addr).await?;
             let mut private = request;

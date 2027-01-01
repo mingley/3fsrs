@@ -80,16 +80,15 @@ incomplete, so that nobody mistakes an unreported client for a dead one.
 
 ## Upgrades
 
-Upgrade the managers one after another, then the storage servers and clients.
-Managers understand registrations and routing requests of older builds, and
-clients fall back to the whole table if a manager does not know how to send
-changes. We ran storage servers of 24becf2 with newer managers while processes
-were killed and restarted. After an import, chains on such servers wait for
-`AdoptStale`, because these servers do not say whether their disks are
-complete. Builds from d90819f up to this change used a third form of the
-registration and cannot be mixed with others.
+Upgrade the managers one after another, then the storage servers and clients. Builds
+of neighbouring [protocol numbers](COMPATIBILITY.md) understand each other.
 
-A storage server of a newer build may fail to register with older managers.
+After an import, chains on storage servers of protocol 1 wait for `AdoptStale`,
+because these servers do not say whether their disks are complete.
+
+What managers tell each other, and the JSON in commands, routing tables and
+exports, is not covered by the number. Its changes need the
+[rule for opaque bytes](COMPATIBILITY.md#rules-for-developers).
 
 ## Telling clients about a change
 

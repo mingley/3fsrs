@@ -49,7 +49,7 @@ fn stored_inodes_round_trip_and_reject_damage() {
             assert!(Inode::decode(&bytes.slice(..cut)).is_err());
         }
         let mut newer = bytes.to_vec();
-        newer[0] = SCHEMA + 1;
+        newer[0] = protocol::CURRENT + 1;
         assert_eq!(
             Inode::decode(&newer.into()).unwrap_err().code(),
             StatusCode::VersionMismatch

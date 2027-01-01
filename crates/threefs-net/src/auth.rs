@@ -30,12 +30,12 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_proto::MessagePacket;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use threefs_proto::{MessagePacket, protocol};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
+use crate::hello;
 use crate::tcp::disconnected;
 
 mod authority;
@@ -53,9 +53,6 @@ const SUFFIX: &str = "threefs.internal";
 const RECHECK: Duration = Duration::from_secs(30);
 /// Ciphertext that a connection may hold before the socket accepts it.
 const TLS_BUFFER: usize = 256 * 1024;
-/// The server's first byte. A client otherwise learns of a refusal only when
-/// it waits for its first reply, and could not tell it from a lost connection.
-const WELCOME: u8 = 1;
 
 fn denied(message: impl Into<String>) -> ThreeFsError {
     ThreeFsError::new(StatusCode::PermissionDenied, message)
@@ -179,7 +176,7 @@ pub enum Protection {
 
 impl Protection {
     /// Part of the handshake, so that nobody can talk one side into less.
-    fn protocol(self) -> &'static [u8] {
+    fn alpn(self) -> &'static [u8] {
         match self {
             Self::Encrypted => b"threefs/1",
             Self::Handshake => b"threefs-plain/1",
@@ -269,7 +266,7 @@ impl Credentials {
             .with_client_cert_verifier(Arc::clone(&clients))
             .with_single_cert(chain.clone(), key.clone_key())
             .map_err(tls)?;
-        server.alpn_protocols = vec![protection.protocol().to_vec()];
+        server.alpn_protocols = vec![protection.alpn().to_vec()];
         // Every connection must present a certificate that is valid now.
         server.send_tls13_tickets = 0;
         let mut scrapes = server.clone();
@@ -280,7 +277,7 @@ impl Credentials {
             .with_webpki_verifier(Arc::clone(&servers))
             .with_client_auth_cert(chain, key)
             .map_err(tls)?;
-        client.alpn_protocols = vec![protection.protocol().to_vec()];
+        client.alpn_protocols = vec![protection.alpn().to_vec()];
         client.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
             identity,
@@ -337,8 +334,18 @@ struct Files {
 }
 
 /// How a process secures its connections. Clones share what they loaded.
-#[derive(Clone, Default)]
-pub struct Security(Option<Arc<Files>>);
+#[derive(Clone)]
+pub struct Security {
+    files: Option<Arc<Files>>,
+    /// What this process says it speaks.
+    protocol: u8,
+}
+
+impl Default for Security {
+    fn default() -> Self {
+        Self::trusted_network()
+    }
+}
 
 impl fmt::Debug for Security {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -353,7 +360,19 @@ impl Security {
     /// Believe everyone. Only for tests, one machine or a private network.
     #[must_use]
     pub fn trusted_network() -> Self {
-        Self(None)
+        Self {
+            files: None,
+            protocol: protocol::CURRENT,
+        }
+    }
+
+    /// Talk like an older build with this [protocol number](protocol), which
+    /// must be a supported one. For tests of rolling upgrades. It says nothing
+    /// about security, but passes through the same hands.
+    #[must_use]
+    pub fn speaking(mut self, number: u8) -> Self {
+        self.protocol = hello::check(number);
+        self
     }
 
     /// Use the certificate in a directory, see [`CertificateAuthority::issue`].
@@ -370,7 +389,7 @@ impl Security {
         let provider = Arc::new(rustls_graviola::default_provider());
         let stamp = stamp(dir);
         let credentials = Arc::new(Credentials::load(dir, protection, &provider)?);
-        Ok(Self(Some(Arc::new(Files {
+        let files = Some(Arc::new(Files {
             dir: dir.to_owned(),
             protection,
             provider,
@@ -380,13 +399,17 @@ impl Security {
                 stamp,
                 checked: Instant::now(),
             }),
-        }))))
+        }));
+        Ok(Self {
+            files,
+            ..Self::trusted_network()
+        })
     }
 
     /// Who this process is, or none if it trusts the network.
     #[must_use]
     pub fn identity(&self) -> Option<Identity> {
-        let files = self.0.as_ref()?;
+        let files = self.files.as_ref()?;
         Some(files.loaded.lock().unwrap().credentials.identity)
     }
 
@@ -403,34 +426,35 @@ impl Security {
 
     pub(crate) async fn call(
         &self,
-        stream: TcpStream,
+        mut stream: TcpStream,
         role: Role,
         node: Option<NodeId>,
-    ) -> Result<(Stream, Peer)> {
-        let Some(files) = &self.0 else {
-            return Ok((Stream::Plain(stream), Peer::Trusted));
+    ) -> Result<Opened> {
+        let Some(files) = &self.files else {
+            let protocol = hello::call(&mut stream, self.protocol).await?;
+            return Ok((Stream::Plain(stream), Peer::Trusted, protocol));
         };
         let name = ServerName::try_from(server_name(role, node)).map_err(tls)?;
         let connector = TlsConnector::from(Arc::clone(&files.current().client));
         let connected = connector.connect(name.clone(), stream).await;
         let mut stream = connected.map_err(refused)?;
-        if stream.read_u8().await.map_err(refused)? != WELCOME {
-            return Err(denied("unexpected greeting"));
-        }
+        // The answer also says that the server accepted the certificate. The
+        // client could not tell a later refusal from a lost connection.
+        let protocol = hello::call(&mut stream, self.protocol).await?;
         let peer = files.peer(stream.get_ref().1, Some(name))?;
-        Ok((files.settle(stream.into()), peer))
+        Ok((files.settle(stream.into()), peer, protocol))
     }
 
-    pub(crate) async fn answer(&self, stream: TcpStream) -> Result<(Stream, Peer)> {
-        let Some(files) = &self.0 else {
-            return Ok((Stream::Plain(stream), Peer::Trusted));
+    pub(crate) async fn answer(&self, mut stream: TcpStream) -> Result<Opened> {
+        let Some(files) = &self.files else {
+            let protocol = hello::answer(&mut stream, self.protocol).await?;
+            return Ok((Stream::Plain(stream), Peer::Trusted, protocol));
         };
         let acceptor = TlsAcceptor::from(Arc::clone(&files.current().server));
         let mut stream = acceptor.accept(stream).await.map_err(refused)?;
         let peer = files.peer(stream.get_ref().1, None)?;
-        stream.write_u8(WELCOME).await.map_err(refused)?;
-        stream.flush().await.map_err(refused)?;
-        Ok((files.settle(stream.into()), peer))
+        let protocol = hello::answer(&mut stream, self.protocol).await?;
+        Ok((files.settle(stream.into()), peer, protocol))
     }
 
     /// Accept an HTTP connection, and say whether its caller may see metrics.
@@ -442,7 +466,7 @@ impl Security {
         std::result::Result<Box<tokio_rustls::server::TlsStream<TcpStream>>, TcpStream>,
         Result<()>,
     )> {
-        let Some(files) = &self.0 else {
+        let Some(files) = &self.files else {
             return Ok((Err(stream), Ok(())));
         };
         let acceptor = TlsAcceptor::from(Arc::clone(&files.current().scrapes));
@@ -465,7 +489,7 @@ impl Security {
         stream: TcpStream,
         role: Role,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-        let files = self.0.as_ref().expect("a certificate");
+        let files = self.files.as_ref().expect("a certificate");
         let mut config = ClientConfig::clone(&files.current().client);
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let name = ServerName::try_from(server_name(role, None)).map_err(tls)?;
@@ -475,7 +499,7 @@ impl Security {
 }
 
 /// Distinguish a refusal, which lasts, from a connection that broke.
-fn refused(error: std::io::Error) -> ThreeFsError {
+pub(crate) fn refused(error: std::io::Error) -> ThreeFsError {
     use rustls::Error::AlertReceived;
     match error.get_ref().and_then(|inner| inner.downcast_ref()) {
         Some(AlertReceived(alert)) => {
@@ -522,7 +546,7 @@ impl Files {
         session: &rustls::CommonState,
         server: Option<ServerName<'static>>,
     ) -> Result<Peer> {
-        if session.alpn_protocol() != Some(self.protection.protocol()) {
+        if session.alpn_protocol() != Some(self.protection.alpn()) {
             return Err(denied("the peer expects another protection"));
         }
         let chain = session.peer_certificates().unwrap_or_default().to_vec();
@@ -557,6 +581,9 @@ impl Files {
         }
     }
 }
+
+/// With the protocol number that both sides speak.
+pub(crate) type Opened = (Stream, Peer, u8);
 
 pub(crate) enum Stream {
     Plain(TcpStream),

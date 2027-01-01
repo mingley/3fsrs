@@ -7,7 +7,7 @@
 //! | 4 | 4 | Magic `3FRS` |
 //! | 8 | 2 | Protocol major, minor (one byte each) |
 //! | 10 | 2 | Flags (bit 0 response, bit 1 LZ4 block) |
-//! | 12 | 8 | Service, method, status (0 success), reserved (0), each u16 |
+//! | 12 | 8 | Service, method, status (0 success), needed [protocol number](protocol), each u16 |
 //! | 20 | 8 | Request ID |
 //! | 28 | 8 | Deadline in microseconds (0 absent) |
 //! | 36 | 8 | Trace ID |
@@ -20,6 +20,7 @@
 //! snapshot's serialized bytes, compression and checksum. Both checksums detect
 //! accidental corruption only. Authentication belongs to a secure transport.
 
+pub mod protocol;
 pub mod services;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -42,9 +43,18 @@ fn invalid(reason: &'static str) -> ThreeFsError {
     ThreeFsError::new(StatusCode::InvalidArgument, reason)
 }
 
+/// Nothing was sent, so this is as harmless as calling an unknown method. The
+/// caller can do what older builds did instead.
+fn too_old(needs: u8, peer: u8) -> ThreeFsError {
+    ThreeFsError::new(
+        StatusCode::Unimplemented,
+        format!("the peer speaks protocol {peer}, but this needs {needs}"),
+    )
+}
+
 /// Logical RPC service identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u16)]
+#[repr(u8)] // u16 in a frame, but this keeps packets small and cheap to move
 pub enum ServiceId {
     Mgmtd = 1,
     Meta = 2,
@@ -84,9 +94,38 @@ pub struct MessageHeader {
     pub trace_id: u64,
     /// Optional client timestamp, on the same clock as the deadline.
     pub trace_micros: u64,
+    /// The lowest [protocol number](protocol) with which a receiver can
+    /// understand the message. The sender checks it against the peer's number.
+    pub needs: u8,
+    /// What the other side speaks, as far as this side knows. A server's
+    /// transport sets it in requests, and replies go by it. Not transmitted.
+    pub peer: u8,
 }
 
 impl MessageHeader {
+    pub(crate) fn request(service: ServiceId, method_id: u16, request_id: u64) -> Self {
+        Self {
+            service,
+            method_id,
+            request_id,
+            is_response: false,
+            status: None,
+            deadline_micros: 0,
+            trace_id: 0,
+            trace_micros: 0,
+            needs: 1,
+            peer: protocol::CURRENT,
+        }
+    }
+
+    /// Fails if a peer with this protocol number cannot understand the message.
+    pub fn check_peer(&self, number: u8) -> Result<()> {
+        if self.needs > number {
+            return Err(too_old(self.needs, number));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn is_expired(&self, now_micros: u64) -> bool {
         self.deadline_micros != 0 && now_micros >= self.deadline_micros
@@ -100,6 +139,8 @@ impl MessageHeader {
                 == Self {
                     is_response: true,
                     status: self.status,
+                    needs: self.needs,
+                    peer: self.peer,
                     ..*request
                 }
     }
@@ -227,16 +268,7 @@ impl MessagePacket {
         payload: impl Into<RawPayload>,
     ) -> Self {
         Self {
-            header: MessageHeader {
-                service,
-                method_id,
-                request_id,
-                is_response: false,
-                status: None,
-                deadline_micros: 0,
-                trace_id: 0,
-                trace_micros: 0,
-            },
+            header: MessageHeader::request(service, method_id, request_id),
             payload: payload.into(),
         }
     }
@@ -248,6 +280,7 @@ impl MessagePacket {
             header: MessageHeader {
                 is_response: true,
                 status: None,
+                needs: 1,
                 ..self.header
             },
             payload: payload.into(),
@@ -300,7 +333,7 @@ impl MessagePacket {
         out.put_u16(h.service as u16);
         out.put_u16(h.method_id);
         out.put_u16(h.status.map_or(0, u16::from));
-        out.put_u16(0);
+        out.put_u16(h.needs.into());
         out.put_u64(h.request_id);
         out.put_u64(h.deadline_micros);
         out.put_u64(h.trace_id);
@@ -344,10 +377,12 @@ impl MessagePacket {
         let method_id = input.get_u16();
         let status = match input.get_u16() {
             0 => None,
-            code => Some(StatusCode::try_from(code)?),
+            // A later build may have more of them. The message stays.
+            code => Some(StatusCode::try_from(code).unwrap_or(StatusCode::Internal)),
         };
-        if flags & !(RESPONSE | LZ4) != 0 || input.get_u16() != 0 {
-            return Err(invalid("unsupported RPC flags or reserved bits"));
+        let needs = u8::try_from(input.get_u16()).unwrap_or(0);
+        if flags & !(RESPONSE | LZ4) != 0 || needs == 0 {
+            return Err(invalid("unsupported RPC flags or protocol number"));
         }
         let header = MessageHeader {
             service,
@@ -358,6 +393,8 @@ impl MessagePacket {
             deadline_micros: input.get_u64(),
             trace_id: input.get_u64(),
             trace_micros: input.get_u64(),
+            needs,
+            peer: protocol::CURRENT,
         };
         let len = input.get_u32() as usize;
         let wire_crc = input.get_u32();

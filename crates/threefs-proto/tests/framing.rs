@@ -2,7 +2,8 @@
 use bytes::Bytes;
 use threefs_core::{StatusCode, ThreeFsError, crc32c};
 use threefs_proto::{
-    HEADER_LEN, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessagePacket, RawPayload, ServiceId, encode_frame,
+    HEADER_LEN, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessageHeader, MessagePacket, RawPayload,
+    ServiceId, encode_frame,
 };
 
 fn request(id: u64) -> MessagePacket {
@@ -19,9 +20,9 @@ fn version_one_golden_frame_and_zero_copy_decode() {
     let frame = req.encode().unwrap();
     // Independent bitwise Castagnoli reference with reflected polynomial 0x82f63b78.
     let expected = b"\x00\x00\x00\x45\x33\x46\x52\x53\x01\x00\x00\x00\x00\x03\x11\x22\
-                     \x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x00\x00\
+                     \x00\x00\x00\x01\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x00\x00\
                      \x07\x5b\xcd\x15\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x00\x00\
-                     \x00\x00\x30\x39\x00\x00\x00\x09\xe3\x06\x92\x83\x9a\x7a\xeb\xe1\
+                     \x00\x00\x30\x39\x00\x00\x00\x09\xe3\x06\x92\x83\x23\x93\x0e\x11\
                      123456789";
     assert_eq!(&frame[..], expected);
     let decoded = MessagePacket::decode(frame.clone()).unwrap();
@@ -141,7 +142,8 @@ fn checksummed_malformed_headers_and_compression_are_rejected() {
         (13, 6),
         (17, 1),
         (17, 0xff),
-        (19, 1),
+        (18, 1),
+        (19, 0),
         (52, 0xff),
         (55, 1),
     ] {
@@ -171,6 +173,34 @@ fn checksummed_malformed_headers_and_compression_are_rejected() {
     let mut invalid_block = compressed.to_vec();
     invalid_block[HEADER_LEN..].fill(0xff);
     assert!(MessagePacket::decode(reseal(invalid_block)).is_err());
+}
+
+/// Packets move between tasks by value. Eight bytes more cost 2% of the
+/// instructions of a small call.
+#[test]
+fn headers_stay_small() {
+    assert_eq!(size_of::<MessageHeader>(), 40);
+}
+
+#[test]
+fn needed_protocol_and_unknown_status_survive() {
+    let mut call = request(1);
+    call.header.needs = 200;
+    let read = MessagePacket::decode(call.encode().unwrap()).unwrap();
+    assert_eq!(read.header.needs, 200);
+    assert!(read.header.check_peer(200).is_ok());
+    let error = read.header.check_peer(199).unwrap_err();
+    assert_eq!(error.code(), StatusCode::Unimplemented);
+
+    let error = ThreeFsError::new(StatusCode::NotFound, "why");
+    let mut frame = call.error_response(&error).encode().unwrap().to_vec();
+    frame[16..18].copy_from_slice(&999_u16.to_be_bytes());
+    let reply = MessagePacket::decode(reseal(frame)).unwrap();
+    let error = reply.into_result().unwrap_err();
+    assert_eq!(
+        (error.code(), error.message()),
+        (StatusCode::Internal, "why")
+    );
 }
 
 #[test]

@@ -4,6 +4,7 @@
 
 mod auth;
 mod buffer;
+mod hello;
 pub mod metrics;
 mod sim;
 mod tcp;

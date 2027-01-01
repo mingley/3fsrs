@@ -30,6 +30,9 @@ use crate::{ListPage, ListQuery};
 pub const MAX_KEY: usize = 4096;
 pub const MAX_IMAGE: usize = 1 << 20;
 pub const MAX_PAGE: u16 = 256;
+/// Servers relay these bodies to others without reading them again, so they all
+/// keep this format. A change gets a method of its own, whose number in
+/// `threefs_proto::protocol` goes into the header, see [`Request::packet`].
 const SCHEMA: u8 = 1;
 const RAISE: u16 = 98;
 const FORGET: u16 = 99;
@@ -664,6 +667,9 @@ impl Request {
         };
         let mut packet = MessagePacket::request(ServiceId::Storage, method, rpc_id, out.freeze());
         packet.header.trace_id = trace;
+        if matches!(method, OUTLINE | PATCH | RELAY_PATCH) {
+            packet.header.needs = 2;
+        }
         Ok(packet)
     }
 
@@ -1018,8 +1024,13 @@ impl Reply {
 }
 
 #[cfg(test)]
+#[path = "../../threefs-proto/tests/recorded/mod.rs"]
+mod recorded;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn packet(req: Request) -> Result<MessagePacket> {
         req.packet(ChainId(3), ChainVersion(4), &ChunkId::new([0, 0xff]), 42)
@@ -1112,6 +1123,8 @@ mod tests {
             ],
             next: Some(ChunkId::new([0, 3])),
         };
+        // Add cases at the end, as the recorded messages count them.
+        let (mut messages, mut methods) = (BTreeMap::new(), BTreeSet::new());
         for (req, rsp) in [
             (Request::Read, Reply::Visible(Some(image.clone()))),
             (Request::Read, Reply::Visible(None)),
@@ -1236,6 +1249,14 @@ mod tests {
             (scan, page),
             (list.clone(), Reply::Listing(rows)),
             (list, Reply::Unsettled(vec![(key.clone(), ChunkVer(3))])),
+            (Request::Raise(ChunkVer(5)), Reply::Ack),
+            (
+                Request::Forget {
+                    floor: ChunkVer(5),
+                    chunks: vec![(key.clone(), ChunkVer(4))],
+                },
+                Reply::Ack,
+            ),
         ] {
             let msg = MessagePacket::decode(packet(req.clone())?.encode()?)?;
             assert_eq!(
@@ -1249,7 +1270,17 @@ mod tests {
             assert!(Reply::decode(&msg).is_err());
             malformed(&msg);
             malformed(&answer);
+            let (number, method) = (msg.header.needs, msg.header.method_id);
+            methods.insert(method);
+            let name = peer_method_name(method).unwrap();
+            for (kind, packet) in [("request", msg), ("response", answer)] {
+                let name = format!("{number} {name} {method} {kind} {}", messages.len() / 2);
+                messages.insert(name, packet.payload.as_bytes().to_vec());
+            }
         }
+        assert!(methods.into_iter().eq(RAISE..=RELAY_PATCH));
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/messages.txt");
+        recorded::check(path, &messages);
         Ok(())
     }
 

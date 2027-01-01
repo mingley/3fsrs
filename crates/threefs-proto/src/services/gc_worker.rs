@@ -1,10 +1,9 @@
 //! Garbage-collection worker messages.
 
-use bytes::{Bytes, BytesMut};
 use threefs_core::{NodeId, Result, ThreeFsError};
 
 use super::RpcRequest;
-use super::wire::Body;
+use super::wire::{Body, Reader, Writer};
 use crate::{MessagePacket, ServiceId};
 
 message! { GetDiskStatus { node: NodeId, disk_index: u32 } }

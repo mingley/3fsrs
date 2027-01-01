@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use threefs_core::{NodeId, Result, StatusCode, ThreeFsError};
-use threefs_net::{Clock, ServerLimits, TcpServer, TcpTransport, Transport};
+use threefs_net::{Clock, Role, Security, ServerLimits, TcpServer, TcpTransport, Transport};
 use threefs_proto::{MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessagePacket, ServiceId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,8 +30,24 @@ fn request(payload: impl Into<Bytes>) -> MessagePacket {
 
 async fn raw_peer() -> Result<(TcpTransport, TcpStream)> {
     let listener = TcpListener::bind(loopback()).await?;
-    let client = TcpTransport::connect(CLIENT, PEER, listener.local_addr()?).await?;
-    Ok((client, listener.accept().await?.0))
+    let addr = listener.local_addr()?;
+    let connect = TcpTransport::connect(CLIENT, PEER, addr);
+    tokio::try_join!(connect, accept_raw(&listener))
+}
+
+const HELLO: [u8; 8] = *b"3FHI\x01\x01\x00\x00";
+
+/// Exchange greetings by hand.
+async fn greet(mut socket: TcpStream) -> Result<TcpStream> {
+    socket.write_all(&HELLO).await?;
+    let mut hello = [0; 8];
+    socket.read_exact(&mut hello).await?;
+    assert_eq!(&hello[..4], &HELLO[..4]);
+    Ok(socket)
+}
+
+async fn accept_raw(listener: &TcpListener) -> Result<TcpStream> {
+    greet(listener.accept().await?.0).await
 }
 
 async fn read_packet(socket: &mut TcpStream) -> Result<MessagePacket> {
@@ -227,7 +243,7 @@ async fn server_handles_fragmented_and_coalesced_frames() -> Result<()> {
         Ok(msg.response(msg.payload.clone()))
     })
     .await?;
-    let mut socket = TcpStream::connect(server.local_addr()).await?;
+    let mut socket = greet(TcpStream::connect(server.local_addr()).await?).await?;
     let a = request(vec![1; 256 * 1024]);
     let mut b = request("other");
     b.header.request_id += 1;
@@ -326,7 +342,7 @@ async fn blocked_responses_keep_the_server_receiving_and_are_not_cut_off() -> Re
         }
     })
     .await?;
-    let mut socket = TcpStream::connect(server.local_addr()).await?;
+    let mut socket = greet(TcpStream::connect(server.local_addr()).await?).await?;
     // Two maximum responses exceed the socket buffers while nobody reads.
     for _ in 0..2 {
         socket.write_all(&request("large").encode()?).await?;
@@ -355,9 +371,9 @@ async fn blocked_responses_keep_the_server_receiving_and_are_not_cut_off() -> Re
 async fn bulk_calls_spread_and_survive_the_loss_of_another_connection() -> Result<()> {
     let listener = TcpListener::bind(loopback()).await?;
     let addr = listener.local_addr()?;
-    let client = TcpTransport::connect_many(CLIENT, PEER, addr, 2).await?;
-    let mut first = listener.accept().await?.0;
-    let mut second = listener.accept().await?.0;
+    let connect = TcpTransport::connect_many(CLIENT, PEER, addr, 2);
+    let (client, mut first, mut second) =
+        tokio::try_join!(connect, accept_raw(&listener), accept_raw(&listener))?;
     let start = |size: usize| {
         let client = client.clone();
         tokio::spawn(async move { client.call(PEER, request(vec![1; size])).await })
@@ -458,8 +474,10 @@ async fn servers_accept_as_many_connections_as_configured() -> Result<()> {
     let server = TcpServer::bind_with(loopback(), limits(1, 2), echo).await?;
     let first = TcpTransport::connect(CLIENT, PEER, server.local_addr()).await?;
     first.call(PEER, request("first")).await?;
-    let second = TcpTransport::connect(CLIENT, PEER, server.local_addr()).await?;
-    let waiting = second.call(PEER, request("second"));
+    let waiting = async {
+        let second = TcpTransport::connect(CLIENT, PEER, server.local_addr()).await?;
+        second.call(PEER, request("second")).await
+    };
     tokio::pin!(waiting);
     assert!(
         timeout(Duration::from_millis(50), &mut waiting)
@@ -468,5 +486,85 @@ async fn servers_accept_as_many_connections_as_configured() -> Result<()> {
     );
     drop(first);
     timeout(TEST_TIMEOUT, waiting).await.expect("admitted")?;
+    Ok(())
+}
+
+/// A server of one number and a client of another.
+async fn neighbours(server: u8, client: u8) -> Result<(TcpTransport, TcpServer)> {
+    let speaking = |number| Security::trusted_network().speaking(number);
+    let server = TcpServer::bind_secure(
+        loopback(),
+        ServerLimits::default(),
+        &speaking(server),
+        |_, msg: MessagePacket| async move { Ok(msg.response(vec![msg.header.peer])) },
+    )
+    .await?;
+    let (addr, role) = (server.local_addr(), Role::Storage);
+    let client =
+        TcpTransport::connect_secure(&speaking(client), CLIENT, PEER, true, role, addr, 1).await?;
+    Ok((client, server))
+}
+
+#[tokio::test]
+async fn messages_that_the_peer_cannot_understand_are_not_sent() -> Result<()> {
+    for (server, client) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+        let (client, _server) = neighbours(server, client).await?;
+        let both = client.protocol();
+        assert_eq!(both, if (server, both) == (2, 2) { 2 } else { 1 });
+        // Handlers know for whom they answer.
+        let reply = client.call(PEER, request("")).await?;
+        assert_eq!(reply.payload.as_bytes(), [both]);
+        let mut new = request("");
+        new.header.needs = 2;
+        let code = client.call(PEER, new).await.map_err(|error| error.code());
+        assert_eq!(code.is_ok(), both == 2);
+        assert!(code.is_ok() || code == Err(StatusCode::Unimplemented));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_checks_the_needed_protocol_itself() -> Result<()> {
+    let server = TcpServer::bind(loopback(), |_| async { panic!("must not be called") }).await?;
+    let mut socket = greet(TcpStream::connect(server.local_addr()).await?).await?;
+    let mut new = request("");
+    new.header.needs = 2;
+    socket.write_all(&new.encode()?).await?;
+    let error = read_packet(&mut socket).await?.into_result().unwrap_err();
+    assert_eq!(error.code(), StatusCode::Unimplemented);
+    Ok(())
+}
+
+#[tokio::test]
+async fn strangers_and_unsupported_builds_are_told_so() -> Result<()> {
+    let server = TcpServer::bind(loopback(), |msg| async move { Ok(msg.response("")) }).await?;
+    // Too old. The server still says what it speaks, and then hangs up.
+    let mut socket = TcpStream::connect(server.local_addr()).await?;
+    socket.write_all(b"3FHI\0\0\0\0").await?;
+    let mut all = Vec::new();
+    timeout(TEST_TIMEOUT, socket.read_to_end(&mut all))
+        .await
+        .unwrap()?;
+    assert_eq!(&all[..4], b"3FHI");
+    assert_eq!(all.len(), 8);
+    // A build without numbers starts with a frame.
+    let mut socket = TcpStream::connect(server.local_addr()).await?;
+    socket.write_all(&request("").encode()?).await?;
+    let closed = timeout(TEST_TIMEOUT, socket.read(&mut [0; 1]))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    // A server that needs more than this build speaks.
+    let listener = TcpListener::bind(loopback()).await?;
+    let connect = TcpTransport::connect(CLIENT, PEER, listener.local_addr()?);
+    let later = async {
+        let mut socket = listener.accept().await?.0;
+        socket.write_all(b"3FHI\xff\xfe\0\0").await?;
+        Ok::<_, ThreeFsError>(socket)
+    };
+    let (refused, _socket) = tokio::join!(connect, later);
+    let error = refused.err().expect("connected to an unsupported build");
+    assert_eq!(error.code(), StatusCode::PermissionDenied);
+    assert!(error.message().contains("at least 254"), "{error}");
     Ok(())
 }

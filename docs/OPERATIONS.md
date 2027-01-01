@@ -427,11 +427,12 @@ the three on different power supplies, and back up the files themselves.
 
 ## Upgrade
 
-There is no promise yet that two versions work together. Read the commits between
-them. Changes of stored formats or messages can force a full stop.
+Neighbouring versions work together, in both directions, so the cluster stays up.
+See [Compatibility](COMPATIBILITY.md) for what you can rely on. Release notes say if
+a stored format changes, which you cannot undo by going back.
 
-If they are compatible, upgrade one host at a time in this order. Before each step
-`threefs mgmtd check $M` must say `healthy`.
+Upgrade one host at a time in this order. Before each step `threefs mgmtd check $M`
+must say `healthy`.
 
 1. Take an export, and keep the old program.
 2. **All managers**, the leader last:
@@ -445,14 +446,12 @@ If they are compatible, upgrade one host at a time in this order. Before each st
 with the old program. But they start with the new one after a crash. Managers
 therefore go first everywhere.
 
-Managers understand storage servers of older builds from 24becf2 on, so old ones can
-restart while you upgrade. The reverse does not hold: a new storage server may be
-refused by old managers. Builds from d90819f until just before 1c59430 cannot be
-mixed with any others. See [Upgrades](MANAGEMENT.md#upgrades).
+**Builds from before protocol numbers** cannot talk to later ones. For this one step,
+and if an error says that a version is not supported: unmount everywhere, stop
+workers, metadata servers, storage servers and managers in this order, install, and
+start them in reverse.
 
-If versions are not compatible: unmount everywhere, stop workers, metadata servers,
-storage servers and managers in this order, install, and start them in reverse.
-Going back to an older version was not tried.
+To go back, do the same steps with the old program.
 
 ## Erasure coding
 
@@ -520,7 +519,8 @@ run cli fs read cluster:$M /greeting
 ## What is missing
 
 - Restoring metadata from a backup, and snapshots of files.
-- A promise that neighbouring versions work together, and a way back.
+- An upgrade between two released versions that was tried in practice. See
+  [Compatibility](COMPATIBILITY.md#what-was-tried) for what was.
 - Starting a storage server while one of its disks is missing.
 - Rebalancing after growth, and removing chains that were in use.
 - Adding or removing a target without restarting its server.
@@ -544,7 +544,7 @@ and writes over 0.5 seconds.
 | Change of the metadata list | No slow write |
 | Restart of all managers and five of six storage servers, one host at a time | No slow write |
 | Mount process killed | Back within four seconds, data intact |
-| Upgrade from 24becf2 to d90819f in the order above | Worked. Storage servers of the other version could not start meanwhile, which 1c59430 corrects for old servers and new managers |
+| Upgrade from 24becf2 to d90819f in the order above | Worked. Storage servers of the other version could not start meanwhile. [Protocol numbers](COMPATIBILITY.md) prevent this from now on |
 | All managers lost, import of an export from before the last changes | All chains served within 15 seconds |
 | Metadata restored from a copy | Refused, as described |
 | Erasure-coding tables and mapping, and their growth | Accepted. No data was striped in this trial |

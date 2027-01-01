@@ -124,8 +124,8 @@ impl ManagerClient {
         request: &R,
         budget: Duration,
     ) -> Result<R::Response> {
-        let packet = request.encode_request(1)?;
         let link = self.link(addr);
+        let packet = request.encode_request_for(link.protocol(budget).await?, 1)?;
         if let Some(secret) = &self.secret
             && is_admin(R::METHOD_ID)
         {

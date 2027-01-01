@@ -31,8 +31,6 @@ const MAX_SPARE_BUFFERS: usize = 7;
 /// one for a frame that fills at least a quarter of it.
 const MAX_SPARE_LARGE: usize = 2 * 1024 * 1024;
 const MAX_WASTE: usize = 4;
-/// What a TLS server answers to a plain frame. No valid length looks like it.
-const TLS_ALERT: [u8; 2] = [21, 3];
 /// Two slices per frame. This is far below every platform's vector limit.
 const MAX_SLICES: usize = 64;
 
@@ -89,12 +87,6 @@ impl FrameReader {
             let mut frame = 0;
             if len >= 4 {
                 let body = (&self.buf[..]).get_u32() as usize;
-                if self.buf.starts_with(&TLS_ALERT) {
-                    return Err(ThreeFsError::new(
-                        StatusCode::PermissionDenied,
-                        "the peer only accepts connections with a certificate",
-                    ));
-                }
                 if !(HEADER_LEN - 4..=MAX_FRAME_LEN - 4).contains(&body) {
                     return Err(ThreeFsError::new(
                         StatusCode::InvalidArgument,

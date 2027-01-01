@@ -207,8 +207,8 @@ impl RemoteMeta {
         }
         if let Some(backup) = self.readers.pick() {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mut packet = request.encode_request(id)?;
             let transport = &backup.transport;
+            let mut packet = request.encode_request_for(transport.protocol(), id)?;
             packet.header.deadline_micros = transport.now_micros() + READ.as_micros() as u64;
             let waiting = backup.load.begin();
             let result = transport.call(backup.node, packet).await;
@@ -232,8 +232,8 @@ impl RemoteMeta {
 
     async fn call<R: RpcRequest + Sync>(&self, request: R) -> Result<R::Response> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut packet = request.encode_request(id)?;
         let (transport, peer, generation) = self.connection().await?;
+        let mut packet = request.encode_request_for(transport.protocol(), id)?;
         packet.header.deadline_micros = transport.now_micros() + ATTEMPT.as_micros() as u64;
         let result = transport.call(peer, packet).await;
         let result = result.and_then(|reply| R::decode_response(id, &reply));

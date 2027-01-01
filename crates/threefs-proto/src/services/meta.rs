@@ -1,17 +1,19 @@
 //! Metadata messages and the inode schema.
 //!
-//! The same encoding serves the wire and the durable store. `Inode` and
-//! `DirectoryEntry` values begin with [`SCHEMA`]. Names are raw bytes, as in
+//! The same encoding serves the wire and the durable store, so stored values
+//! begin with the protocol number of their format, too. They can be much older
+//! than the oldest supported peer, hence a field keeps its number forever.
+//! Names are raw bytes, as in
 //! POSIX. All times are signed microseconds since the Unix epoch.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use threefs_core::{
     ChunkId, ClientId, Gid, InodeId, Result, StatusCode, ThreeFsError, Uid, UserInfo,
 };
 
 use super::RpcRequest;
-use super::wire::{self, Body};
-use crate::{MessagePacket, ServiceId, invalid};
+use super::wire::{self, Body, Reader, Writer};
+use crate::{MessagePacket, ServiceId, invalid, protocol};
 
 mod layout;
 pub use layout::{
@@ -20,8 +22,6 @@ pub use layout::{
 pub(super) mod replica;
 pub use replica::*;
 
-/// Version byte of a stored inode or directory entry.
-pub const SCHEMA: u8 = 1;
 pub const ROOT_INODE: InodeId = InodeId(0);
 /// Longest name of one path component, in bytes.
 pub const MAX_NAME: usize = 255;
@@ -41,21 +41,31 @@ pub const HUGE_FILE: u32 = 0x4_0000;
 
 // Unit-only enums. The discriminant is the tag on the wire.
 macro_rules! tags {
-    ($(#[$doc:meta])* $name:ident { $($(#[$item:meta])* $variant:ident = $tag:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$item:meta])* $variant:ident = $tag:literal $(since $since:literal)?),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
         pub enum $name { $($(#[$item])* $variant = $tag),+ }
 
         impl Body for $name {
-            fn write(&self, out: &mut BytesMut) -> Result<()> {
+            fn write(&self, out: &mut Writer) -> Result<()> {
+                match self { $(Self::$variant => { $(out.need($since);)? })+ }
                 (*self as u8).write(out)
             }
 
-            fn read(input: &mut Bytes) -> Result<Self> {
+            fn read(input: &mut Reader) -> Result<Self> {
                 match u8::read(input)? {
                     $($tag => Ok(Self::$variant),)+
                     _ => Err(invalid(concat!("unknown ", stringify!($name)))),
+                }
+            }
+
+            #[cfg(test)]
+            fn sample(seed: &mut crate::services::golden::Seed) -> Self {
+                let known = [$((1_u8 $(.max($since))?, $tag)),+];
+                match seed.choose(&known) {
+                    $($tag => Self::$variant,)+
+                    _ => unreachable!(),
                 }
             }
         }
@@ -199,7 +209,7 @@ pub enum InodeData {
 }
 
 impl Body for InodeData {
-    fn write(&self, out: &mut BytesMut) -> Result<()> {
+    fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
             Self::File(file) => {
                 0_u8.write(out)?;
@@ -224,7 +234,7 @@ impl Body for InodeData {
         }
     }
 
-    fn read(input: &mut Bytes) -> Result<Self> {
+    fn read(input: &mut Reader) -> Result<Self> {
         Ok(match u8::read(input)? {
             0 => Self::File(Body::read(input)?),
             1 => Self::Directory(Body::read(input)?),
@@ -233,6 +243,17 @@ impl Body for InodeData {
             4 => Self::Blobs(Body::read(input)?),
             _ => return Err(invalid("unknown inode type")),
         })
+    }
+
+    #[cfg(test)]
+    fn sample(seed: &mut crate::services::golden::Seed) -> Self {
+        match seed.pick(5) {
+            0 => Self::File(Body::sample(seed)),
+            1 => Self::Directory(Body::sample(seed)),
+            2 => Self::Symlink(Body::sample(seed)),
+            3 => Self::Special(Body::sample(seed)),
+            _ => Self::Blobs(Body::sample(seed)),
+        }
     }
 }
 
@@ -252,11 +273,11 @@ message! {
 
 impl Inode {
     pub fn encode(&self) -> Result<Bytes> {
-        wire::encode(SCHEMA, self)
+        wire::encode(protocol::STORED, 1, self)
     }
 
     pub fn decode(bytes: &Bytes) -> Result<Self> {
-        wire::decode(SCHEMA, bytes)
+        wire::decode(bytes)
     }
 
     #[must_use]
@@ -359,11 +380,11 @@ message! {
 
 impl DirectoryEntry {
     pub fn encode(&self) -> Result<Bytes> {
-        wire::encode(SCHEMA, self)
+        wire::encode(protocol::STORED, 1, self)
     }
 
     pub fn decode(bytes: &Bytes) -> Result<Self> {
-        wire::decode(SCHEMA, bytes)
+        wire::decode(bytes)
     }
 }
 
@@ -558,7 +579,7 @@ pub enum SetTime {
 }
 
 impl Body for SetTime {
-    fn write(&self, out: &mut BytesMut) -> Result<()> {
+    fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
             Self::Now => None,
             Self::At(time) => Some(*time),
@@ -566,8 +587,13 @@ impl Body for SetTime {
         .write(out)
     }
 
-    fn read(input: &mut Bytes) -> Result<Self> {
+    fn read(input: &mut Reader) -> Result<Self> {
         Ok(Option::read(input)?.map_or(Self::Now, Self::At))
+    }
+
+    #[cfg(test)]
+    fn sample(seed: &mut crate::services::golden::Seed) -> Self {
+        Option::sample(seed).map_or(Self::Now, Self::At)
     }
 }
 
@@ -662,11 +688,11 @@ message! {
 
 impl MoveState {
     pub fn encode(&self) -> Result<Bytes> {
-        wire::encode(SCHEMA, self)
+        wire::encode(protocol::STORED, 1, self)
     }
 
     pub fn decode(bytes: &Bytes) -> Result<Self> {
-        wire::decode(SCHEMA, bytes)
+        wire::decode(bytes)
     }
 }
 

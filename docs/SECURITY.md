@@ -27,7 +27,8 @@ Its only names are `ID.ROLE.threefs.internal` and `ROLE.threefs.internal`. A
 client demands the exact node when it knows the ID, and otherwise the role.
 Standard verification does the rest. One authority serves one cluster, so a
 certificate means nothing in another. Session resumption is off, because it
-would skip the check of the certificate.
+would skip the check of the certificate. Both sides also exchange their
+[protocol number](COMPATIBILITY.md) inside TLS. It never affects permissions.
 
 **Permissions.** [One table](../crates/threefs-net/src/auth/policy.rs) lists
 who may call each method. What it does not list is refused, so a new method
