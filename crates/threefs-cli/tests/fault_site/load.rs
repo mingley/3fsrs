@@ -197,13 +197,14 @@ struct Known {
     unsure: Vec<Vec<Outcome>>,
 }
 
-#[derive(Default)]
 struct Counters {
     operations: AtomicU64,
     syncs: AtomicU64,
     /// By the operation and the number of the error.
     errors: Mutex<BTreeMap<(&'static str, i32), u64>>,
     slowest: AtomicU64,
+    /// When the cluster started, for times as in `events.log`.
+    start: Instant,
 }
 
 struct Worker {
@@ -254,6 +255,11 @@ impl Worker {
         let took = start.elapsed().as_millis() as u64;
         self.counters.slowest.fetch_max(took, Ordering::Relaxed);
         self.counters.operations.fetch_add(1, Ordering::Relaxed);
+        if took > 3_000 {
+            let at = self.counters.start.elapsed().as_secs_f64();
+            let (worker, took) = (self.number, took as f64 / 1e3);
+            eprintln!("{at:8.2} worker {worker}: {name} {file} took {took:.1} s");
+        }
         // What the directory below an absent mount says means nothing.
         let same = self.mount.alive() == Some(self.generation);
         match result {
@@ -603,6 +609,7 @@ impl Load {
             .args(["--exact", "fault_site::load::load_process", "--nocapture"])
             .env(MOUNTS, mounts.collect::<Vec<_>>().join(":"))
             .env("THREEFS_LOAD", format!("{seed} {workers}"))
+            .env(AGE, site.start.elapsed().as_secs_f64().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(File::create(site.root.join("load.log")).unwrap())
@@ -653,6 +660,7 @@ impl Load {
 }
 
 const MOUNTS: &str = "THREEFS_LOAD_MOUNTS";
+const AGE: &str = "THREEFS_LOAD_AGE";
 
 /// Not a test, but the process that [`Load`] starts.
 #[test]
@@ -667,7 +675,14 @@ fn load_process() {
     let plan = std::env::var("THREEFS_LOAD").unwrap();
     let (seed, count) = plan.split_once(' ').unwrap();
     let (seed, count): (u64, usize) = (seed.parse().unwrap(), count.parse().unwrap());
-    let counters = Arc::new(Counters::default());
+    let age: f64 = std::env::var(AGE).unwrap().parse().unwrap();
+    let counters = Arc::new(Counters {
+        operations: AtomicU64::new(0),
+        syncs: AtomicU64::new(0),
+        slowest: AtomicU64::new(0),
+        start: Instant::now() - Duration::from_secs_f64(age),
+        errors: Mutex::default(),
+    });
     let stop = Arc::new(AtomicBool::new(false));
     let mut workers = Vec::new();
     for number in 0..count {

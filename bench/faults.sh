@@ -11,7 +11,8 @@
 #
 # A seed decides which faults happen, but not how the processes react, so a
 # failure may need several runs to show again. Each failed run keeps its data
-# and the logs of all processes, and its report says where.
+# and the logs of all processes, and its report says where. THREEFS_FAULT_KEEP=1
+# keeps them always. load.log lists slow operations with times as in events.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 first=${1:-1} runs=${2:-20} seconds=${3:-300}

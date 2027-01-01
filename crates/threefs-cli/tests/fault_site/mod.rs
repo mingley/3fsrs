@@ -735,7 +735,9 @@ impl Site {
     /// The run was fine. Everything else keeps its data and logs.
     pub fn passed(mut self) {
         self.finish();
-        fs::remove_dir_all(&self.root).unwrap();
+        if std::env::var_os("THREEFS_FAULT_KEEP").is_none() {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
     }
 
     fn finish(&mut self) {
