@@ -222,7 +222,7 @@ fn at(chain: ChainId) -> threefs_proto::services::ChainEpoch {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::time::Instant;
 
     use threefs_core::{ChainVersion, NodeId, PublicTargetState, RoutingInfoVersion, TargetId};
@@ -233,18 +233,12 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(2);
 
-    /// A server that takes requests without an answer, and later no routing.
-    struct Failing {
-        server: TcpListener,
-        silent_until: Instant,
-    }
+    /// A chain of one server.
+    struct Single(SocketAddr);
 
-    impl RouteSource for Failing {
+    impl RouteSource for Single {
         async fn snapshot(&self) -> Result<Arc<Snapshot>> {
-            if Instant::now() > self.silent_until {
-                return Err(ThreeFsError::new(StatusCode::Unavailable, "no manager"));
-            }
-            let address = self.server.local_addr()?;
+            let address = self.0;
             let member = Member {
                 target: TargetId(1),
                 node: NodeId(1),
@@ -270,10 +264,13 @@ mod tests {
     /// must not have the whole time again.
     #[tokio::test]
     async fn an_update_keeps_its_time_limit() {
+        // It takes requests without an answer, and later no connections.
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = Arc::new(Single(server.local_addr().unwrap()));
         let start = Instant::now();
-        let source = Arc::new(Failing {
-            server: TcpListener::bind("127.0.0.1:0").unwrap(),
-            silent_until: start + LIMIT * 3 / 4,
+        std::thread::spawn(move || {
+            std::thread::sleep(LIMIT * 3 / 4);
+            drop(server);
         });
         let config = ClientConfig {
             attempt: Duration::from_millis(100),
