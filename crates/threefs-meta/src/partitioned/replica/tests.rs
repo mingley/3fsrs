@@ -522,6 +522,74 @@ async fn a_new_group_starts_after_many_attempts() {
     assert!(!log::is_new(&root, false).unwrap());
 }
 
+fn copy_files(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// An older disk of the primary must not hide changes that were confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_disk_is_noticed() {
+    let group = Group::new(3, 6, 1 << 30);
+    for node in group.nodes.clone() {
+        group.start(node).await;
+    }
+    group.settle().await;
+    let (node, kv) = group.primary().await;
+    put(&kv, b"key", b"1").await.unwrap();
+    group.settle().await;
+    let (root, old) = (&group.directories[&node].0, Directory::new());
+    let epoch = group.register.view().await.unwrap().epoch;
+    copy_files(root, &old.0);
+    put(&kv, b"key", b"2").await.unwrap();
+    drop(kv);
+
+    let halt = async |nodes: &[NodeId]| {
+        for &node in nodes {
+            group.crash(node);
+            while log_end(&group.directories[&node].0, Some(77)).is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    // The others have what is missing. It did not change the view since.
+    assert_eq!(group.register.view().await.unwrap().epoch, epoch);
+    halt(&[node]).await;
+    copy_files(&old.0, root);
+    group.start(node).await;
+    let dump = group.settle().await;
+    assert_eq!(dump, [(b"key".to_vec(), b"2".to_vec())]);
+
+    // Nobody else is there, but the view has changed since the copy.
+    halt(&group.nodes).await;
+    let view = View {
+        epoch: group.register.view().await.unwrap().epoch + 1,
+        primary: node,
+        members: vec![node],
+    };
+    *group.register.0.lock().unwrap() = view.clone();
+    copy_files(&old.0, root);
+    group.start(node).await;
+    let mut failure = group.members.lock().unwrap()[&node].failure();
+    let error = failure.wait_for(Option::is_some).await.unwrap().clone();
+    assert_eq!(error.unwrap().code(), StatusCode::VersionMismatch);
+
+    // Someone decides to go on with it. The others have to follow.
+    halt(&[node]).await;
+    let mut end = log_end(root, Some(77)).unwrap();
+    end.epoch = end.epoch.max(view.epoch);
+    *group.register.0.lock().unwrap() = recovered_view(node, end);
+    for node in group.nodes.clone() {
+        group.start(node).await;
+    }
+    let dump = group.settle().await;
+    assert_eq!(dump, [(b"key".to_vec(), b"1".to_vec())]);
+}
+
 /// Append to lists through whatever claims to be primary.
 async fn client(
     group: Arc<Group>,

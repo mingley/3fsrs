@@ -166,7 +166,8 @@ of a primary with an older epoch. So a server without data that is named by
 mistake cannot overwrite them while its epoch is lower than theirs.
 
 1. Give the managers the same chain tables as before. Files refer to the version
-   of the table that placed them, and would point to other chains otherwise.
+   of the table that placed them, and would point to other chains otherwise. An
+   [export of the managers' state](MANAGEMENT.md) keeps them.
 2. Stop all metadata servers, and run `threefs meta inspect DIR` for each. The
    greatest epoch, and then the greatest position, has every confirmed change.
 3. Run `threefs meta recover MANAGERS ID=ADDR DIR` on that machine.
@@ -175,6 +176,25 @@ mistake cannot overwrite them while its epoch is lower than theirs.
 The new epoch contains the current time in its upper half. It therefore is
 higher than all earlier ones, and differs even if someone recovers from one copy
 and later from another that does not know of the first attempt.
+
+### Going back to an older copy
+
+If every newer copy is lost, `threefs meta recover MANAGERS ID=ADDR DIR
+--accept-loss` starts from an older one, such as a backup of a stopped server's
+directory. All later changes are gone, and newer copies on other servers are
+replaced. Restart all mounts afterwards. Files that were deleted after the copy
+was made come back without their data if the storage servers have removed it.
+
+Without that command, an older disk must not go unnoticed:
+
+- A primary writes each epoch to its disk before the managers can record it. If
+  the record names it with a later one, it refuses to start.
+- Before it takes its place again, a primary asks the other active copies. If one
+  has a longer log, that one takes over, and nothing is lost.
+
+An older disk stays unnoticed if the view has not changed since the copy was made
+and no other active copy answers. A single server that is rolled back without a
+restart in between is the likely case.
 
 ## Tests
 
@@ -192,6 +212,7 @@ and later from another that does not know of the first attempt.
 | An interrupted snapshot or merge | It stops at each step that changes a file, and then goes on or opens again. Nothing is lost, and no file is left over |
 | A copied snapshot | It can hold parts of later commits. The receiver answers nothing, and cannot be primary, before it has the rest |
 | A forgotten view is noticed | Copies refuse a record that is older than their own log, and an empty server that it names cannot overwrite them. After a recovery all data is there. Also with three servers and real managers |
+| An older disk is noticed | The primary returns with a copy of its directory from before a confirmed change. Another copy takes over, or it refuses to start. After an explicit recovery, all servers have the older state. Also with three servers and real managers |
 | Servers with real managers | Three servers over TCP replace a stopped primary, take it back as a backup, and record every change of the view |
 | Damage is detected | Corruption before the last batch must fail the open |
 | POSIX behaviour | Path and link resolution, permissions, sticky and set-ID bits, immutable files, rename rules, open-unlinked files, listings in pages |

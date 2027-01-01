@@ -16,9 +16,9 @@ use threefs_core::{
     ChainTableId, ChainTableVersion, NodeId, Result, RoutingInfoVersion, StatusCode, ThreeFsError,
 };
 use threefs_meta::{
-    Arbiter, ChainTables, FixedChains, KvStatus, LogOptions, MetaServer, MetaStore, NoStorage,
-    PartitionedKv, Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View, log_end,
-    recovered_view,
+    Arbiter, ChainTables, FixedChains, KvStatus, LogEnd, LogOptions, MetaServer, MetaStore,
+    NoStorage, PartitionedKv, Replica, ReplicaOptions, StoreOptions, SystemClock, TcpPeers, View,
+    log_end, recovered_view,
 };
 use threefs_mgmtd::{ManagerClient, RoutingInfo};
 use threefs_net::Role;
@@ -32,7 +32,7 @@ Usage: threefs meta format MANAGERS ID=ADDR
                         [--removal-delay SECONDS] [--memory MIB]
        threefs meta show MANAGERS
        threefs meta inspect DIR
-       threefs meta recover MANAGERS ID=ADDR DIR
+       threefs meta recover MANAGERS ID=ADDR DIR [--accept-loss]
        threefs meta serve DIR ADDR CHAINS [STRIPE [CHUNK]] [--memory MIB]
 
 Serve file system metadata from DIR on ADDR, such as 127.0.0.1:7000. New files
@@ -59,6 +59,11 @@ their versions. Stop all metadata servers and run inspect on each DIR. The
 greatest epoch, and among equal ones the greatest position, has every confirmed
 change. Recover on that machine makes its server the primary. The others then
 copy from it when they start.
+
+If all newer copies are lost and DIR is an older one, such as a backup, recover
+refuses. With --accept-loss it goes on, and every later change is gone for good.
+Other servers then replace newer copies that they may still have. Restart all
+mounts afterwards.
 
 Serve is a single copy for local development, and assumes a table 1 of CHAINS
 chains that never changes.
@@ -235,22 +240,34 @@ async fn format(managers: &str, first: &str, out: &mut impl Write) -> Result<()>
 }
 
 /// Replace a record that is older than the copy in `dir`.
-async fn recover(managers: &str, first: &str, dir: &Path, out: &mut impl Write) -> Result<()> {
+async fn recover(
+    managers: &str,
+    first: &str,
+    dir: &Path,
+    accept_loss: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     let (node, addr) = server(first)?;
     let client = connect(managers).await?;
     let end = log_end(dir, Some(client.cluster()))?;
     let recorded = client.group(GROUP, BUDGET).await?;
     let recorded = recorded.map_or(0, |view| view.epoch);
-    if recorded >= end.epoch {
+    if recorded >= end.epoch && !accept_loss {
         return Err(ThreeFsError::new(
             StatusCode::AlreadyExists,
             format!(
-                "nothing to recover: the managers know epoch {recorded}, and this copy ends in {}",
-                end.epoch
+                "the managers know epoch {recorded}, and this copy ends in epoch {} at position {}. \
+                 If its server is the primary, just start it. If every newer copy is lost, \
+                 add --accept-loss to go on without the changes that this one lacks",
+                end.epoch, end.position
             ),
         ));
     }
-    let view = recovered_view(node, end);
+    let newest = LogEnd {
+        epoch: end.epoch.max(recorded),
+        ..end
+    };
+    let view = recovered_view(node, newest);
     let members = vec![GroupMember {
         node,
         addr: addr.to_string(),
@@ -485,9 +502,15 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             writeln!(out, "epoch={} position={}", end.epoch, end.position)?;
             return Ok(());
         }
-        [op, managers, first, dir] if op == "recover" => {
+        [op, managers, first, dir, rest @ ..] if op == "recover" => {
+            let accept_loss = match rest {
+                [] => false,
+                [flag] if flag == "--accept-loss" => true,
+                _ => return Err(invalid(USAGE)),
+            };
             server(first)?;
-            return runtime()?.block_on(recover(managers, first, Path::new(dir), out));
+            let work = recover(managers, first, Path::new(dir), accept_loss, out);
+            return runtime()?.block_on(work);
         }
         [op, managers] if op == "show" => return runtime()?.block_on(show(managers, out)),
         _ => {}
@@ -569,6 +592,7 @@ mod tests {
             "show",
             "recover 127.0.0.1:9 1=127.0.0.1:1",
             "recover 127.0.0.1:9 127.0.0.1:1 dir",
+            "recover 127.0.0.1:9 1=127.0.0.1:1 dir --accept",
             "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay",
             "run 1 dir 1=127.0.0.1:1 127.0.0.1:9 1 --removal-delay soon",
             "serve dir 127.0.0.1:0 4 --removal-delay 1",
@@ -757,6 +781,7 @@ mod tests {
             tokio::time::timeout(BUDGET, wait).await.unwrap()
         };
         complete().await;
+        let export = client.export(BUDGET).await.unwrap();
         drop(running.remove(&1));
         let second = mkdir(&peers, 3, 2).await;
         assert_ne!(second, 1);
@@ -793,13 +818,16 @@ mod tests {
         assert_eq!(chains.table(table), Some((ChainTableVersion(2), 2)));
         drop(running);
 
-        // New managers know neither the tables nor the metadata servers.
+        // New managers get an export from before the last primary and table.
         let (_server, addr) = manager(&dir.join("new manager")).await;
         let client = connect(&addr).await.unwrap();
+        client.import(export, BUDGET).await.unwrap();
         client.call(&join, BUDGET).await.unwrap();
-        for chains in 1..=2 {
-            grow(&client, chains).await;
-        }
+        grow(&client, 2).await;
+        assert_eq!(
+            client.group(GROUP, BUDGET).await.unwrap().unwrap().primary,
+            NodeId(1)
+        );
         let first = dir.join("1");
         let mut out = Vec::new();
         let released = async {
@@ -808,38 +836,76 @@ mod tests {
             }
         };
         tokio::time::timeout(BUDGET, released).await.unwrap();
-        recover(&addr, &servers[0], &first, &mut out).await.unwrap();
-        let error = recover(&addr, &servers[0], &first, &mut out).await;
+        let backup = dir.join("backup");
+        let copy = |from: &Path, to: &Path| {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        copy(&first, &backup);
+        recover(&addr, &servers[0], &first, false, &mut out)
+            .await
+            .unwrap();
+        let error = recover(&addr, &servers[0], &first, false, &mut out).await;
         assert_eq!(error.unwrap_err().code(), StatusCode::AlreadyExists);
-        let mut running = Vec::new();
-        for id in 1..=3 {
-            let dir = dir.join(id.to_string());
-            let line = args(&format!("run {id} {} {list} {addr} 3", dir.display()));
-            running.push(start(parse(&line).unwrap()).await.unwrap().0);
-        }
+        let launch_all = async || {
+            let mut running = Vec::new();
+            for id in 1..=3 {
+                let dir = dir.join(id.to_string());
+                let line = args(&format!("run {id} {} {list} {addr} 3", dir.display()));
+                running.push(start(parse(&line).unwrap()).await.unwrap().0);
+            }
+            running
+        };
+        let running = launch_all().await;
         mkdir(&peers, 3, 1000).await;
         // The first directory is from before.
         let mut caller = request_of(1).caller;
         caller.request = 0;
-        let stat = StatPath {
-            caller,
-            path: PathAt::root("/1"),
-            follow: true,
-        };
-        let found = async {
-            loop {
-                for node in 1..=3 {
-                    let packet = stat.encode_request(1).unwrap();
-                    if let Ok(reply) = peers.call(NodeId(node), packet).await
-                        && StatPath::decode_response(1, &reply).is_ok()
-                    {
-                        return;
+        let exists = async |name: u64| {
+            let stat = StatPath {
+                caller: caller.clone(),
+                path: PathAt::root(format!("/{name}")),
+                follow: true,
+            };
+            let found = async {
+                loop {
+                    for node in 1..=3 {
+                        let packet = stat.encode_request(1).unwrap();
+                        let reply = peers.call(NodeId(node), packet).await;
+                        match reply.and_then(|reply| StatPath::decode_response(1, &reply)) {
+                            Ok(_) => return true,
+                            Err(error) if error.code() == StatusCode::NotFound => return false,
+                            Err(_) => {}
+                        }
                     }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
+            };
+            tokio::time::timeout(BUDGET, found).await.unwrap()
+        };
+        assert!(exists(1).await && exists(1000).await);
+        drop(running);
+
+        // All servers go back to an older copy, but only on request.
+        let second = dir.join("2");
+        let released = async {
+            while (1..=3).any(|id| log_end(&dir.join(id.to_string()), None).is_err()) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(BUDGET, found).await.unwrap();
+        tokio::time::timeout(BUDGET, released).await.unwrap();
+        std::fs::remove_dir_all(&second).unwrap();
+        copy(&backup, &second);
+        let error = recover(&addr, &servers[1], &second, false, &mut out).await;
+        assert_eq!(error.unwrap_err().code(), StatusCode::AlreadyExists);
+        recover(&addr, &servers[1], &second, true, &mut out)
+            .await
+            .unwrap();
+        let running = launch_all().await;
+        assert!(exists(1).await && !exists(1000).await);
         drop(running);
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::remove_dir_all(dir).unwrap();

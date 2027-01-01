@@ -406,7 +406,8 @@ pub fn log_end(root: &Path, group: Option<u64>) -> Result<LogEnd> {
 }
 
 /// The view that makes this copy the primary of a group whose arbiter forgot
-/// it. Only offer it to an arbiter with a lower epoch than the copy.
+/// it. Only offer it to an arbiter with a lower epoch than the copy. To give up
+/// commits that the copy lacks, pass the arbiter's epoch if that is higher.
 ///
 /// Its epoch must be new even if someone recovers again, from another copy
 /// that does not know of this attempt. It therefore contains the time.
@@ -723,7 +724,21 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
             return None;
         }
         let mut members = view.members;
-        if view.primary != id {
+        if view.primary == id {
+            if self.was_rolled_back(view.epoch).await? {
+                self.fail(&ThreeFsError::new(
+                    StatusCode::VersionMismatch,
+                    "this copy is older than when it was last the primary, \
+                     see threefs meta recover",
+                ));
+                return None;
+            }
+            // Another one can have confirmed commits that this disk lost. It
+            // takes over, as this one no longer renews its lease.
+            if self.is_behind(&members, end).await {
+                return None;
+            }
+        } else {
             members.retain(|member| *member != view.primary);
             // Once per epoch, and never after an attempt that can still take
             // effect. The old primary must not get another promise then.
@@ -743,11 +758,27 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
             primary: id,
             members,
         };
+        self.remember(next.epoch).await.ok()?;
         match self.arbiter.replace(next.clone()).await {
             Ok(true) => Some(next),
             // If it did happen, the next round finds this replica as primary.
             _ => None,
         }
+    }
+
+    /// Only this replica proposes itself, and it remembers that first. The
+    /// exceptions are the epochs that an operator starts with. `None` if the
+    /// disk does not answer.
+    async fn was_rolled_back(&self, epoch: u64) -> Option<bool> {
+        let root = self.root.clone();
+        let known = blocking(move || log::proposed(&root)).await.ok()?.ok()?;
+        // Copies from before this record have none.
+        Some(epoch as u32 != 1 && known.is_some_and(|known| known < epoch))
+    }
+
+    async fn remember(&self, epoch: u64) -> Result<()> {
+        let root = self.root.clone();
+        blocking(move || log::propose(&root, epoch)).await?
     }
 
     /// Whether another backup that answers has a longer log.
@@ -868,6 +899,9 @@ impl<A: Arbiter, N: ReplicaNetwork> Inner<A, N> {
             if let Some(next) = &proposal {
                 // Stick to one proposal until its fate is known. An earlier
                 // attempt can still arrive.
+                if self.remember(next.epoch).await.is_err() {
+                    continue;
+                }
                 let done = match self.arbiter.replace(next.clone()).await {
                     Ok(true) => true,
                     Ok(false) => match self.arbiter.view().await {

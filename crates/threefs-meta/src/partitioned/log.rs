@@ -518,6 +518,37 @@ pub(super) fn is_new(root: &Path, new: bool) -> Result<bool> {
     Ok(path.try_exists()?)
 }
 
+const PROPOSED: &str = "proposed";
+
+/// Remember the epoch of a view that names this replica as primary. Call this
+/// before the arbiter can get it. An older disk then shows at the next start.
+pub(super) fn propose(root: &Path, epoch: u64) -> Result<()> {
+    let mut bytes = epoch.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
+    let temporary = root.join("proposed.new");
+    fs::write(&temporary, &bytes)?;
+    File::open(&temporary)?.sync_all()?;
+    fs::rename(&temporary, root.join(PROPOSED))?;
+    Ok(sync_directory(root)?)
+}
+
+/// The last epoch that was remembered, if any was.
+pub(super) fn proposed(root: &Path) -> Result<Option<u64>> {
+    let path = root.join(PROPOSED);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let fields = bytes.first_chunk::<8>().zip(bytes.get(8..));
+    match fields {
+        Some((epoch, crc)) if crc == crc32c(epoch).to_le_bytes() => {
+            Ok(Some(u64::from_le_bytes(*epoch)))
+        }
+        _ => Err(corrupt(&path, 0)),
+    }
+}
+
 /// Write out what changed, and drop the log through `position`, where a segment
 /// ends. `settle` as in [`Tables::snapshot`]. `lock` is for a merge that this
 /// can start.
