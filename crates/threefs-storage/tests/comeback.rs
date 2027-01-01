@@ -474,6 +474,24 @@ mod slow {
         Ok(())
     }
 
+    /// The disk is ready, but the managers do not answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disk_stays_open_until_the_managers_know_it() -> Result<()> {
+        let mut c = cluster("slow-alone", 3).await?;
+        let release = restart(&mut c, Opening::Engine).await?;
+        rounds(&c, 3).await;
+        c.manager.isolate(2, true);
+        drop(release);
+        until(&c, |c| !is_free(c, 2)).await;
+        rounds(&c, 20).await;
+        assert!(!is_free(&c, 2) && c.serving().len() == 2);
+        c.manager.isolate(2, false);
+        until(&c, |c| c.serving().len() == 3).await;
+        c.settle().await;
+        c.check("k", Some("one")).await;
+        Ok(())
+    }
+
     /// The other target of the server serves, and a shutdown hands it over.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_server_serves_and_stops_while_a_disk_hangs() -> Result<()> {
