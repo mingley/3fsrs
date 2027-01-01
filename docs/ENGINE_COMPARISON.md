@@ -4,7 +4,8 @@
 DeepSeek's and 64 KiB values 1.4 to 1.9 times. At 512 KiB, where the disk is the
 limit, and for reads from memory it is level or somewhat ahead.** This compares one
 component. It says nothing about DeepSeek 3FS as a system: no RDMA, no
-FoundationDB, no C++ storage service and no matched cluster was involved.
+FoundationDB, no C++ storage service and no matched cluster was involved. File
+metadata was compared [separately](SYSTEM_COMPARISON.md).
 
 DeepSeek's `chunk_engine` is a Rust crate over RocksDB. `bench/upstream` builds
 the [pinned revision](../upstream/3fs.lock.json) unmodified and drives it in its

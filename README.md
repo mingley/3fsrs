@@ -31,6 +31,7 @@ Run `threefs status` for per-crate progress and see the
 | [Read design](docs/READ_DESIGN.md), [read measurements](docs/READ_EXPERIMENT.md) and [checksums](docs/CRC_EXPERIMENT.md) | Range consistency, admission, upstream design and local performance controls |
 | [Write experiment](docs/WRITE_EXPERIMENT.md) | Compare coordinator writes, peer forwarding and compact overwrite replies over loopback TCP |
 | [Engine comparison](docs/ENGINE_COMPARISON.md) | The chunk engine against the pinned DeepSeek engine on one machine, with limits |
+| [System comparison](docs/SYSTEM_COMPARISON.md) | The metadata service against DeepSeek's whole system with FoundationDB, and why file data could not be compared |
 | [Small writes](docs/SMALL_WRITES.md) | Patches in place of whole chunks: format, forwarding, measurements and limits |
 | [Cold reads](docs/COLD_READ_EXPERIMENT.md) | The blocking pool against io_uring with registered buffers, cold and from the page cache |
 | [Certificates and permissions](docs/SECURITY.md) | Set up a secured cluster, who may call what, cost and limits |

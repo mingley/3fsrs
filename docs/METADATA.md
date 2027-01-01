@@ -282,8 +282,8 @@ With 64 clients, two copies create about 48,000 files per second, 3.4 times less
 than one. The third copy costs nothing measurable, since the backups work at the
 same time. Reads cost the same with any number of copies.
 
-This is not a comparison with FoundationDB or with DeepSeek's service, which
-were not run. `nobarrier` and a virtual disk also make a sync cheaper than on
+The [system comparison](SYSTEM_COMPARISON.md) measures the real servers against
+DeepSeek's service on FoundationDB. `nobarrier` and a virtual disk also make a sync cheaper than on
 many real drives. A slower sync favours neither variant at low concurrency.
 
 ## Reads with backups
