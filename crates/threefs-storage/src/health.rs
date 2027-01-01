@@ -4,11 +4,11 @@
 //! as a failure too. Its callers then get an error at once. The thread itself
 //! cannot be stopped, so a limit per target keeps threads for other disks.
 //!
-//! A failure is final for this process. Only a restart reads back what the
-//! disk really holds.
+//! A failure is final for the engine. Only opening the disk again tells what it
+//! really holds, see `comeback.rs`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,8 @@ pub(crate) struct Health {
     running: Mutex<BTreeMap<u64, u64>>,
     threads: Arc<Semaphore>,
     failure: watch::Sender<Option<ThreeFsError>>,
+    /// The disk itself is in question, not only whether it answers.
+    lasting: AtomicBool,
 }
 
 /// Held by the blocking thread, because its caller can disappear earlier.
@@ -55,6 +57,7 @@ impl Health {
             running: Mutex::default(),
             threads: Arc::new(Semaphore::new(DISK_THREADS)),
             failure: watch::Sender::new(None),
+            lasting: AtomicBool::new(false),
         }
     }
 
@@ -83,13 +86,29 @@ impl Health {
             .unwrap_or_else(|| lost("no longer watched"))
     }
 
-    /// Keeps the first reason.
+    /// Keeps the first reason, unless that was a passing one. The target stays
+    /// out until an operator wants it back.
     pub fn fail(&self, reason: &str) {
+        self.failure.send_if_modified(|failure| {
+            let first = !self.lasting.swap(true, Ordering::SeqCst);
+            if first {
+                *failure = Some(lost(reason));
+            }
+            first
+        });
+    }
+
+    /// Like [`Self::fail`], for something that says nothing bad about the data.
+    pub fn fail_for_now(&self, reason: &str) {
         self.failure.send_if_modified(|failure| {
             let first = failure.is_none();
             failure.get_or_insert_with(|| lost(reason));
             first
         });
+    }
+
+    pub fn is_lasting(&self) -> bool {
+        self.lasting.load(Ordering::SeqCst)
     }
 
     /// Compare the work in progress with the limit. `engine` is the engine's
@@ -110,7 +129,7 @@ impl Health {
         if let Some((_, begin)) = running.first_key_value()
             && watched.saturating_sub(*begin) > self.limit
         {
-            self.fail("an operation did not finish in time");
+            self.fail_for_now("an operation did not finish in time");
         }
     }
 
@@ -259,8 +278,12 @@ mod tests {
         for step in 1..=5 {
             health.examine(step * 200, Ok(()));
         }
-        assert!(health.failure().is_some());
+        assert!(health.failure().is_some() && !health.is_lasting());
         drop(_release);
+        // What the operation then reports counts for more.
+        health.fail("sync");
+        assert!(health.is_lasting());
+        assert!(health.failure().unwrap().message().ends_with("sync"));
 
         let fenced = Health::new(LIMIT);
         fenced.examine(0, Err(ThreeFsError::new(StatusCode::Internal, "sync")));

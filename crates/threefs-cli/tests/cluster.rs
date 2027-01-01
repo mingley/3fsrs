@@ -1,7 +1,8 @@
 //! A complete cluster of separate processes: three managers and three storage
 //! servers, all started from the command line. Each storage server is killed
 //! in turn, and once the leading manager with it, while clients keep writing.
-//! In the end every replica must hold every acknowledged write.
+//! In the end every replica must hold every acknowledged write. Another test
+//! takes targets out and back in while all processes keep running.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,7 +19,7 @@ use threefs_mgmtd::ManagerClient;
 use threefs_net::{Protection, Role, Security, TcpTransport, Transport};
 use threefs_proto::services::{ChainEpoch, ChunkRange, ReadChunks, RpcRequest, WriteChunk};
 use threefs_storage::{
-    ChainRoute, ClientConfig, MAX_VALUE, ManagedMembership, RouteSource, StorageClient,
+    ChainRoute, ClientConfig, MAX_VALUE, ManagedMembership, Member, RouteSource, StorageClient,
 };
 use tokio::task::JoinSet;
 use tokio::time::sleep;
@@ -103,11 +104,15 @@ impl Process {
         child.wait().unwrap();
     }
 
-    fn terminate(&mut self) {
-        let mut child = self.child.take().unwrap();
-        let pid = child.id().to_string();
-        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+    fn signal(&self, signal: &str) {
+        let pid = self.child.as_ref().unwrap().id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status();
         assert!(sent.unwrap().success());
+    }
+
+    fn terminate(&mut self) {
+        self.signal("-TERM");
+        let mut child = self.child.take().unwrap();
         assert!(child.wait().unwrap().success(), "{:?}", self.args);
     }
 }
@@ -161,7 +166,9 @@ fn format(args: &[&str]) {
 
 impl Site {
     fn new(certified: bool) -> Result<Self> {
-        let name = format!("cluster-{}-{certified}", std::process::id());
+        static SITES: AtomicU64 = AtomicU64::new(0);
+        let site = SITES.fetch_add(1, Ordering::SeqCst);
+        let name = format!("cluster-{}-{site}", std::process::id());
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&root)?;
         let root = Scratch(root);
@@ -426,6 +433,107 @@ async fn certified_processes_survive_the_same_and_refuse_strangers() -> Result<(
         }
     }
     survive(site, &[2]).await
+}
+
+/// Overwrite all chunks of a running server.
+fn ruin(site: &Site, target: u32) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let path = site._root.0.join(format!("target{target}/extents.bin"));
+    let file = fs::File::options().read(true).write(true).open(path)?;
+    let (mut data, mut at) = (vec![0; 1 << 20], 0);
+    loop {
+        let len = file.read_at(&mut data, at)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // The file is large and mostly empty.
+        if data[..len].iter().any(|&byte| byte != 0) {
+            file.write_all_at(&vec![0xa5; len], at)?;
+        }
+        at += len as u64;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targets_leave_and_return_while_their_servers_run() -> Result<()> {
+    let site = Site::new(false)?;
+    let command = async |command: String| {
+        let command = serde_json::from_str(&command).unwrap();
+        site.client.apply(&command, BUDGET).await.map(drop)
+    };
+    command(r#"{"SetChain":{"id":1,"targets":[1,2,3]}}"#.into()).await?;
+    let config = ClientConfig::default();
+    let client = Arc::new(StorageClient::new(Arc::clone(&site.routes), config)?);
+    let lane = client.lane()?;
+    for n in 0..64 {
+        // Nobody replaces these.
+        let request = WriteChunk {
+            at: at(ChainVersion(0)),
+            chunk: ChunkId::new([b'x', n]),
+            tag: lane.tag(),
+            flags: 0,
+            offset: 0,
+            data: vec![n; VALUE].into(),
+        };
+        client.call(request, BUDGET).await?;
+    }
+    let progress = Arc::new(Progress::default());
+    let mut tasks = JoinSet::new();
+    for id in 0..WRITERS {
+        tasks.spawn(write(Arc::clone(&client), Arc::clone(&progress), id));
+        tasks.spawn(observe(Arc::clone(&client), Arc::clone(&progress), id));
+    }
+    progress.advance().await;
+
+    for node in 1..=3 {
+        let rest: Vec<_> = (1..=3).filter(|&id| id != node).collect();
+        command(format!(r#"{{"DisableTarget":{node}}}"#)).await?;
+        site.serving(&rest).await;
+        progress.advance().await;
+        command(format!(r#"{{"EnableTarget":{node}}}"#)).await?;
+        site.serving(&[1, 2, 3]).await;
+        progress.advance().await;
+    }
+
+    ruin(&site, 2)?;
+    let values = async |member: &Member, version| {
+        let security = Security::trusted_network();
+        let transport = connect(&security, member.node, member.client).await?;
+        let mut values = Vec::new();
+        for n in 0..64 {
+            let request = read(&ChunkId::new([b'x', n]), version).encode_request(1)?;
+            let reply = transport.call(member.node, request).await;
+            let reply = reply.and_then(|reply| ReadChunks::decode_response(1, &reply));
+            values.push(reply.map(|mut reply| reply.values.remove(0)));
+        }
+        Ok::<_, ThreeFsError>(values)
+    };
+    let route = site.route().await?;
+    let ruined = route.serving().find(|member| member.node == NodeId(2));
+    let found = values(ruined.unwrap(), route.version).await?;
+    assert!(found.iter().filter(|value| value.is_err()).count() >= 16);
+    site.serving(&[1, 3]).await;
+    progress.advance().await;
+    sleep(Duration::from_secs(1)).await;
+    site.serving(&[1, 3]).await;
+    site.storage[1].signal("-USR1");
+    site.serving(&[1, 2, 3]).await;
+    progress.advance().await;
+
+    progress.stop.store(true, Ordering::SeqCst);
+    while let Some(task) = tasks.join_next().await {
+        task.expect("client failed")?;
+    }
+    let expected = progress.acknowledged.lock().unwrap().clone();
+    site.verify(&expected).await;
+    let route = site.route().await?;
+    for member in route.serving() {
+        for (n, value) in values(member, route.version).await?.into_iter().enumerate() {
+            let expected = [n as u8; VALUE];
+            assert_eq!(value?.as_deref(), Some(&expected[..]), "{}", member.node);
+        }
+    }
+    Ok(())
 }
 
 async fn survive(mut site: Site, victims: &[usize]) -> Result<()> {

@@ -213,6 +213,16 @@ pub fn format_target(
     publish(&dir.join(FILE), &record.encode())
 }
 
+/// Have the next reader find what the disk holds. See `comeback.rs`.
+fn drop_cached(file: &File) -> Result<()> {
+    // Pages that are not written yet would stay.
+    file.sync_all()?;
+    #[cfg(target_os = "linux")]
+    rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)
+        .map_err(std::io::Error::from)?;
+    Ok(())
+}
+
 pub(crate) struct Target {
     pub id: TargetId,
     pub engine: Arc<ChunkEngine>,
@@ -253,7 +263,14 @@ impl Identity {
 }
 
 impl Target {
-    pub fn open(dir: &Path, cluster: u64, id: TargetId, disk_timeout: Duration) -> Result<Self> {
+    /// `ledger` is a new one, or that of the same disk before it was closed.
+    pub fn open(
+        dir: &Path,
+        cluster: u64,
+        id: TargetId,
+        disk_timeout: Duration,
+        ledger: Arc<Ledger>,
+    ) -> Result<Self> {
         let path = dir.join(FILE);
         let record = load(&path, id)?;
         if record.cluster != cluster || record.target != id {
@@ -285,13 +302,54 @@ impl Target {
             graves: Arc::new(Graves::new(record.floor, Box::new(save))),
             engine: Arc::new(engine),
             health: Arc::new(Health::new(disk_timeout)),
-            ledger: Arc::default(),
+            ledger,
             accesses: AccessLog::new(),
             dir: dir.to_owned(),
             device: dir.metadata()?.dev(),
             idle: Mutex::default(),
             identity,
         })
+    }
+
+    /// Like [`Self::open`], for a disk that this process had open before.
+    /// `Unavailable` means that something still uses it.
+    pub fn reopen(
+        dir: &Path,
+        cluster: u64,
+        disk_timeout: Duration,
+        before: &Claim,
+        ledger: Arc<Ledger>,
+    ) -> Result<Self> {
+        let id = before.target;
+        for file in [FILE, "metadata.wal", "extents.bin"] {
+            let path = dir.join(file);
+            if regular(&path)?.is_some() {
+                drop_cached(&File::open(path)?)?;
+            }
+        }
+        let target = Self::open(dir, cluster, id, disk_timeout, ledger)?;
+        let now = target.claim();
+        if now.disk != before.disk {
+            return Err(refuse(format!("found another disk of {id}")));
+        }
+        let moved = now.adopted.map(|at| at.0) != before.adopted.map(|at| at.0);
+        if before.adopted.is_some() && moved || now.adopted < before.adopted {
+            return Err(refuse(format!("the disk of {id} was rolled back")));
+        }
+        Ok(target)
+    }
+
+    /// Take it apart if nothing else uses it any more. Every thread that works
+    /// on the disk holds the target or its engine, and nobody can get hold of
+    /// them again after this.
+    pub fn into_parts(self: Arc<Self>) -> std::result::Result<Self, Arc<Self>> {
+        // These are only ever cloned from the target, or from each other.
+        let busy = Arc::strong_count(&self.engine) > 1 || Arc::strong_count(&self.graves) > 1;
+        if busy {
+            Err(self)
+        } else {
+            Arc::try_unwrap(self)
+        }
     }
 
     /// Reads from the disk. `sharing` counts the targets on this file system.
@@ -452,7 +510,11 @@ mod tests {
             Self(dir)
         }
         fn open(&self, id: u64) -> Result<Target> {
-            Target::open(&self.0, CLUSTER, TargetId(id), Duration::MAX)
+            let (limit, ledger) = (Duration::MAX, Arc::default());
+            Target::open(&self.0, CLUSTER, TargetId(id), limit, ledger)
+        }
+        fn reopen(&self, before: &Claim) -> Result<Target> {
+            Target::reopen(&self.0, CLUSTER, Duration::MAX, before, Arc::default())
         }
     }
 
@@ -475,7 +537,7 @@ mod tests {
         format_target(&dir.0, CLUSTER, TargetId(1), SMALL)?;
         assert!(format_target(&dir.0, CLUSTER, TargetId(1), SMALL).is_err());
         assert_eq!(code(dir.open(2)), refused);
-        let foreign = Target::open(&dir.0, 8, TargetId(1), Duration::MAX);
+        let foreign = Target::open(&dir.0, 8, TargetId(1), Duration::MAX, Arc::default());
         assert_eq!(code(foreign), refused);
 
         let chain = ChainId(3);
@@ -508,6 +570,45 @@ mod tests {
         fs::remove_file(dir.0.join("metadata.wal"))?;
         fs::remove_file(dir.0.join("extents.bin"))?;
         assert_eq!(code(dir.open(1)), refused);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_same_disk_comes_back_and_only_once_it_is_free() -> Result<()> {
+        let refused = Some(StatusCode::VersionMismatch);
+        let dir = Dir::new("reopen");
+        format_target(&dir.0, CLUSTER, TargetId(1), SMALL)?;
+        let target = Arc::new(dir.open(1)?);
+        target.adopt(ChainId(3), ChainVersion(4), Serving)?;
+        let old = fs::read(dir.0.join(FILE))?;
+        target.adopt(ChainId(3), ChainVersion(5), Serving)?;
+        let chunk = target
+            .engine
+            .put(threefs_core::ChunkId::new(b"k"), ChunkVer(1), b"value")?;
+        let claim = target.claim();
+
+        let engine = Arc::clone(&target.engine);
+        let target = target.into_parts().err().expect("the engine is in use");
+        drop(engine);
+        let other = Arc::clone(&target);
+        let target = target.into_parts().err().expect("the target is in use");
+        drop(other);
+        drop(target.into_parts().ok().expect("nothing else uses it"));
+        assert!(code(dir.reopen(&claim)) == Some(StatusCode::Unavailable));
+        assert_eq!(chunk.read()?, b"value");
+        drop(chunk);
+
+        let target = dir.reopen(&claim)?;
+        assert_eq!(target.claim(), claim);
+        drop(target);
+        let adopted = Some((ChainId(3), ChainVersion(6)));
+        assert_eq!(code(dir.reopen(&Claim { adopted, ..claim })), refused);
+        let adopted = Some((ChainId(2), ChainVersion(5)));
+        assert_eq!(code(dir.reopen(&Claim { adopted, ..claim })), refused);
+        let disk = [0; 16];
+        assert_eq!(code(dir.reopen(&Claim { disk, ..claim })), refused);
+        fs::write(dir.0.join(FILE), old)?;
+        assert_eq!(code(dir.reopen(&claim)), refused);
         Ok(())
     }
 

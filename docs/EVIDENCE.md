@@ -181,7 +181,9 @@ the head does not hold. Separate machines and power loss were not tested.
 
 With the feature `fault-injection`, which `--all-features` turns on, the same
 randomized test also fills disks, makes them read-only, makes chunks unreadable
-and breaks connections between servers in one direction. Seeds 0..60 passed.
+breaks connections between servers in one direction and lets disk operations hang.
+Targets that had to leave return by themselves or on request while their server
+runs. Seeds 0..100 passed with 129 such returns.
 `tests/full.rs`, `tests/bad_disk.rs` and `tests/partition.rs` check each of
 these alone. `tests/full.rs` also empties and refills a full chain six times and
 checks how many large chunks fit each time. The faults are injected above the engine, by refusing its writes or
@@ -197,8 +199,14 @@ refuses a replaced and a rolled back disk, and disables and enables a target.
 answers. The randomized test includes such servers. It also gives up writes that
 were only ever refused, and checks that they left no trace. No test hangs a
 request inside a server that had answered before.
-Unit tests of the disk watch block a thread for real. No test makes a disk
-hang or fail a sync underneath a running server. They fail the target by hand
+Unit tests of the disk watch block a thread for real. `tests/comeback.rs` does
+the same under a running server: the target leaves, its directory stays closed to
+everybody until the thread ends, and what the thread still writes is gone after
+the return. The file also covers requests for a target of each role and for the
+last replica, disabled targets, exchanged and rolled back disks, returns after a
+broken connection, and the limit for a target that keeps failing. Each of these
+defects made one of its tests or the randomized one fail: MUTATIONS. No test makes a
+disk fail a sync underneath a running server. They fail the target by hand
 instead. `cargo test --locked -p threefs-cli --test cluster` starts three
 managers and three storage servers as processes. It kills each storage server
 with SIGKILL, and the leading manager with the second one, while four clients

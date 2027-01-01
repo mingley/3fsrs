@@ -485,9 +485,11 @@ impl Cluster {
             }
             tokio::task::yield_now().await;
         }
+        let status = self.servers.values().map(StorageServer::status);
         panic!(
-            "cluster did not settle: {last:?}, {:?}",
-            self.manager.current()
+            "cluster did not settle: {last:?}, {:?}, {:?}",
+            self.route(),
+            status.collect::<Vec<_>>()
         );
     }
 

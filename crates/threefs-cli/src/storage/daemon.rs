@@ -55,6 +55,7 @@ other storage servers on another (default 127.0.0.1:7801). It prints
 `threefs mgmtd send` made it part of a chain. Restart a server with the same
 addresses, as others are refused until its last lease has ended. SIGINT or
 SIGTERM finishes current requests and hands over. A second one exits at once.
+SIGUSR1 is described below.
 
 Without a certificate, see threefs auth --help, anyone who can connect can read
 and change all data. Addresses must then be on the loopback interface unless
@@ -64,9 +65,20 @@ All addresses are numeric.
 
 A disk that fails a sync, or takes more than 10 s for any operation, leaves
 its chain at once. So does one that rejects a write for any reason but a lack of
-space, or damages 16 chunks within an hour, and a target that gives other servers no answer for that
-long, unless it is the last one of its chain. The other targets keep serving.
-Restart the server to use that target again.
+space, or damages 16 chunks within an hour, and a target that gives other servers
+no answer for that long or has lost the connection to one of them, unless it is
+the last one of its chain. The other targets keep serving.
+
+A target that left returns without a restart. The server opens its directory
+again and copies what it missed. After a lost connection or a hang that ended
+well this happens by itself, 30 s later and after twice that each further time,
+up to 5 times in a row. In all other cases it waits for you, and standard error
+says so. Look at the disk first. Then send the server SIGUSR1, which brings back
+all such targets, or use `threefs mgmtd send` with DisableTarget and, once
+standard error says that the target `returns once it is enabled`, EnableTarget.
+In between the server does not use the directory. It accepts only the same disk
+again. If that cannot be opened, standard error says why, and you have to ask
+once more.
 
 Every target is read once a day, or at --scrub-mib MiB/s (default 10, 0 for
 never) if that takes longer. A damaged chunk is restored from another replica.
@@ -279,6 +291,20 @@ fn describe(status: &TargetStatus) -> String {
     line
 }
 
+/// Bring back every target that left its chain.
+fn reopen(server: &StorageServer<ManagedMembership>) {
+    for status in server.status() {
+        // Those in service refuse.
+        if server.reopen_target(status.target).is_ok() {
+            let _ = writeln!(
+                io::stderr(),
+                "target {}: asked to return",
+                status.target.get()
+            );
+        }
+    }
+}
+
 struct Stop([Signal; 2]);
 
 impl Stop {
@@ -300,6 +326,8 @@ impl Stop {
 
 async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
     let mut stop = Stop::new()?;
+    // By default it would end the process.
+    let mut returns = signal(SignalKind::user_defined1())?;
     let Options { managers, config } = options;
     let client = ManagerClient::new(config.node, config.cluster, managers)?;
     let security = config.security.clone();
@@ -329,6 +357,7 @@ async fn serve(options: Options, stdout: &mut impl Write) -> Result<()> {
         known = current;
         tokio::select! {
             () = tokio::time::sleep(WATCH) => {}
+            _ = returns.recv() => reopen(&server),
             () = stop.requested() => break,
         }
     }

@@ -30,6 +30,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::ChainRoute;
+use crate::comeback::{Closed, Comeback, Job, too_early};
 use crate::epoch::{Epoch, not_admitted, unavailable};
 use crate::health::Health;
 use crate::links::Links;
@@ -142,8 +143,9 @@ pub struct TargetStatus {
 
 struct Host {
     id: TargetId,
-    /// Taken on shutdown, which releases the disk.
+    /// Taken on shutdown, and while the target is out of its chain for longer.
     target: Mutex<Option<Arc<Target>>>,
+    comeback: Comeback,
     current: Mutex<Option<Arc<Epoch>>>,
     trouble: Mutex<Option<ThreeFsError>>,
     reach: Reach,
@@ -154,6 +156,36 @@ struct Host {
     /// Held while changing or advancing the chain version.
     transition: tokio::sync::Mutex<()>,
     wake: Notify,
+}
+
+impl Host {
+    /// Why it cannot serve, and whether that lasts until an operator helps.
+    fn failure(&self) -> Option<(ThreeFsError, bool)> {
+        let target = self.target.lock().unwrap().clone();
+        match target {
+            Some(target) => Some((target.health.failure()?, target.health.is_lasting())),
+            None => self.comeback.closed().map(|c| (c.failure, c.lasting)),
+        }
+    }
+
+    fn claim(&self) -> Option<Claim> {
+        // In this order, as the target is replaced the other way round.
+        let target = self.target.lock().unwrap();
+        match &*target {
+            Some(target) => Some(target.claim()),
+            None => self.comeback.closed().map(|closed| closed.claim),
+        }
+    }
+}
+
+/// Whether the managers know that this target left its chain.
+fn is_out(routing: &Snapshot, target: TargetId) -> bool {
+    routing.find(target).is_none_or(|(_, _, member)| {
+        matches!(
+            member.state,
+            PublicTargetState::Offline | PublicTargetState::LastSrv
+        )
+    })
 }
 
 struct Node<M> {
@@ -196,10 +228,7 @@ fn stopping() -> ThreeFsError {
 
 impl<M: Membership> Node<M> {
     fn claims(&self) -> Vec<Claim> {
-        self.hosts
-            .iter()
-            .filter_map(|host| Some(host.target.lock().unwrap().as_ref()?.claim()))
-            .collect()
+        self.hosts.iter().filter_map(|host| host.claim()).collect()
     }
 
     fn complaints(&self) -> Vec<Unreachable> {
@@ -305,23 +334,27 @@ impl<M: Membership> Node<M> {
     }
 
     async fn step(&self, host: &Host) -> Result<bool> {
-        let target = host.target.lock().unwrap().clone().ok_or_else(stopping)?;
-        if let Some(error) = target.health.failure() {
-            return Err(error);
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(stopping());
         }
         let Some(snapshot) = self.routing.lock().unwrap().clone() else {
             return Err(unavailable("no routing information yet"));
         };
+        let disabled = snapshot.find(host.id).is_some_and(|(_, _, m)| m.disabled);
+        if disabled {
+            self.retire(host).await;
+            self.give_up(host.id).await?;
+            // Meanwhile the disk can be taken out.
+            host.comeback.disabled();
+            self.release(host).await?;
+            return Ok(true);
+        }
+        let target = self.present(host, &snapshot).await?;
         let Some((chain, route, member)) = snapshot.find(host.id) else {
             self.retire(host).await;
             return Ok(true);
         };
         route.validate()?;
-        if member.disabled {
-            self.retire(host).await;
-            self.give_up(host.id).await?;
-            return Ok(true);
-        }
         let current = host.current.lock().unwrap().clone();
         let current = current.filter(|e| e.core.chain == chain && e.version() == route.version);
         let epoch = match current {
@@ -441,8 +474,161 @@ impl<M: Membership> Node<M> {
 
     fn lost(&self, target: TargetId) -> Option<ThreeFsError> {
         let host = self.hosts.iter().find(|host| host.id == target)?;
-        let target = host.target.lock().unwrap().clone()?;
-        target.health.failure()
+        host.failure().map(|(error, _)| error)
+    }
+
+    /// The target, if it may take part in a chain. One that had to leave is
+    /// opened again once that is allowed. See `comeback.rs`.
+    async fn present(&self, host: &Host, routing: &Snapshot) -> Result<Arc<Target>> {
+        let target = host.target.lock().unwrap().clone();
+        if let Some(target) = target.filter(|target| target.health.failure().is_none()) {
+            return Ok(target);
+        }
+        self.isolate(host);
+        host.comeback.left(self.lease.now());
+        // Managers that lost their record hide a chain until they know its state.
+        let adopted = host.claim().and_then(|claim| claim.adopted);
+        if adopted.is_some() && routing.find(host.id).is_none() {
+            return Err(unavailable("its chain is not in the routing"));
+        }
+        if !is_out(routing, host.id) {
+            return Err(unavailable("leaving the chain"));
+        }
+        self.release(host).await?;
+        let asked = host.comeback.due(self.lease.now())?;
+        if !asked {
+            self.check_way_back(host, routing).await?;
+        }
+        let target = self.reopen(host, asked).await?;
+        // The other way round it would be missing for a moment.
+        *host.target.lock().unwrap() = Some(Arc::clone(&target));
+        host.comeback.returned(self.lease.now());
+        host.reach.reset();
+        self.wake.notify_one();
+        Ok(target)
+    }
+
+    /// Drop the engine of a target that left, and everything that it knew.
+    async fn release(&self, host: &Host) -> Result<()> {
+        let mut job = host.comeback.job.lock().await;
+        let until = Instant::now() + CHUNK_PAUSE;
+        loop {
+            let busy = {
+                let mut slot = host.target.lock().unwrap();
+                match slot.take().map(Target::into_parts) {
+                    None => false,
+                    Some(Err(target)) => {
+                        *slot = Some(target);
+                        true
+                    }
+                    Some(Ok(target)) => {
+                        // Work that ended only now may have found the disk bad.
+                        if let Err(error) = target.engine.ensure_healthy() {
+                            target.health.fail(error.message());
+                        }
+                        if let Some(reason) = target.ledger.verdict() {
+                            target.health.fail(&reason);
+                        }
+                        let failure = target.health.failure();
+                        host.comeback.close(Closed {
+                            claim: target.claim(),
+                            lasting: target.health.is_lasting() || failure.is_none(),
+                            failure: failure.unwrap_or_else(|| unavailable("target is disabled")),
+                            ledger: Arc::clone(&target.ledger),
+                        });
+                        let close = move || {
+                            let flushed = target.engine.ensure_healthy();
+                            flushed.and_then(|()| target.engine.flush())
+                        };
+                        *job = Some(Job::Closing(tokio::task::spawn_blocking(close)));
+                        false
+                    }
+                }
+            };
+            if !busy {
+                break;
+            }
+            if Instant::now() >= until {
+                return Err(unavailable("earlier work on the disk has not ended"));
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        let Some(Job::Closing(closing)) = &mut *job else {
+            return Ok(());
+        };
+        let result = timeout(self.config.disk_timeout, closing)
+            .await
+            .map_err(|_| unavailable("the disk is still being closed"))?;
+        *job = None;
+        let result = result.map_err(|_| unavailable("closing the disk was aborted"))?;
+        if let (Err(failure), Some(closed)) = (result, host.comeback.closed())
+            && !closed.lasting
+        {
+            host.comeback.close(Closed {
+                failure,
+                lasting: true,
+                ..closed
+            });
+        }
+        Ok(())
+    }
+
+    /// A target that cannot reach the others would only block the chain again.
+    async fn check_way_back(&self, host: &Host, routing: &Snapshot) -> Result<()> {
+        let patience = Reach::interval(self.config.disk_timeout).min(self.config.peer_timeout);
+        let Some((chain, route, _)) = routing.find(host.id) else {
+            return Ok(());
+        };
+        let query = QueryEpoch {
+            at: ChainEpoch {
+                chain,
+                version: route.version,
+            },
+        };
+        let ask = async |node| {
+            let answer = timeout(patience, self.links.ask(node, &query)).await;
+            answer.unwrap_or_else(|_| Err(ThreeFsError::new(StatusCode::TimedOut, "no answer")))
+        };
+        // It takes part in nothing, so any answer will do.
+        if let Err(error) = ask(self.config.node).await
+            && error.code() == StatusCode::TimedOut
+        {
+            return Err(unavailable("this server does not answer its peers"));
+        }
+        for member in route.serving().filter(|member| member.target != host.id) {
+            ask(member.node)
+                .await
+                .map_err(|error| unavailable(format!("cannot reach {}: {error}", member.node)))?;
+        }
+        Ok(())
+    }
+
+    async fn reopen(&self, host: &Host, asked: bool) -> Result<Arc<Target>> {
+        let closed = host.comeback.closed().ok_or_else(stopping)?;
+        let mut job = host.comeback.job.lock().await;
+        if job.is_none() {
+            let disk = self.config.targets.iter().find(|disk| disk.id == host.id);
+            let path = disk.expect("has a host").path.clone();
+            let (cluster, limit) = (self.config.cluster, self.config.disk_timeout);
+            if asked {
+                closed.ledger.forgive();
+            }
+            let open = move || Target::reopen(&path, cluster, limit, &closed.claim, closed.ledger);
+            *job = Some(Job::Opening(tokio::task::spawn_blocking(open)));
+        }
+        let Some(Job::Opening(opening)) = &mut *job else {
+            return Err(unavailable("the disk is still being closed"));
+        };
+        let result = timeout(self.config.disk_timeout, opening)
+            .await
+            .map_err(|_| unavailable("the disk is still being opened"))?;
+        *job = None;
+        let result = result.map_err(|_| unavailable("opening the disk was aborted"))?;
+        result.map(Arc::new).inspect_err(|error| {
+            if !too_early(error) {
+                host.comeback.failed(error);
+            }
+        })
     }
 
     /// Look after the disks. A lost one stops serving at once, so that the
@@ -451,6 +637,10 @@ impl<M: Membership> Node<M> {
         let mut lost = Vec::new();
         for host in &self.hosts {
             let Some(target) = host.target.lock().unwrap().clone() else {
+                // A report from before could still bring it back into a chain.
+                if host.comeback.closed().is_some() {
+                    lost.push(host.id);
+                }
                 continue;
             };
             let engine = target.engine.ensure_healthy();
@@ -467,15 +657,9 @@ impl<M: Membership> Node<M> {
         for target in lost {
             // Repeat it if an earlier report of ours, still under way when
             // the disk failed, brought the target back.
-            let given_up = routing.as_ref().is_some_and(|snapshot| {
-                snapshot.find(target).is_none_or(|(_, _, member)| {
-                    matches!(
-                        member.state,
-                        PublicTargetState::Offline | PublicTargetState::LastSrv
-                    )
-                })
-            });
-            if !given_up {
+            let given_up = routing.as_ref().is_some_and(|r| is_out(r, target));
+            // It may be open again by now.
+            if !given_up && self.lost(target).is_some() {
                 result = result.and(self.give_up(target).await);
                 self.wake.notify_one();
             }
@@ -502,7 +686,9 @@ impl<M: Membership> Node<M> {
         };
         if host.neighbours.ordered() == Some((chain, version)) {
             let reason = "another member of the chain cannot be reached";
-            return self.leave(host, &target, (chain, version), reason).await;
+            return self
+                .leave(host, &target, (chain, version), reason, false)
+                .await;
         }
         let at = ChainEpoch { chain, version };
         let Err(error) = timeout(patience, self.ask_itself(at))
@@ -518,7 +704,8 @@ impl<M: Membership> Node<M> {
             return Ok(());
         }
         let reason = format!("replication hangs: {error}");
-        self.leave(host, &target, (chain, version), &reason).await
+        self.leave(host, &target, (chain, version), &reason, false)
+            .await
     }
 
     /// Ask everyone else in the chain, all at the same time.
@@ -571,12 +758,14 @@ impl<M: Membership> Node<M> {
 
     /// Take a target out of this very chain version. If several members want
     /// to go at once, the others then find out whether they are the last one.
+    /// If it is `lasting`, the target does not return by itself.
     async fn leave(
         &self,
         host: &Host,
         target: &Target,
         (chain, version): (ChainId, ChainVersion),
         reason: &str,
+        lasting: bool,
     ) -> Result<()> {
         {
             // Stop first. Nothing may start again under this version.
@@ -590,7 +779,10 @@ impl<M: Membership> Node<M> {
         let report = self.membership.report(host.id, chain, version, offline);
         match report.await {
             Ok(()) => {
-                target.health.fail(reason);
+                match lasting {
+                    true => target.health.fail(reason),
+                    false => target.health.fail_for_now(reason),
+                }
                 self.isolate(host);
                 self.wake.notify_one();
                 Ok(())
@@ -625,7 +817,9 @@ impl<M: Membership> Node<M> {
         if let Some(reason) = ledger.verdict()
             && let Some((target, chain, version)) = self.dispensable(host)
         {
-            return self.leave(host, &target, (chain, version), &reason).await;
+            return self
+                .leave(host, &target, (chain, version), &reason, true)
+                .await;
         }
         result
     }
@@ -652,7 +846,7 @@ impl<M: Membership> Node<M> {
     }
 
     /// Its disk work may still go on, but nobody will hear of it. That is as
-    /// good as a crash. The target returns only through a restart.
+    /// good as a crash.
     fn isolate(&self, host: &Host) {
         let _routing = self.routing.lock().unwrap();
         let current = host.current.lock().unwrap().take();
@@ -1097,7 +1291,10 @@ impl<M: Membership> StorageServer<M> {
         let targets = tokio::task::spawn_blocking(move || {
             disks
                 .iter()
-                .map(|disk| Target::open(&disk.path, cluster, disk.id, limit))
+                .map(|disk| {
+                    let ledger = Arc::default();
+                    Target::open(&disk.path, cluster, disk.id, limit, ledger)
+                })
                 .collect::<Result<Vec<_>>>()
         })
         .await
@@ -1108,6 +1305,7 @@ impl<M: Membership> StorageServer<M> {
                 Arc::new(Host {
                     id: target.id,
                     target: Mutex::new(Some(Arc::new(target))),
+                    comeback: Comeback::new(limit),
                     current: Mutex::default(),
                     trouble: Mutex::default(),
                     reach: Reach::new(limit),
@@ -1298,20 +1496,80 @@ impl<M: Membership> StorageServer<M> {
     }
 
     /// Give up a target as if its disk had failed, for instance to replace a
-    /// disk that is about to. It serves again after a restart. On an error
+    /// disk that is about to. It serves again after a restart or
+    /// [`Self::reopen_target`]. On an error
     /// the target has stopped, but the management service does not know yet
     /// and will be told by the next [`Self::check_disks`].
     pub async fn fail_target(&self, target: TargetId, reason: &str) -> Result<()> {
-        self.hosted(target)?.health.fail(reason);
+        let host = self.host(target)?;
+        let open = host.target.lock().unwrap().clone();
+        match open {
+            Some(target) => target.health.fail(reason),
+            None => host.comeback.stay(),
+        }
         self.node.check_disks().await
     }
 
-    fn hosted(&self, target: TargetId) -> Result<Arc<Target>> {
+    /// Open the disk of a target that left its chain again and let it catch up,
+    /// whatever was wrong. This only asks for it. [`Self::advance`] or the
+    /// background tasks do it once the management service knows that the target
+    /// left and all earlier work on the disk has ended. If the disk cannot be
+    /// opened, [`Self::status`] says why, and it takes another request.
+    pub fn reopen_target(&self, target: TargetId) -> Result<()> {
+        let host = self.host(target)?;
+        if host.failure().is_none() {
+            return Err(invalid("target has not failed"));
+        }
+        host.comeback.ask();
+        host.wake.notify_one();
+        Ok(())
+    }
+
+    fn host(&self, target: TargetId) -> Result<&Arc<Host>> {
         let host = self.node.hosts.iter().find(|host| host.id == target);
-        let disk = host.and_then(|host| host.target.lock().unwrap().clone());
-        disk.ok_or_else(|| {
+        host.ok_or_else(|| {
             ThreeFsError::new(StatusCode::NotFound, format!("{target} is not hosted here"))
         })
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn hosted(&self, target: TargetId) -> Result<Arc<Target>> {
+        let host = self.host(target)?;
+        let disk = host.target.lock().unwrap().clone();
+        disk.ok_or_else(|| host.failure().map_or_else(stopping, |(error, _)| error))
+    }
+
+    /// Let an operation on this disk hang until the returned sender is used or
+    /// dropped. If the target was given up by then, the operation still stages an
+    /// invalid write of `late`, and reports through the receiver whether that
+    /// worked.
+    #[cfg(feature = "fault-injection")]
+    pub fn hang(
+        &self,
+        target: TargetId,
+        late: Option<ChunkId>,
+    ) -> Result<(std::sync::mpsc::Sender<()>, oneshot::Receiver<bool>)> {
+        let target = self.hosted(target)?;
+        let (release, held) = std::sync::mpsc::channel();
+        let (done, ended) = oneshot::channel();
+        let health = Arc::clone(&target.health);
+        tokio::spawn(async move {
+            let work = move || {
+                let _ = held.recv();
+                if let Some(error) = target.health.failure().is_none().then(stopping) {
+                    return Err(error);
+                }
+                let Some(chunk) = late else {
+                    return Ok(());
+                };
+                let next = ChunkVer(target.engine.get(&chunk)?.meta().version.get() + 1);
+                let staged = target.engine.stage(chunk, next, b"late");
+                let _ = done.send(staged.is_ok());
+                Ok(())
+            };
+            health.run(work).await
+        });
+        Ok((release, ended))
     }
 
     /// From now on, every write of new data to this target fails like this.
@@ -1357,6 +1615,15 @@ impl<M: Membership> StorageServer<M> {
                 let blocked = epoch.as_ref().and_then(|epoch| epoch.check().err());
                 let live = epoch.as_ref().filter(|_| blocked.is_none());
                 let target = host.target.lock().unwrap().clone();
+                let closed = host.comeback.closed();
+                let trouble = match host.failure() {
+                    Some((error, lasting)) => {
+                        let outlook = host.comeback.outlook(lasting);
+                        let message = format!("{}, {outlook}", error.message());
+                        Some(ThreeFsError::new(error.code(), message))
+                    }
+                    None => blocked.or_else(|| host.trouble.lock().unwrap().clone()),
+                };
                 let chunks = target.map(|t| {
                     let (forgotten, tombstones) = t.graves.counts();
                     ChunkCounters {
@@ -1365,6 +1632,7 @@ impl<M: Membership> StorageServer<M> {
                         ..t.ledger.counters()
                     }
                 });
+                let chunks = chunks.or(closed.map(|closed| closed.ledger.counters()));
                 let chunks = chunks.unwrap_or_default();
                 TargetStatus {
                     target: host.id,
@@ -1374,11 +1642,7 @@ impl<M: Membership> StorageServer<M> {
                     writes: live.is_some_and(|e| e.is_head() && e.leading()),
                     full: live.is_some_and(|e| e.is_head() && e.coordinator.room.is_full()),
                     chunks,
-                    trouble: self
-                        .node
-                        .lost(host.id)
-                        .or(blocked)
-                        .or_else(|| host.trouble.lock().unwrap().clone()),
+                    trouble,
                 }
             })
             .collect()
@@ -1439,6 +1703,17 @@ impl<M: Membership> StorageServer<M> {
                 return Err(unavailable("storage work did not finish in time"));
             }
             sleep(Duration::from_millis(1)).await;
+        }
+        for host in &self.node.hosts {
+            let job = timeout_at(deadline, host.comeback.job.lock()).await;
+            let ended = match job.ok().and_then(|mut job| job.take()) {
+                None => true,
+                Some(Job::Closing(job)) => timeout_at(deadline, job).await.is_ok(),
+                Some(Job::Opening(job)) => timeout_at(deadline, job).await.is_ok(),
+            };
+            if !ended {
+                return Err(unavailable("storage work did not finish in time"));
+            }
         }
         Ok(())
     }

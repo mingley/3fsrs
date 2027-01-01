@@ -127,6 +127,13 @@ impl Ledger {
         }
     }
 
+    /// An operator vouches for the disk. The counters go on.
+    pub fn forgive(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.damaged.clear();
+        state.unwritable = None;
+    }
+
     /// Why this disk should leave its chain.
     pub fn verdict(&self) -> Option<String> {
         let state = self.state.lock().unwrap();
@@ -153,6 +160,9 @@ mod tests {
             ledger.damaged(&id(n), WINDOW - 1);
         }
         assert!(ledger.verdict().unwrap().contains("damaged"));
+        ledger.forgive();
+        assert_eq!(ledger.verdict(), None);
+        assert_eq!(ledger.counters().damaged, MAX_DAMAGED as u64);
 
         // The same number over a longer time does not.
         let ledger = Ledger::default();

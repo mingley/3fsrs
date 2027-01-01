@@ -660,8 +660,26 @@ may have shown them to a reader.
 each target covers all its blocking work. A sync that fails, or an operation
 that takes longer than 10 s, ends the service of that target only. Its callers
 get an error at once and the managers hear that it is offline. A hung thread
-may still finish later, but nothing it does is acknowledged. A restart reads
-the disk back. Until the limit passes, a stuck disk blocks writes to its chain.
+may still finish later, but nothing it does is acknowledged. Until the limit
+passes, a stuck disk blocks writes to its chain.
+
+**Returning without a restart.** A target that left its chain can
+[come back](../crates/threefs-storage/src/comeback.rs) while its server keeps
+running. Once the routing shows that it is out and no thread uses its engine any
+more, the server drops the engine and opens the directory again with the code that
+a start uses. The target then records that it may have missed writes, offers
+itself and catches up like any other. It cannot serve under the chain version
+that it left, and no memory of the old engine survives. Before the files are read
+they are synced and, on Linux, dropped from the page cache, because after a failed
+sync that can hold pages that never reached the disk. The directory must hold the
+same disk with at least the chain version that this process knows. After a lost
+connection, unanswered peers or an operation that took too long but ended well,
+the target returns by itself after three times the disk limit (30 s), twice as
+long each further time, and five times in a row at most. It first checks that it
+reaches the serving members and its own peer port. A failed sync, a rejected
+write, damaged chunks or a lack of space wait for an operator. That is `SIGUSR1`
+to `threefs storage run`, or `EnableTarget` after the server has noticed a
+`DisableTarget`. A disabled target releases its directory until then.
 
 **Failing disks.** Not every error costs the whole disk
 ([rules](../crates/threefs-storage/src/ledger.rs)). A chunk whose bytes cannot be
@@ -715,7 +733,7 @@ block its chains for good. Neighbours cannot tell which server is at fault, so
 [each server tests itself](../crates/threefs-storage/src/reach.rs). It asks its
 own peer port for the adopted version and one key of each target. A target that
 fails this for 10 s in one chain version stops, reports itself offline under
-that version, and stays out until a restart. The last serving member stays. If
+that version, and stays out until its port answers again. The last serving member stays. If
 several fail together, the managers accept one report per chain version, so one
 remains.
 
@@ -731,9 +749,9 @@ to the next heartbeat asks its server to give that target up, which it does in
 the same way as above: stop, then report under exactly this chain version. The
 leader does not withhold the lease, because a lease covers all targets of a
 node. A server that ignores the request keeps blocking its chain, but no
-mistake here can break a lease or cost data. The target stays out until a
-restart. If the connection is still broken then, it may block writes again for
-the same 20 s before it leaves.
+mistake here can break a lease or cost data. The target returns once it
+reaches the others. If they still cannot reach it, it may block writes again for
+the same 20 s before it leaves, a few times at most.
 
 **Clients.** The [`StorageClient`](../crates/threefs-storage/src/client.rs)
 sends mutations to the head and spreads reads over the serving replicas. After

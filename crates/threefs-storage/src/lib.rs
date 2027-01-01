@@ -7,6 +7,7 @@ mod batch;
 mod cache;
 mod chain;
 mod client;
+mod comeback;
 mod dispatch;
 mod epoch;
 mod faults;

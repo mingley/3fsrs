@@ -1,7 +1,7 @@
 //! Clients keep reading and writing while a seed decides which servers crash,
 //! return, lose contact with the authority or change places, and which disks
-//! are full, reject writes or lose chunks, and which servers cannot reach each
-//! other. Clients often act on outdated routes and ask replicas that were
+//! are full, reject writes, hang or lose chunks, and which servers cannot reach
+//! each other. Targets that had to leave return while their server keeps running. Clients often act on outdated routes and ask replicas that were
 //! replaced long ago.
 //!
 //! Every write is retried under one identity until its outcome is known. The
@@ -12,7 +12,7 @@
 
 mod cluster;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -207,12 +207,40 @@ async fn part(c: &Cluster, rng: &mut Rng) {
     }
 }
 
+#[cfg(feature = "fault-injection")]
+fn heal(server: &StorageServer<Manager>) {
+    for peer in 1..=3 {
+        server.cut_off(threefs_core::NodeId(peer), false);
+    }
+}
+
+#[cfg(not(feature = "fault-injection"))]
+fn heal(_: &StorageServer<Manager>) {}
+
 #[cfg(not(feature = "fault-injection"))]
 async fn part(_: &Cluster, _: &mut Rng) {}
 
 #[cfg(not(feature = "fault-injection"))]
 async fn disturb(_: &StorageServer<Manager>, _: TargetId, _: &mut Rng) -> bool {
     false
+}
+
+/// Hanging operations by node.
+type Hangs = BTreeMap<u32, std::sync::mpsc::Sender<()>>;
+
+#[cfg(feature = "fault-injection")]
+fn hang(server: &StorageServer<Manager>, node: u32, hangs: &mut Hangs) {
+    // A made up write would be one too many for the last replica.
+    let hung = server.hang(TargetId(node.into()), None);
+    hangs.extend(hung.map(|(release, _)| (node, release)));
+}
+
+#[cfg(not(feature = "fault-injection"))]
+fn hang(_: &StorageServer<Manager>, _: u32, _: &mut Hangs) {}
+
+fn has_failed(server: &StorageServer<Manager>) -> bool {
+    let trouble = server.status().remove(0).trouble;
+    trouble.is_some_and(|error| error.message().starts_with("target failed"))
 }
 
 async fn writer(shared: Arc<Shared>, client: u128, mut rng: Rng) {
@@ -323,10 +351,12 @@ async fn run(seed: u64) -> Result<()> {
         tasks.spawn(reader(Arc::clone(&shared), rng));
     }
 
-    let mut versions = std::collections::BTreeSet::new();
+    let mut versions = BTreeSet::new();
     let (mut hung, mut lonely) = (0, 0);
     let mut held = BTreeMap::new();
     let mut disturbed = 0;
+    let mut hangs = Hangs::new();
+    let (mut failed, mut returned) = (BTreeSet::new(), 0);
     for _ in 0..60 {
         let node = 1 + rng.below(3) as u32;
         let up = c.servers.contains_key(&node);
@@ -354,7 +384,17 @@ async fn run(seed: u64) -> Result<()> {
                 let _ = c.servers[&node].fail_target(disk, "random").await;
             }
             9 if rng.below(3) == 0 => part(&c, &mut rng).await,
+            10 if up => hang(&c.servers[&node], node, &mut hangs),
+            11 => drop(hangs.remove(&node)),
             _ => {}
+        }
+        // A dead process has no threads.
+        hangs.retain(|node, _| c.servers.contains_key(node));
+        if let Some(server) = c.servers.get(&node)
+            && rng.below(3) == 0
+        {
+            // Refused by one that has not failed.
+            let _ = server.reopen_target(TargetId(node.into()));
         }
         for (&node, server) in &c.servers {
             if rng.below(12) == 0 {
@@ -384,6 +424,13 @@ async fn run(seed: u64) -> Result<()> {
             c.manager.expire();
         }
         versions.insert(c.route().version);
+        for node in 1..=3 {
+            match c.servers.get(&node) {
+                Some(server) if has_failed(server) => _ = failed.insert(node),
+                Some(_) => returned += usize::from(failed.remove(&node)),
+                None => _ = failed.remove(&node),
+            }
+        }
         let status = c.servers.values().flat_map(StorageServer::status);
         for trouble in status.filter_map(|status| status.trouble) {
             hung += usize::from(trouble.message().contains("hangs"));
@@ -397,17 +444,24 @@ async fn run(seed: u64) -> Result<()> {
     }
     c.expire().await;
     for node in 1..=3 {
-        // A server with a failed disk serves only after a restart, and
-        // injected faults end with one.
-        let failed = |server: &StorageServer<Manager>| {
-            let trouble = server.status().remove(0).trouble;
-            trouble.is_some_and(|error| error.message().starts_with("target failed"))
+        // Injected faults end when the disk is opened again.
+        let silent = held.remove(&node).is_some();
+        let faulty = cfg!(feature = "fault-injection");
+        hangs.remove(&node);
+        let Some(server) = c.servers.get(&node) else {
+            continue;
         };
-        let hangs = held.remove(&node).is_some();
-        let faulty = cfg!(feature = "fault-injection") || hangs;
-        if c.servers.get(&node).is_some_and(|s| faulty || failed(s)) {
+        if silent || seed.is_multiple_of(2) && (faulty || has_failed(server)) {
             c.kill(node);
+        } else if faulty || has_failed(server) {
+            let disk = TargetId(node.into());
+            heal(server);
+            // Tells the managers, if they do not know yet.
+            server.fail_target(disk, "to be sure").await?;
+            server.reopen_target(disk)?;
         }
+    }
+    for node in 1..=3 {
         if !c.servers.contains_key(&node) {
             c.start(node).await?;
         }
@@ -430,7 +484,7 @@ async fn run(seed: u64) -> Result<()> {
     let reads = std::mem::take(&mut *shared.reads.lock().unwrap());
     let known = std::mem::take(&mut *shared.versions.lock().unwrap());
     println!(
-        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}, unreachable {lonely}, unreadable {disturbed}",
+        "seed {seed}: {} chain versions, {} writes, {} abandoned, {} reads, hung {hung}, unreachable {lonely}, unreadable {disturbed}, returned {returned}",
         versions.len(),
         writes.iter().map(Vec::len).sum::<usize>(),
         shared.abandoned.load(Ordering::SeqCst),

@@ -49,7 +49,9 @@ snapshots. The cost is that we have to test it as hard as its users would.
   target. See [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Disabling.** A disabled node gets no further lease and goes offline when
   its last one ends. A disabled target stops counting once its node reports
-  that it stopped.
+  that it stopped. Its server then closes the directory, and opens it again when
+  the target is enabled, also if the target had failed. A change that is undone
+  before the next heartbeat goes unnoticed, so wait until the target is offline.
 - **Chains.** A target must be offline before it can leave a chain, as it
   could otherwise answer reads from the old epoch.
 - **Chain tables.** Files record the table version that placed them, so the
