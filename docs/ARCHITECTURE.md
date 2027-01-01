@@ -719,9 +719,13 @@ to `threefs storage run`, or `EnableTarget` after the server has noticed a
 
 **Starting without a disk.** A server starts with the targets that it can open, as
 long as there is one. It leaves the others out of its registration, so the
-managers list them as `Missing` and their chains go on without them. If an old
-lease still covers such a target, for instance right after a crash, the server
-repeats the registration until that has ended. Nothing is created in a directory
+managers list them as `Missing` and their chains go on without them. Right after a
+crash the lease of the process before it still covers such a target. A server that
+listens on the address of its node knows that this process has ended. It reports
+the target offline in its name, so nobody waits, and the other targets serve at
+once in an unchanged chain. [Otherwise](../crates/threefs-storage/src/managed.rs),
+and for a target without a chain, it repeats the registration until the lease has
+ended, and no target of this server serves before. Nothing is created in a directory
 without a valid identity, as it may be the mount point of a disk that is not
 there. Once an operator asks for the target, the server opens it and registers
 again with this disk in addition. If the managers refuse the disk, the server takes it out of the
@@ -742,7 +746,10 @@ its targets have to catch up in either case, and the last replica of a chain
 serves again as soon as it is open. There is only one attempt at a time, and the
 lock of the engine keeps other processes out. Because somebody may have used the
 disk before the lock was taken, its identity is read again afterwards, and a
-change ends the attempt. A shutdown hands over the other targets and waits for
+change ends the attempt. It is also read right before the engine opens, which
+creates files, because another disk may be mounted in the place of the one that
+hung. This leaves only an exchange while the engine itself opens its files, so an
+operator should still [stop the server first](OPERATIONS.md#replace-a-disk). A shutdown hands over the other targets and waits for
 five more seconds at most.
 
 **Busy servers.** A server passes on only so many writes at a time

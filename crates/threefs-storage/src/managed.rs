@@ -5,7 +5,7 @@
 //!    longer than the lease, and counts from when the heartbeat arrived. A
 //!    target leaves a chain only while it is offline. A new process may take
 //!    over a node early if it has the same addresses, because the old one
-//!    must have released them.
+//!    must have released them. See below for targets that it does not have.
 //! 2. Every registration, and every change of a chain or target, creates a
 //!    new routing version. A change of a chain's targets also creates a new
 //!    chain version. The version in a grant is read together with the grant.
@@ -16,6 +16,30 @@
 //!    `fault`. This side then refuses to start, and passes on no routing in
 //!    which it does not find its own registration without a fault. Otherwise
 //!    a disk could record a chain version whose writes it lacks.
+//!
+//! # A restart without one of the disks
+//!
+//! The managers refuse a registration that leaves out a target of an online
+//! node, or has another disk for it, unless the target is offline. Otherwise its
+//! chain could go on while somebody still answers reads of the target from an
+//! old lease. That could be
+//!
+//! * the process before this one, or
+//! * this very process, if the registration is a delayed copy of an earlier one
+//!   and the target was found since.
+//!
+//! To wait for the old lease would be safe, but it holds up all other targets,
+//! and every new leader starts to count again. A process that is
+//! [alone](Registration::alone) knows that the first case is over. So it reports
+//! such targets offline, in the name of the process before it, and then
+//! registers. The report names the incarnation that it speaks for and the chain
+//! version. It has no effect once this or another process has registered, so a
+//! late copy cannot hit a target that serves again. A late copy of the
+//! registration is refused, as ever.
+//!
+//! Three cases still wait for the old lease: a node with another address, a target
+//! that belongs to no chain, as there is no report for that, and a disk that was
+//! rolled back, because only the managers find that out.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -206,6 +230,60 @@ impl ManagedMembership {
     }
 }
 
+/// Targets that the managers would take offline for this registration, if their
+/// node is online at the same address.
+fn left_out(routing: &RoutingInfo, node: &RegisterNode) -> Option<(u64, Vec<TargetReport>)> {
+    let known = routing.nodes.get(&node.node)?;
+    if !known.online || known.addr.as_ref() != Some(&node.addr) {
+        return None;
+    }
+    let is_found = |id: &TargetId, disk: &String| {
+        let mut claims = node.targets.iter();
+        claims.any(|claim| claim.target == *id && (disk.is_empty() || claim.disk == *disk))
+    };
+    let owned = routing.targets.iter().filter(|(id, info)| {
+        info.node == node.node
+            && info.local != LocalTargetState::Offline
+            && !is_found(id, &info.disk)
+    });
+    let report = |(&target, info): (&TargetId, &threefs_mgmtd::Target)| {
+        let chain = info.chain?;
+        Some(TargetReport {
+            target,
+            chain,
+            chain_version: routing.chains.get(&chain)?.version,
+            state: LocalTargetState::Offline,
+        })
+    };
+    let reports: Vec<_> = owned.filter_map(report).collect();
+    (!reports.is_empty()).then_some((known.incarnation, reports))
+}
+
+impl ManagedMembership {
+    /// Speak for the process before this one, which has ended.
+    async fn give_up_lost_disks(&self, node: &RegisterNode) -> Result<()> {
+        // The chains may change at the same time.
+        for _ in 0..8 {
+            let routing = self.refresh().await?.0;
+            let Some((incarnation, targets)) = left_out(&routing, node) else {
+                break;
+            };
+            let request = Heartbeat {
+                cluster: node.cluster,
+                node: node.node,
+                incarnation,
+                targets,
+                unreachable: Vec::new(),
+            };
+            match self.client.call(&request, BUDGET).await {
+                Err(error) if error.code() != StatusCode::VersionMismatch => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 impl RouteSource for ManagedMembership {
     async fn snapshot(&self) -> Result<Arc<Snapshot>> {
         let (routing, snapshot) = self.refresh().await?;
@@ -237,6 +315,9 @@ impl Membership for ManagedMembership {
                 })
                 .collect(),
         };
+        if node.alone {
+            self.give_up_lost_disks(&request).await?;
+        }
         let reply = self.client.call(&request, BUDGET).await?;
         self.state.lock().unwrap().identity = Some(Identity {
             node: node.node,

@@ -592,6 +592,12 @@ async fn a_server_starts_without_one_of_its_disks() -> Result<()> {
     }
     site.serving(&[1, 2, 3]).await;
 
+    let alone = async || {
+        let routing = site.client.routing(Default::default(), BUDGET).await?;
+        Ok::<_, ThreeFsError>(routing.unwrap().chains[&ALONE].version)
+    };
+    let before = alone().await?;
+    let killed = Instant::now();
     site.storage[1].kill();
     fs::rename(&disk, &kept)?;
     fs::create_dir(&disk)?;
@@ -599,6 +605,10 @@ async fn a_server_starts_without_one_of_its_disks() -> Result<()> {
     site.serving(&[1, 3]).await;
     for chain in [CHAIN, ALONE] {
         put(chain, 2).await?;
+    }
+    // The managers wait for ten seconds before they give up a server.
+    if killed.elapsed() < Duration::from_secs(9) {
+        assert_eq!(alone().await?, before, "the good disk had to wait");
     }
     let fault = async || {
         let routing = site.client.routing(Default::default(), BUDGET).await?;

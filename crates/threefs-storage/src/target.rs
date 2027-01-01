@@ -304,21 +304,28 @@ impl Target {
         let path = dir.join(FILE);
         let record = load(&path, id)?;
         record.expect(cluster, id)?;
-        faults::opening(dir, Opening::Engine);
         let blank = record.contents == Contents::Blank;
         if !blank && !matches!(regular(&dir.join("metadata.wal"))?, Some(1..)) {
             return Err(refuse(format!("{id} lost its chunk metadata")));
         }
+        // If the disk hung until now, somebody may have mounted another one over
+        // it, and the engine would create its files there. Reading these entries
+        // before the identity leaves it little else to wait for until it has
+        // opened them.
+        regular(&dir.join("extents.bin"))?;
+        faults::opening(dir, Opening::Engine);
+        let unchanged = || match load(&path, id)? == record {
+            true => Ok(()),
+            false => Err(unavailable(format!("{id} was in use while it was opened"))),
+        };
+        unchanged()?;
         let engine = ChunkEngine::open_with_config(dir, record.layout)?;
         if blank && engine.used_slots() != 0 {
             return Err(refuse(format!("{id} holds chunks of an unknown chain")));
         }
-        // All of this may have taken long. Only now that the engine is locked is
-        // it certain that nobody else changes the record, or has put another
-        // disk here. It would be written back as it was read before.
-        if load(&path, id)? != record {
-            return Err(unavailable(format!("{id} was in use while it was opened")));
-        }
+        // Only now that the engine is locked is it certain that nobody else
+        // changes the record. It would be written back as it was read before.
+        unchanged()?;
         faults::opening(dir, Opening::End);
         let identity = Arc::new(Identity {
             path,
@@ -698,6 +705,25 @@ mod tests {
             assert_eq!(code(opening.join().unwrap()), Some(StatusCode::Unavailable));
             drop(other);
             assert_eq!(dir.open(1)?.claim(), claim);
+        }
+        // Another disk is there by now, or nothing. It stays as it is.
+        let kept = dir.0.with_extension("kept");
+        for formatted in [true, false] {
+            let release = faults::plan::hang_opening(&dir.0, Opening::Engine);
+            let opening = late();
+            while faults::plan::is_expected(&dir.0) {
+                std::thread::yield_now();
+            }
+            fs::rename(&dir.0, &kept)?;
+            fs::create_dir(&dir.0)?;
+            if formatted {
+                format_target(&dir.0, CLUSTER, TargetId(1), DEFAULT_LAYOUT)?;
+            }
+            drop(release);
+            assert!(opening.join().unwrap().flatten().is_err());
+            assert_eq!(fs::read_dir(&dir.0)?.count(), usize::from(formatted));
+            fs::remove_dir_all(&dir.0)?;
+            fs::rename(&kept, &dir.0)?;
         }
         // One that hangs at the end holds the lock.
         let release = faults::plan::hang_opening(&dir.0, Opening::End);

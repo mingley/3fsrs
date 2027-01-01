@@ -6,7 +6,9 @@
 //!    counts L from *before* it sent that heartbeat. The authority must not
 //!    publish a chain version that stops a serving target from serving before
 //!    L plus a margin for clock drift has passed since the last grant to its
-//!    node. A target that reported itself offline needs no wait.
+//!    node. A target that reported itself offline needs no wait. Nor does one
+//!    that a new process of this node leaves out of its registration, if that
+//!    process says that it is [alone](Registration::alone).
 //! 2. A grant returns the routing version at the moment it was made. Routing
 //!    versions never decrease and change with every chain or address change.
 //!    A chain version increases with every change to its members or roles.
@@ -141,6 +143,10 @@ pub struct Registration {
     pub client: SocketAddr,
     pub peer: SocketAddr,
     pub claims: Vec<Claim>,
+    /// This process listens where clients find this node, so an earlier one
+    /// with the same client address has ended. It does not serve any target
+    /// without a claim itself either.
+    pub alone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -249,7 +249,11 @@ process is stopped, so the server waits in the kernel. It serves with its other
 disk, ends on request, starts again, and takes the target in once the mount goes
 on. This needs Linux and the right to mount, and is skipped otherwise.
 `tests/comeback.rs` lets the opening hang before the identity is read, before the
-engine is opened and at its end. No test makes a
+engine is opened and at its end, and a unit test exchanges the directory meanwhile.
+`tests/managed.rs` restarts a crashed server without a disk while a lease lasts for
+an hour, also while the managers have no leader, and sends late copies of its
+messages. Without the report in the name of the earlier process the start fails
+there. No test makes a
 disk fail a sync underneath a running server. They fail the target by hand
 instead. `cargo test --locked -p threefs-cli --test cluster` starts three
 managers and three storage servers as processes. It kills each storage server

@@ -13,17 +13,18 @@ use std::time::Duration;
 
 use cluster::{CHAIN, CLUSTER, LAYOUT, config, copy_dir, read, scratch};
 use threefs_core::{
-    ChainId, ChainVersion, ChunkId, NodeId, Result, StatusCode, TargetId, ThreeFsError,
+    ChainId, ChainVersion, ChunkId, LocalTargetState, NodeId, Result, StatusCode, TargetId,
+    ThreeFsError,
 };
 use threefs_mgmtd::consensus::{FileDisk, Identity, Member, Timing};
 use threefs_mgmtd::{
     Command, Fault, ManagerClient, ManagerServer, Replica, ReplicaConfig, ServerOptions,
     SteadyClock, initial_snapshot,
 };
-use threefs_proto::services::{ChainEpoch, WriteChunk};
+use threefs_proto::services::{ChainEpoch, Heartbeat, TargetReport, WriteChunk};
 use threefs_storage::{
-    ChainRoute, ClientConfig, ManagedMembership, RouteSource, StorageClient, StorageServer,
-    TargetPath, format_target,
+    ChainRoute, ClientConfig, ManagedMembership, Membership, Registration, RouteSource,
+    StorageClient, StorageServer, TargetPath, format_target,
 };
 use tokio::time::{Instant, sleep};
 
@@ -52,7 +53,9 @@ struct Site {
     routes: Arc<ManagedMembership>,
     storage: StorageClient<ManagedMembership>,
     servers: BTreeMap<u32, StorageServer<ManagedMembership>>,
-    _manager: ManagerServer,
+    /// Servers do nothing by themselves, and a silent one stays online.
+    patient: bool,
+    manager: Option<ManagerServer>,
 }
 
 impl Drop for Site {
@@ -63,6 +66,10 @@ impl Drop for Site {
 
 impl Site {
     async fn new(name: &str, number: u16, nodes: u32) -> Result<Self> {
+        Self::with_patience(name, number, nodes, false).await
+    }
+
+    async fn with_patience(name: &str, number: u16, nodes: u32, patient: bool) -> Result<Self> {
         let root = scratch(name);
         let dir = root.join("manager");
         let identity = Identity {
@@ -76,16 +83,6 @@ impl Site {
         };
         let members = BTreeMap::from([(NodeId(1), member)]);
         FileDisk::format(&dir, identity, initial_snapshot(members)?)?;
-        let config = ReplicaConfig {
-            timing: Timing {
-                heartbeat_micros: 50_000,
-                election_micros: 400_000,
-            },
-            node_timeout_micros: 2_000_000,
-            ..ReplicaConfig::default()
-        };
-        let replica = Replica::open(&dir, config, SteadyClock::default())?;
-        let manager = ManagerServer::start(replica, listen, ServerOptions::default()).await?;
         let client = Arc::new(ManagerClient::new(
             NodeId(900),
             CLUSTER,
@@ -99,8 +96,10 @@ impl Site {
             routes,
             client,
             servers: BTreeMap::new(),
-            _manager: manager,
+            patient,
+            manager: None,
         };
+        site.start_manager().await?;
         for node in 1..=nodes {
             format_target(&site.path(node), CLUSTER, TargetId(node.into()), LAYOUT)?;
             site.start(node).await;
@@ -113,25 +112,36 @@ impl Site {
         Ok(site)
     }
 
+    async fn start_manager(&mut self) -> Result<()> {
+        let config = ReplicaConfig {
+            timing: Timing {
+                heartbeat_micros: 50_000,
+                election_micros: 400_000,
+            },
+            node_timeout_micros: if self.patient {
+                3_600_000_000
+            } else {
+                2_000_000
+            },
+            ..ReplicaConfig::default()
+        };
+        let dir = self.root.join("manager");
+        let listen = SocketAddr::from(([127, 0, 0, 1], node_port(self.number, 0)));
+        let server = eventually(async || {
+            let replica = Replica::open(&dir, config, SteadyClock::default())?;
+            ManagerServer::start(replica, listen, ServerOptions::default()).await
+        });
+        self.manager = Some(server.await);
+        Ok(())
+    }
+
     fn path(&self, node: u32) -> PathBuf {
         self.root.join(node.to_string())
     }
 
     async fn try_start(&self, node: u32) -> Result<StorageServer<ManagedMembership>> {
-        let mut config = config(&self.root, node, true);
-        // Another address would have to wait for the old lease.
-        config.client.set_port(node_port(self.number, node));
-        config.peer.set_port(node_port(self.number, node) + 1);
-        let second = self.path(node + 10);
-        if second.exists() {
-            config.targets.push(TargetPath {
-                id: TargetId(u64::from(node) + 10),
-                path: second,
-            });
-        }
-        config.advertise = Some((config.client, config.peer));
-        let membership = Arc::new(ManagedMembership::new(Arc::clone(&self.client)));
-        StorageServer::start(config, membership, Arc::new(SteadyClock::default())).await
+        let (client, root) = (Arc::clone(&self.client), self.root.clone());
+        start(client, root, self.number, node, self.patient).await
     }
 
     async fn start(&mut self, node: u32) {
@@ -186,6 +196,29 @@ impl Site {
     }
 }
 
+async fn start(
+    client: Arc<ManagerClient>,
+    root: PathBuf,
+    number: u16,
+    node: u32,
+    patient: bool,
+) -> Result<StorageServer<ManagedMembership>> {
+    let mut config = config(&root, node, !patient);
+    // Another address would have to wait for the old lease.
+    config.client.set_port(node_port(number, node));
+    config.peer.set_port(node_port(number, node) + 1);
+    let second = root.join((node + 10).to_string());
+    if second.exists() {
+        config.targets.push(TargetPath {
+            id: TargetId(u64::from(node) + 10),
+            path: second,
+        });
+    }
+    config.advertise = Some((config.client, config.peer));
+    let membership = Arc::new(ManagedMembership::new(client));
+    StorageServer::start(config, membership, Arc::new(SteadyClock::default())).await
+}
+
 fn at(route: &ChainRoute) -> ChainEpoch {
     ChainEpoch {
         chain: CHAIN,
@@ -195,7 +228,7 @@ fn at(route: &ChainRoute) -> ChainEpoch {
 
 /// Below the usual ephemeral range, and different for parallel processes.
 fn node_port(site: u16, node: u32) -> u16 {
-    10_000 + (std::process::id() % 1000) as u16 * 20 + site * 10 + node as u16 * 2
+    10_000 + (std::process::id() % 500) as u16 * 40 + site * 10 + node as u16 * 2
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -268,7 +301,6 @@ async fn servers_follow_the_managers_through_failover_and_return() -> Result<()>
 /// Each server has a target in two chains. One of them loses a disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_starts_without_a_disk_and_gets_it_back() -> Result<()> {
-    const SECOND: ChainId = ChainId(2);
     const LOST: TargetId = TargetId(12);
     let mut site = Site::new("missing", 1, 3).await?;
     for node in 1..=3 {
@@ -410,5 +442,196 @@ async fn a_server_starts_without_a_disk_and_gets_it_back() -> Result<()> {
         "{refused}"
     );
     assert!(!site.path(2).exists() && fs::read_dir(&disk)?.count() == 0);
+    Ok(())
+}
+
+const SECOND: ChainId = ChainId(2);
+
+/// Two chains across three servers. Leases last for an hour, so whatever waits
+/// for the end of one never comes back. Servers act only when told to.
+struct Patient(Site);
+
+impl Patient {
+    async fn new(name: &str, number: u16) -> Result<Self> {
+        let mut site = Site::with_patience(name, number, 3, true).await?;
+        for node in 1..=3 {
+            let target = TargetId(u64::from(node) + 10);
+            format_target(&site.path(node + 10), CLUSTER, target, LAYOUT)?;
+            site.servers.remove(&node).unwrap().shutdown().await?;
+            site.start(node).await;
+        }
+        let targets = [11, 12, 13].map(TargetId).to_vec();
+        let create = Command::SetChain {
+            id: SECOND,
+            targets,
+        };
+        site.client.apply(&create, BUDGET).await?;
+        let patient = Self(site);
+        patient.serving(3, 3).await;
+        Ok(patient)
+    }
+
+    async fn round(&self) -> Result<()> {
+        for server in self.0.servers.values() {
+            server.heartbeat().await?;
+            let _ = server.advance().await;
+        }
+        Ok(())
+    }
+
+    /// This many targets of each chain serve, and their servers know it.
+    async fn serving(&self, first: usize, second: usize) {
+        eventually(async || {
+            self.round().await?;
+            let snapshot = self.0.routes.snapshot().await?;
+            let count = |chain| snapshot.chains[&chain].serving().count();
+            let found = (count(CHAIN), count(SECOND));
+            let status = self.0.servers.values().flat_map(StorageServer::status);
+            let reads = status.filter(|target| target.reads).count();
+            match found == (first, second) && reads == first + second {
+                true => Ok(()),
+                false => Err(not_yet(format!("{found:?} serve, {reads} are ready"))),
+            }
+        })
+        .await;
+    }
+
+    /// Chain versions, and why the managers do without target 12.
+    async fn state(&self) -> Result<(ChainVersion, ChainVersion, Option<Fault>)> {
+        let routing = self.0.client.routing(Default::default(), BUDGET).await?;
+        let routing = routing.unwrap();
+        let version = |chain| routing.chains[&chain].version;
+        let fault = routing.targets[&TargetId(12)].fault;
+        Ok((version(CHAIN), version(SECOND), fault))
+    }
+
+    /// Server 2 ends without a word to anybody.
+    async fn crash(&mut self) {
+        drop(self.0.servers.remove(&2));
+        self.released().await;
+    }
+
+    /// Wait for what the end of a real process would release at once.
+    async fn released(&self) {
+        for disk in [2, 12] {
+            let path = self.0.path(disk).join("extents.bin");
+            eventually(async || match fs::File::open(&path)?.try_lock() {
+                Ok(()) => Ok(()),
+                Err(_) => Err(not_yet("still open")),
+            })
+            .await;
+        }
+        for port in [0, 1].map(|n| node_port(self.0.number, 2) + n) {
+            eventually(async || Ok(std::net::TcpListener::bind(("127.0.0.1", port))?)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_disk_does_not_hold_up_the_others_until_a_lease_ends() -> Result<()> {
+    let mut c = Patient::new("patient", 2).await?;
+    let (disk, kept) = (c.0.path(12), c.0.root.join("kept"));
+    let (first, mut second, _) = c.state().await?;
+    for election in [false, true] {
+        c.crash().await;
+        fs::rename(&disk, &kept)?;
+        fs::create_dir(&disk)?;
+        let server = if election {
+            // The leader is gone when the server starts.
+            c.0.manager = None;
+            let site = &mut c.0;
+            let (client, root) = (Arc::clone(&site.client), site.root.clone());
+            let (number, patient) = (site.number, site.patient);
+            let start = tokio::spawn(start(client, root, number, 2, patient));
+            sleep(Duration::from_millis(100)).await;
+            site.start_manager().await?;
+            start.await.expect("start")?
+        } else {
+            c.0.try_start(2).await?
+        };
+        c.0.servers.insert(2, server);
+        assert_eq!(c.state().await?.2, Some(Fault::Missing));
+        c.serving(3, 2).await;
+        let (same, next, _) = c.state().await?;
+        assert_eq!(same, first, "the other chain never noticed");
+        assert!(next > second);
+
+        // It registers again with the disk.
+        fs::remove_dir(&disk)?;
+        fs::rename(&kept, &disk)?;
+        c.0.servers[&2].reopen_target(TargetId(12))?;
+        c.serving(3, 3).await;
+        let (same, latest, fault) = c.state().await?;
+        assert_eq!((same, fault), (first, None));
+        second = latest;
+    }
+
+    // With another disk it does not start, and says so at once.
+    c.crash().await;
+    fs::rename(&disk, &kept)?;
+    format_target(&disk, CLUSTER, TargetId(12), LAYOUT)?;
+    let refused = c.0.try_start(2).await.err().expect("another disk");
+    assert!(refused.message().contains("OtherDisk"), "{refused}");
+    c.released().await;
+    fs::remove_dir_all(&disk)?;
+    fs::rename(&kept, &disk)?;
+    let server = c.0.try_start(2).await?;
+    c.0.servers.insert(2, server);
+    c.serving(3, 3).await;
+    assert_eq!(c.state().await?.0, first);
+    Ok(())
+}
+
+/// Old messages, and processes that cannot know that they are alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_takes_a_target_away_from_a_process_that_may_serve_it() -> Result<()> {
+    let c = Patient::new("fenced", 3).await?;
+    let before = c.state().await?;
+    let routing = c.0.client.routing(Default::default(), BUDGET).await?;
+    let node = routing.unwrap().nodes[&NodeId(2)].clone();
+    let address = |text: &Option<String>| text.as_ref().unwrap().parse().unwrap();
+    let only_first = |alone, port| {
+        let mut client: SocketAddr = address(&node.addr);
+        client.set_port(client.port() + port);
+        Registration {
+            node: NodeId(2),
+            client,
+            peer: address(&node.peer_addr),
+            claims: Vec::new(),
+            alone,
+        }
+    };
+    for (alone, port) in [(false, 0), (true, 1)] {
+        let other = ManagedMembership::new(Arc::clone(&c.0.client));
+        let refused = other.register(only_first(alone, port)).await.unwrap_err();
+        // The client asks until its time is up, possibly during an attempt.
+        let codes = [StatusCode::Unavailable, StatusCode::TimedOut];
+        assert!(codes.contains(&refused.code()), "{refused}");
+        assert_eq!(c.state().await?, before);
+    }
+
+    // What an earlier process of this node sent, or this one before it found
+    // the disk, arrives again.
+    let late = |version| Heartbeat {
+        cluster: CLUSTER,
+        node: NodeId(2),
+        incarnation: node.incarnation - 1,
+        targets: vec![TargetReport {
+            target: TargetId(12),
+            chain: SECOND,
+            chain_version: version,
+            state: LocalTargetState::Offline,
+        }],
+        unreachable: Vec::new(),
+    };
+    let refused = c.0.client.call(&late(before.1), BUDGET).await.unwrap_err();
+    assert_eq!(refused.code(), StatusCode::VersionMismatch);
+    let old = Heartbeat {
+        incarnation: node.incarnation,
+        ..late(ChainVersion(before.1.get() - 1))
+    };
+    c.0.client.call(&old, BUDGET).await?;
+    assert_eq!(c.state().await?, before);
+    c.serving(3, 3).await;
     Ok(())
 }

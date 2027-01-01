@@ -224,6 +224,8 @@ struct Node<M> {
     membership: Arc<M>,
     /// Announced client and peer address.
     addresses: OnceLock<(SocketAddr, SocketAddr)>,
+    /// See [`Registration::alone`].
+    alone: OnceLock<bool>,
     /// Where this process finds its own peer port, whatever it announced.
     own_peer: OnceLock<SocketAddr>,
     lease: Arc<Lease>,
@@ -286,6 +288,7 @@ impl<M: Membership> Node<M> {
             client,
             peer,
             claims: self.claims(),
+            alone: self.alone.get().is_some_and(|alone| *alone),
         })
     }
 
@@ -1319,6 +1322,17 @@ impl<M: Membership> StorageService for Client<M> {
     }
 }
 
+/// Whether a listener takes all connections to this address, so that no other
+/// process on this host can.
+fn is_bound(listener: SocketAddr, address: SocketAddr) -> bool {
+    let (ip, any) = (address.ip(), listener.ip().is_unspecified());
+    // Another host may have the address, or a router in front of this one.
+    let is_ours = || std::net::UdpSocket::bind((ip, 0)).is_ok();
+    listener.port() == address.port()
+        && !ip.is_unspecified()
+        && (listener.ip() == ip || any && listener.is_ipv4() == ip.is_ipv4() && is_ours())
+}
+
 /// An address for connections within this host.
 fn local(mut address: SocketAddr) -> SocketAddr {
     if address.ip().is_unspecified() {
@@ -1447,6 +1461,7 @@ impl<M: Membership> StorageServer<M> {
         let node = Arc::new(Node {
             membership,
             addresses: OnceLock::new(),
+            alone: OnceLock::new(),
             own_peer: OnceLock::new(),
             lease: Arc::new(Lease::new(clock)),
             links: Arc::new(Links::new(
@@ -1492,13 +1507,16 @@ impl<M: Membership> StorageServer<M> {
             .advertise
             .unwrap_or((client.local_addr(), peer.local_addr()));
         node.addresses.get_or_init(|| addresses);
+        let alone = is_bound(client.local_addr(), addresses.0);
+        node.alone.get_or_init(|| alone);
         node.own_peer.get_or_init(|| local(peer.local_addr()));
         let incomplete = node.claims().len() < node.hosts.len();
         let until = Instant::now() + START_BUDGET;
         loop {
             match node.membership.register(node.registration()?).await {
-                // The managers give up a target only after the lease of the
-                // process before this one.
+                // In some cases the managers give up a target only after the
+                // lease of the process before this one, see `managed.rs`. Or
+                // they are about to elect a leader.
                 Err(error) if incomplete && is_temporary(&error) && Instant::now() < until => {
                     sleep(MAX_RETRY).await;
                 }
@@ -2011,6 +2029,28 @@ async fn follow_routing<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
                 let _ = timeout(retry, host.wake.notified()).await;
                 retry = (retry * 2).min(MAX_RETRY);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bound;
+
+    #[test]
+    fn only_an_address_of_this_host_that_it_listens_on_is_bound() {
+        for (listener, address, bound) in [
+            ("127.0.0.1:80", "127.0.0.1:80", true),
+            ("0.0.0.0:80", "127.0.0.1:80", true),
+            // Behind a router, or on another host (RFC 5737).
+            ("127.0.0.1:80", "127.0.0.1:81", false),
+            ("127.0.0.1:80", "192.0.2.1:80", false),
+            ("0.0.0.0:80", "192.0.2.1:80", false),
+            ("0.0.0.0:80", "0.0.0.0:80", false),
+            ("0.0.0.0:80", "[::1]:80", false),
+        ] {
+            let found = is_bound(listener.parse().unwrap(), address.parse().unwrap());
+            assert_eq!(found, bound, "{listener} for {address}");
         }
     }
 }

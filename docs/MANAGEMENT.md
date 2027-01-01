@@ -37,11 +37,16 @@ snapshots. The cost is that we have to test it as hard as its users would.
 - **Processes.** Registration returns an incarnation that fences earlier
   processes with the same ID. Another address is refused until the old lease
   has ended.
+- **Lost disks.** A registration without a target that the node still serves is
+  refused, as it may be a late copy or the earlier process may still run. A
+  process that knows better first reports the target offline with the earlier
+  incarnation. That is an ordinary heartbeat, which has no effect once anybody
+  has registered or the chain has changed.
 - **Disks.** Each target is bound to a random ID on its disk, and heartbeats
   record the newest chain version that is durable there. At registration the
   managers refuse a disk with another ID or an older version, and mark the
   target with a `fault`. If the previous process may still serve the target,
-  registration waits until its lease ends. A replacement is accepted after the
+  the registration waits until its lease ends. A replacement is accepted after the
   target has left its chain and was removed.
 - **Broken connections.** A heartbeat also lists chain members that the sender
   cannot reach. The leader picks one of the two targets and asks its server in
