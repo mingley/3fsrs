@@ -714,7 +714,10 @@ chunks within an hour leaves its chain. So does one that rejects a write, for
 instance with `EIO` or because its file system became read-only. `ENOSPC` and
 `EDQUOT` for chunk data only refuse the write. In the metadata log they fail the
 disk, because then it is unknown what the log holds. The last serving replica
-stays except after a failed sync or log write.
+stays except after a failed sync or log write. After an operator
+brought back a disk that left for its damage, a full scrub begins at once. What it
+finds for the first time is repaired without counting, because it may be from
+before. Damage to a chunk that was already restored counts at once.
 
 **Full disks.** A write that a later replica has no space for would stay staged
 at the head, with an unknown outcome for its client. So

@@ -111,7 +111,7 @@ impl Epoch {
         };
         match self.ask(here, id, Request::Restore(image)).await {
             Ok(Reply::Ack) => {
-                target.ledger.repaired();
+                target.ledger.repaired(id);
                 Ok(true)
             }
             Ok(_) => Err(unavailable("invalid repair acknowledgement")),

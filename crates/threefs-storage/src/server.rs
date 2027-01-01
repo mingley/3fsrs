@@ -697,7 +697,7 @@ impl<M: Membership> Node<M> {
             let path = disk.expect("has a host").path.clone();
             let (cluster, limit) = (self.config.cluster, self.config.disk_timeout);
             if asked {
-                closed.ledger.forgive();
+                closed.ledger.forgive(self.config.scrub > 0);
             }
             let open = move || Target::reopen(&path, cluster, limit, &before, closed.ledger);
             *job = Some(Job::Opening(tokio::task::spawn_blocking(open)));
@@ -1918,6 +1918,10 @@ async fn watch_chunks<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
         let _ = node.check_chunks(&host, all).await;
         if all {
             retry = Instant::now() + CHUNK_RETRY;
+        }
+        if ledger.hurries() {
+            began = Instant::now();
+            next = began;
         }
         if rate > 0 && Instant::now() >= next {
             next = Instant::now();
