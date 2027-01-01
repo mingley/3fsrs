@@ -26,6 +26,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use threefs_chunk::EngineConfig;
+use threefs_core::TargetId;
+use threefs_storage::format_target;
+
 use crate::ports::free_addr;
 
 const CLUSTER: &str = "77";
@@ -66,7 +70,17 @@ pub struct Setup {
     pub mounts: usize,
     /// More options of `threefs storage format`.
     pub format: Vec<String>,
+    /// Instead of that command, for targets of less than a GiB.
+    pub layout: Option<EngineConfig>,
+    /// More options of `threefs storage run`.
+    pub storage: Vec<String>,
+    /// Chains for fragments, with one target each. Half of them hold data, the
+    /// other half parity. Zero leaves out erasure coding.
+    pub fragments: usize,
 }
+
+/// The chains for fragments come after this number.
+pub const FRAGMENTS: usize = 100;
 
 impl Setup {
     pub fn new(name: &str, seed: u64) -> Self {
@@ -77,6 +91,9 @@ impl Setup {
             chains: 4,
             mounts: 2,
             format: vec!["--gib".to_owned(), "2".to_owned()],
+            layout: None,
+            storage: Vec::new(),
+            fragments: 0,
         }
     }
 }
@@ -300,13 +317,22 @@ impl Site {
 
         let servers = setup.storage_servers;
         let mut disks = vec![Vec::new(); servers];
-        for target in 0..setup.chains * 3 {
-            let server = (target / 3 + target % 3) % servers;
+        let replicas = setup.chains * 3;
+        for target in 0..replicas + setup.fragments {
+            let server = match target.checked_sub(replicas) {
+                Some(fragment) => fragment % servers,
+                None => (target / 3 + target % 3) % servers,
+            };
             let (dir, id) = (site.dir(&format!("target{}", target + 1)), target + 1);
             let number = id.to_string();
-            let mut format = vec!["storage", "format", &dir, CLUSTER, &number];
-            format.extend(setup.format.iter().map(String::as_str));
-            site.run(&format, "");
+            if let Some(layout) = setup.layout {
+                let cluster = CLUSTER.parse().unwrap();
+                format_target(Path::new(&dir), cluster, TargetId(id as u64), layout).unwrap();
+            } else {
+                let mut format = vec!["storage", "format", &dir, CLUSTER, &number];
+                format.extend(setup.format.iter().map(String::as_str));
+                site.run(&format, "");
+            }
             disks[server].push(format!("{id}={dir}"));
             site.targets.push(Target {
                 id,
@@ -321,6 +347,7 @@ impl Site {
             let mut run = vec!["storage", "run", &managers, CLUSTER, &id];
             run.extend(disks.iter().map(String::as_str));
             run.extend(["--client", &addrs[0], "--peer", &addrs[1]]);
+            run.extend(setup.storage.iter().map(String::as_str));
             site.launch(&format!("storage{id}"), Kind::Storage, &run, "listening ");
         }
         site.ready();
@@ -335,6 +362,25 @@ impl Site {
         let chains: Vec<_> = (1..=setup.chains).collect();
         let change = format!(r#"{{"SetTable":{{"id":1,"chains":{chains:?}}}}}"#);
         site.run(&["mgmtd", "send", &managers], &change);
+
+        if setup.fragments > 0 {
+            let chains: Vec<_> = (1..=setup.fragments).map(|n| FRAGMENTS + n).collect();
+            for (chain, target) in chains.iter().zip(replicas + 1..) {
+                let change = format!(r#"{{"SetChain":{{"id":{chain},"targets":[{target}]}}}}"#);
+                site.run(&["mgmtd", "send", &managers], &change);
+            }
+            let (k, group) = (setup.fragments / 2, setup.chains);
+            let m = setup.fragments - k;
+            for change in [
+                format!(r#"{{"SetTable":{{"id":2,"chains":{chains:?}}}}}"#),
+                format!(
+                    r#"{{"CreateMapping":{{"id":1,"cr":1,"ec":2,"cr_group_size":{group},
+                    "encoding":{{"k":{k},"m":{m},"word_size":8,"codec":"Cauchy"}}}}}}"#
+                ),
+            ] {
+                site.run(&["mgmtd", "send", &managers], &change);
+            }
+        }
 
         let servers = members(&metadata);
         site.run(&["meta", "format", &managers, &servers[0]], "");
