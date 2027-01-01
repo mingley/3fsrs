@@ -57,6 +57,6 @@ written again.
 - A named table catalog, table statistics, and dropping a table
 - Streaming reads and writes of a single BlobKV value
 
-Storage currently keeps a tombstone for every removed chunk forever. Compaction
-names each chunk only once, so those tombstones accumulate until storage can
-reclaim them.
+Storage keeps a tombstone for every removed chunk for an hour by default, see
+`--forget-minutes`. Compaction names each chunk only once, so that much space
+stays in use on top.

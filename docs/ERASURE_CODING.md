@@ -116,7 +116,8 @@ The chunks are as large as storage allows. Four of them, 4.1 MB, took 12.6 MB on
 as three copies and 6.4 MB as 2+1 stripes. The files of the replicated chain do not
 shrink after a conversion. New chunks reuse the space.
 
-Limits: tombstones of removed fragments stay in the chunk store and take 4 KiB each.
+Limits: tombstones of removed fragments take 4 KiB each until the storage servers forget
+them, after an hour by default. Local chains keep them.
 Any target can hold fragments, with at most 1/16 of waste above 64 KiB. If the worker
 dies right after it moved a stripe, fragments on a chain that has left the table but
 still serves are not removed.

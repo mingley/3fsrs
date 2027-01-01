@@ -390,6 +390,28 @@ deletion and 11 scrubs. Both process interruption harnesses also passed
 on that build. All 24 writers and 20 rotation processes died. The 132
 full reads across restarts and all retries succeeded.
 
+### Forgetting removals
+
+`tests/forget.rs` covers the argument in `forget.rs`: interruptions at each member
+with and without a failover, a member that returns with old values, and one that
+is catching up. In the randomized test five clients replace and remove four keys
+under guards, half of them large enough for patches, while servers crash, return and lose contact, and every removal is
+forgotten at once. It checks that no value returns, that no version has two
+states, and that versions never fall. An early build failed it at seed 97: a
+read combined an absent key with a floor that had passed the key's next value.
+After the fix 700 seeds passed. Each of these changes made tests fail: no floor,
+forgetting while a member catches up, keeping what a returning member has, no
+wait for running writes, no completion of pending ones, members that do not raise
+the floor first, and showing it before the tail has it.
+
+Creating and removing 1,000,000 chunks of 5 bytes on one target took 3910 MiB of
+data, 104 MiB of log and 679 MiB of memory. Forgetting them took 9 s and left
+0 MiB of each on disk. The process keeps freed memory. With forgetting during
+1,000,000 such cycles, data stayed at 7 MiB, the log at 1 MiB and memory at
+146 MiB, most of it read cache. This ran on a shared 4-core virtual machine with
+release builds and forgetting after every 50 ms. `the_cost_of_removed_chunks`
+repeats it. It shows space, not speed.
+
 ## 2. Verification layers
 
 1. **Unit & property tests**: pure algorithmic invariants (CRC32C vectors,

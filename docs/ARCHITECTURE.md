@@ -291,7 +291,8 @@ exclusive advisory locks. An incomplete last append is trimmed. Corrupt
 complete records fail closed. Losing an entire valid suffix is undetectable
 without a second durable witness. The log currently grows with writes, and
 reopen time grows with history. A local deletion forgets the key's version.
-The replication layer retains tombstones and retry identities instead.
+The replication layer retains tombstones and retry identities instead. Storage
+servers replace old ones by a single version, see "Forgetting removals" below.
 
 ## 7. Management authority
 
@@ -445,7 +446,7 @@ is no snapshot across keys.
 ### Guards, seals and listings
 
 `Chain::update_if` applies a mutation only if the key is absent, or is at a
-given version (zero for never written). The check follows the receipt lookup
+given version (for an absent key, the one that reads report). The check follows the receipt lookup
 under the key's serialization, so retrying a write that took effect returns
 its original version. The receipt covers the guard. A failed guard returns
 `PreconditionFailed` and changes nothing. A version-guarded `Remove` writes a
@@ -693,6 +694,21 @@ count was wrong and a member refuses a staged write, its client gets
 `Unavailable` or a timeout. The head repeats that write every second and
 completes it once there is space. Only its own key waits, also after a failover.
 A replica that runs full while it catches up leaves the chain.
+
+**Forgetting removals.** A removed chunk leaves a tombstone of 4 KiB with the
+version and the receipts of its writers. Storage servers erase it after
+`--forget-minutes` (default 60). [The argument](../crates/threefs-storage/src/forget.rs)
+does not depend on that time. Each member records a floor for its whole target:
+every key without an entry is absent at that version, and new values start above
+it. So the versions of a key never repeat, and guards, cached blocks and stripe
+names stay valid. The head raises the floor at all members, the tail last, before
+any of them drops a tombstone that it covers. A member that was away may return
+with the old value. Its predecessor then lacks the key, sees that its own floor
+covers that version, and has it dropped. An offline member therefore stops
+nothing, but nothing is forgotten while one catches up. Only receipts end with
+the time: an unguarded request repeated after more than that can apply twice.
+The age counts in memory and starts again with the server. The single-process
+`LocalChain` still keeps all tombstones.
 
 **Hung replication.** A server that renews its lease but answers no peer would
 block its chains for good. Neighbours cannot tell which server is at fault, so
