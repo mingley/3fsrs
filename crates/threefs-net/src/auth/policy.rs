@@ -14,7 +14,7 @@ const EVERYONE: &[Role] = &[Manager, Storage, Meta, Worker, Client, Admin];
 const USERS: &[Role] = &[Meta, Worker, Client, Admin];
 
 /// Private replication methods of the storage crate, see `services::storage`.
-const REPLICATION: std::ops::RangeInclusive<u16> = 100..=119;
+const REPLICATION: std::ops::RangeInclusive<u16> = 98..=119;
 
 /// The roles that may call a method.
 fn roles(service: ServiceId, method: u16) -> &'static [Role] {
@@ -152,7 +152,7 @@ mod tests {
         let chunks = vec![12, 20, 21, 22, 23, 24, 25, 26, 27, 29];
         let mut chunks_and_times = [&chunks[..], &[28]].concat();
         chunks_and_times.sort_unstable();
-        let peers: Vec<u16> = (100..=121).collect();
+        let peers: Vec<u16> = (98..=121).collect();
         let none = Vec::new;
         let everyone = [5, 34, 39, 46];
         assert_eq!(

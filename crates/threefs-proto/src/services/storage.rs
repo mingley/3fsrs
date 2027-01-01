@@ -1,5 +1,5 @@
 //! Storage messages. Clients use [`StorageService`]. Storage servers also call
-//! [`StoragePeerService`] on each other. Methods 100 to 119 belong to the
+//! [`StoragePeerService`] on each other. Methods 98 to 119 belong to the
 //! private replication RPCs of the storage crate, which carry raw images.
 
 use bytes::{Bytes, BytesMut};
@@ -250,7 +250,8 @@ message! {
     /// The replica has drained all work of earlier versions and recorded this
     /// one. It never serves an earlier version again, even after a restart.
     /// No chunk of the replica, with its header, can exceed `max_chunk` bytes.
-    EpochAdopted { version: ChainVersion, max_chunk: u32, room: Room }
+    /// It may have forgotten removals of chunks up to version `floor`.
+    EpochAdopted { version: ChainVersion, max_chunk: u32, floor: ChunkVer, room: Room }
 }
 message! {
     /// Space that a replica has left at the moment, in bytes. A chunk takes its

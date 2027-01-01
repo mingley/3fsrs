@@ -60,6 +60,8 @@ const CHUNK_RETRY: Duration = Duration::from_secs(10);
 const SCRUB_STEP: u64 = 1 << 20;
 const SCRUB_PERIOD: Duration = Duration::from_secs(24 * 3600);
 const MAX_RETRY: Duration = Duration::from_secs(1);
+/// Between two looks for old tombstones. One look can take many of them.
+const FORGET_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The formatted directory of one target.
 #[derive(Debug, Clone)]
@@ -93,6 +95,11 @@ pub struct StorageConfig {
     /// damaged chunks, about once a day. Zero turns it off. Damage that a
     /// request runs into is repaired in any case.
     pub scrub: u64,
+    /// Forget removed chunks completely after this time, which frees their
+    /// tombstones. Zero means never. A client that repeats an unguarded request
+    /// for longer than this could apply it twice, if the chunk was removed in
+    /// between. The time counts from the start of the server for older ones.
+    pub forget_after: Duration,
     /// Send heartbeats and follow routing changes in the background. Without
     /// it the caller drives [`StorageServer::heartbeat`] and
     /// [`StorageServer::advance`], for instance with a simulated clock.
@@ -113,6 +120,9 @@ pub struct ChunkCounters {
     /// Read to look for damage, and how often that covered all chunks.
     pub scrubbed: u64,
     pub passes: u64,
+    /// Tombstones known at the moment, and those forgotten.
+    pub tombstones: u64,
+    pub forgotten: u64,
 }
 
 /// What a hosted target is doing.
@@ -779,6 +789,18 @@ impl<M: Membership> Node<M> {
         }
     }
 
+    /// Forget old tombstones of the chain, if this target leads it. Returns
+    /// whether there may be more right away.
+    async fn forget_old(&self, host: &Host) -> Result<bool> {
+        let epoch = host.current.lock().unwrap().clone();
+        let age = Some(self.config.forget_after).filter(|age| !age.is_zero());
+        let age = age.map(|age| u64::try_from(age.as_micros()).unwrap_or(u64::MAX));
+        match epoch.filter(|epoch| epoch.joined() && epoch.check().is_ok()) {
+            Some(epoch) => epoch.forget_old(self.lease.now(), age).await,
+            None => Ok(false),
+        }
+    }
+
     fn wake_target(&self, target: TargetId) {
         for host in self.hosts.iter().filter(|host| host.id == target) {
             host.wake.notify_one();
@@ -1024,6 +1046,7 @@ impl<M: Membership> StoragePeerService for Peer<M> {
         Ok(EpochAdopted {
             version: epoch.version(),
             max_chunk: target.engine.config().max_chunk,
+            floor: target.graves.floor(),
             room: health.run(move || target.room(sharing)).await?,
         })
     }
@@ -1169,6 +1192,9 @@ impl<M: Membership> StorageServer<M> {
                 let node = Arc::clone(&server.node);
                 let task = watch_chunks(node, Arc::clone(host));
                 server.loops.push(tokio::spawn(task));
+                let node = Arc::clone(&server.node);
+                let task = watch_tombstones(node, Arc::clone(host));
+                server.loops.push(tokio::spawn(task));
             }
         }
         Ok(server)
@@ -1259,6 +1285,18 @@ impl<M: Membership> StorageServer<M> {
         result
     }
 
+    /// Look once for removed chunks to forget, after the time in
+    /// [`StorageConfig::forget_after`]. Returns whether there may be more right
+    /// away. The background tasks do this by themselves.
+    pub async fn forget_removed(&self) -> Result<bool> {
+        let mut result = Ok(false);
+        for host in &self.node.hosts {
+            let more = self.node.forget_old(host).await;
+            result = result.and_then(|other| Ok(more? || other));
+        }
+        result
+    }
+
     /// Give up a target as if its disk had failed, for instance to replace a
     /// disk that is about to. It serves again after a restart. On an error
     /// the target has stopped, but the management service does not know yet
@@ -1319,7 +1357,15 @@ impl<M: Membership> StorageServer<M> {
                 let blocked = epoch.as_ref().and_then(|epoch| epoch.check().err());
                 let live = epoch.as_ref().filter(|_| blocked.is_none());
                 let target = host.target.lock().unwrap().clone();
-                let chunks = target.map(|t| t.ledger.counters()).unwrap_or_default();
+                let chunks = target.map(|t| {
+                    let (forgotten, tombstones) = t.graves.counts();
+                    ChunkCounters {
+                        tombstones,
+                        forgotten,
+                        ..t.ledger.counters()
+                    }
+                });
+                let chunks = chunks.unwrap_or_default();
                 TargetStatus {
                     target: host.id,
                     epoch: epoch.as_ref().map(|e| (e.core.chain, e.version())),
@@ -1487,6 +1533,23 @@ async fn watch_chunks<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
         sleep(CHUNK_PAUSE).await;
         let until = if rate > 0 { retry.min(next) } else { retry };
         let _ = timeout_at(until, ledger.wake.notified()).await;
+    }
+}
+
+async fn watch_tombstones<M: Membership>(node: Arc<Node<M>>, host: Arc<Host>) {
+    // A short time should not have to wait for the next look.
+    let interval = node.config.forget_after / 8;
+    let interval = match interval.is_zero() {
+        true => FORGET_INTERVAL,
+        false => interval.clamp(MAX_RETRY, FORGET_INTERVAL),
+    };
+    loop {
+        // After an error the members may not agree about absent chunks.
+        let wait = match node.forget_old(&host).await {
+            Ok(false) => interval,
+            _ => MAX_RETRY,
+        };
+        sleep(wait).await;
     }
 }
 

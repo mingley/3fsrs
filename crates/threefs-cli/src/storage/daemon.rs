@@ -25,6 +25,8 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const DISK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Leaves almost all of any disk to requests.
 const SCRUB_MIB: u64 = 10;
+/// Clients repeat a request for minutes at most.
+const FORGET_MINUTES: u32 = 60;
 /// How often to look for changes worth a line on standard error.
 const WATCH: Duration = Duration::from_millis(500);
 
@@ -35,7 +37,7 @@ Networked storage servers, one process per host:
        threefs storage run MANAGERS CLUSTER NODE TARGET=DIR [TARGET=DIR ...]
            [--client ADDR] [--peer ADDR] [--advertise CLIENT,PEER]
            [--connections N] [--peer-connections N] [--scrub-mib N]
-           [--allow-remote]
+           [--forget-minutes N] [--allow-remote]
 
 Format an empty directory once for each target. TARGET is a number that is
 unique in the cluster, and CLUSTER is the number the managers were formatted
@@ -67,7 +69,12 @@ Restart the server to use that target again.
 
 Every target is read once a day, or at --scrub-mib MiB/s (default 10, 0 for
 never) if that takes longer. A damaged chunk is restored from another replica.
-Standard error tells how many there were.";
+Standard error tells how many there were.
+
+A removed chunk leaves a record of 4 KiB that tells repeated requests from new
+ones. It is erased after --forget-minutes (default 60, 0 for never) or that long
+after a restart, but not while a replica of the chain catches up. A client that
+repeats a request for longer than that could apply it twice.";
 
 struct Options {
     managers: Vec<String>,
@@ -144,6 +151,10 @@ fn limits(value: &str) -> Result<ServerLimits> {
     })
 }
 
+fn minutes(n: u32) -> Duration {
+    Duration::from_secs(60 * u64::from(n))
+}
+
 fn parse(args: &[String], security: Security) -> Result<Options> {
     let mut config = StorageConfig {
         cluster: 0,
@@ -158,6 +169,7 @@ fn parse(args: &[String], security: Security) -> Result<Options> {
         peer_timeout: PEER_TIMEOUT,
         disk_timeout: DISK_TIMEOUT,
         scrub: SCRUB_MIB << 20,
+        forget_after: minutes(FORGET_MINUTES),
         background: true,
         security,
     };
@@ -188,6 +200,7 @@ fn parse(args: &[String], security: Security) -> Result<Options> {
             "--scrub-mib" => {
                 config.scrub = u64::from(number::<u32>(value, arg)?) << 20;
             }
+            "--forget-minutes" => config.forget_after = minutes(number(value, arg)?),
             "--connections" => config.client_limits = limits(value)?,
             "--peer-connections" => config.peer_limits = limits(value)?,
             _ => return Err(invalid(&format!("unknown option {arg}"))),
@@ -374,6 +387,9 @@ mod tests {
         assert!(config.client.ip().is_loopback() && config.peer.ip().is_loopback());
         assert_eq!(config.scrub, 10 << 20);
         assert_eq!(parsed(&format!("{base} --scrub-mib 0"))?.scrub, 0);
+        assert_eq!(config.forget_after, Duration::from_secs(3600));
+        let never = parsed(&format!("{base} --forget-minutes 0"))?;
+        assert!(never.forget_after.is_zero());
 
         let public = "--client 10.0.0.1:1 --peer 10.1.0.1:2";
         assert!(parsed(&format!("{base} {public}")).is_err());

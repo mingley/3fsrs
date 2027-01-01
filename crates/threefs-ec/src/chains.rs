@@ -6,8 +6,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use threefs_core::{ChainId, ChunkId, ChunkVer, Result};
 
-/// The committed state of one key. An absent key keeps the version of its
-/// tombstone, or 0 if it never existed.
+/// The committed state of one key. An absent key has a version too, which never
+/// falls. It is 0 if the key never existed and its chain forgot no removals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Versioned {
     pub version: ChunkVer,

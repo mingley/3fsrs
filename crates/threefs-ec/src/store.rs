@@ -19,6 +19,9 @@ use crate::{EncodingArgs, ReedSolomon};
 /// change that really happened, so only constant overwriting can use these up.
 const READ_ATTEMPTS: usize = 8;
 
+/// For a fragment whose key is absent, but at another version than expected.
+const FRAGMENT_ATTEMPTS: usize = 4;
+
 /// Outcome of an attempt to make a stripe the value of its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sealed {
@@ -51,6 +54,9 @@ fn superseded(error: &ThreeFsError) -> bool {
 pub struct EcStore<C> {
     chains: C,
     codes: Mutex<HashMap<EncodingArgs, Arc<ReedSolomon>>>,
+    /// The version that an absent key last had on a chain. A guess, which saves
+    /// a read for each new fragment.
+    absent: Mutex<HashMap<ChainId, ChunkVer>>,
     hedge: Option<Hedge>,
 }
 
@@ -96,6 +102,7 @@ impl<C: Chains> EcStore<C> {
         Self {
             chains,
             codes: Mutex::default(),
+            absent: Mutex::default(),
             hedge: None,
         }
     }
@@ -292,20 +299,32 @@ impl<C: Chains> EcStore<C> {
             let bytes = Change::Put(bytes.clone());
             self.chains.update(chain, key, expected, bytes)
         };
-        let Err(error) = put(ChunkVer(0)).await else {
-            return Ok(());
-        };
-        if !superseded(&error) {
-            return Err(error);
-        }
-        let found = self.chains.read(chain, key, 0, u32::MAX).await?;
-        match found.state {
-            State::Absent => put(found.version).await.map(|_| ()),
-            State::Data(old) if old == bytes => Ok(()),
-            _ => Err(ThreeFsError::new(
-                StatusCode::ChecksumMismatch,
-                "a fragment name holds different bytes",
-            )),
+        let guess = self.absent.lock().unwrap().get(&chain).copied();
+        let mut expected = guess.unwrap_or(ChunkVer(0));
+        let mut attempts = 0..FRAGMENT_ATTEMPTS;
+        loop {
+            let Err(error) = put(expected).await else {
+                return Ok(());
+            };
+            if !superseded(&error) || attempts.next().is_none() {
+                return Err(error);
+            }
+            let found = self.chains.read(chain, key, 0, u32::MAX).await?;
+            match found.state {
+                State::Absent => {
+                    // Absent keys change their version when a chain forgets
+                    // removals.
+                    expected = found.version;
+                    self.absent.lock().unwrap().insert(chain, expected);
+                }
+                State::Data(old) if old == bytes => return Ok(()),
+                _ => {
+                    return Err(ThreeFsError::new(
+                        StatusCode::ChecksumMismatch,
+                        "a fragment name holds different bytes",
+                    ));
+                }
+            }
         }
     }
 

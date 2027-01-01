@@ -489,6 +489,7 @@ fn storage_client_and_peer_methods_round_trip() {
         Ok(EpochAdopted {
             version: at.version,
             max_chunk: 1 << 20,
+            floor: ChunkVer(5),
             room: Room {
                 free: vec![9, 7],
                 reserve: 8,
@@ -500,6 +501,7 @@ fn storage_client_and_peer_methods_round_trip() {
         EpochAdopted {
             version: at.version,
             max_chunk: 1 << 20,
+            floor: ChunkVer(5),
             room: Room {
                 free: vec![9, 7],
                 reserve: 8,

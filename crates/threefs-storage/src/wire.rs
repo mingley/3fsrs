@@ -31,6 +31,8 @@ pub const MAX_KEY: usize = 4096;
 pub const MAX_IMAGE: usize = 1 << 20;
 pub const MAX_PAGE: u16 = 256;
 const SCHEMA: u8 = 1;
+const RAISE: u16 = 98;
+const FORGET: u16 = 99;
 const INSPECT: u16 = 100;
 const STAGE: u16 = 101;
 const COMMIT: u16 = 102;
@@ -100,6 +102,13 @@ pub enum Request {
     Confirm {
         attempt: u64,
         version: ChunkVer,
+    },
+    /// Raise the floor, or set it for a member that catches up. See `forget.rs`.
+    Raise(ChunkVer),
+    /// Every member has this floor. Drop these tombstones.
+    Forget {
+        floor: ChunkVer,
+        chunks: Vec<(ChunkId, ChunkVer)>,
     },
     /// Inspect while bypassing the hot cache to check the persisted bytes.
     Verify,
@@ -222,7 +231,7 @@ fn invalid() -> ThreeFsError {
 fn body(packet: &MessagePacket, response: bool) -> Result<Bytes> {
     let header = packet.header;
     if header.service != ServiceId::Storage
-        || !(INSPECT..=RELAY_PATCH).contains(&header.method_id)
+        || !(RAISE..=RELAY_PATCH).contains(&header.method_id)
         || header.is_response != response
     {
         return Err(invalid());
@@ -377,7 +386,7 @@ impl Request {
 
     /// Whether the method is one of the replication methods.
     pub fn is_private(packet: &MessagePacket) -> bool {
-        (INSPECT..INSPECT + 20).contains(&packet.header.method_id)
+        (RAISE..=RELAY_PATCH).contains(&packet.header.method_id)
     }
 
     /// The chain and epoch in front of every request, without decoding it.
@@ -411,7 +420,14 @@ impl Request {
     pub fn keys(packet: &MessagePacket) -> Vec<ChunkId> {
         match Self::decode(packet) {
             Ok((.., Self::ReadBatch(ranges))) => ranges.into_iter().map(|r| r.id).collect(),
-            Ok((.., Self::Scan { .. } | Self::Scrub { .. } | Self::List { .. })) => Vec::new(),
+            Ok((
+                ..,
+                Self::Scan { .. }
+                | Self::Scrub { .. }
+                | Self::List { .. }
+                | Self::Raise(_)
+                | Self::Forget { .. },
+            )) => Vec::new(),
             Ok((_, _, id, _)) => vec![id],
             Err(_) => Vec::new(),
         }
@@ -587,6 +603,22 @@ impl Request {
                 out.put_u32(version.get());
                 COMMIT
             }
+            Self::Raise(floor) => {
+                out.put_u32(floor.get());
+                RAISE
+            }
+            Self::Forget { floor, chunks } => {
+                if chunks.len() > usize::from(MAX_PAGE) {
+                    return Err(invalid());
+                }
+                out.put_u32(floor.get());
+                out.put_u16(chunks.len() as u16);
+                for (id, version) in chunks {
+                    put_id(&mut out, Some(id))?;
+                    out.put_u32(version.get());
+                }
+                FORGET
+            }
             Self::Scrub { start } => {
                 put_id(&mut out, start.as_ref())?;
                 SCRUB
@@ -662,6 +694,21 @@ impl Request {
                 version: ChunkVer(input.try_get_u32().map_err(|_| invalid())?),
             },
             COMMIT => Self::Commit(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
+            RAISE => Self::Raise(ChunkVer(input.try_get_u32().map_err(|_| invalid())?)),
+            FORGET => {
+                let floor = ChunkVer(input.try_get_u32().map_err(|_| invalid())?);
+                let n = input.try_get_u16().map_err(|_| invalid())?;
+                if n > MAX_PAGE {
+                    return Err(invalid());
+                }
+                let chunk = |_| {
+                    let id = get_id(&mut input)?.ok_or_else(invalid)?;
+                    let version = input.try_get_u32().map_err(|_| invalid())?;
+                    Ok((id, ChunkVer(version)))
+                };
+                let chunks = (0..n).map(chunk).collect::<Result<_>>()?;
+                Self::Forget { floor, chunks }
+            }
             SCRUB => Self::Scrub {
                 start: get_id(&mut input)?,
             },
@@ -745,6 +792,8 @@ impl Reply {
                 | Request::Restore(_)
                 | Request::Prepare { .. }
                 | Request::Confirm { .. }
+                | Request::Raise(_)
+                | Request::Forget { .. }
                 | Request::Install(_),
             ) => {}
             (Self::Ack, Request::Patch(step, _)) if step != PatchStep::Resolve => out.put_u8(0),
@@ -847,7 +896,8 @@ impl Reply {
                 3 => Self::Dirty(Some(ChunkVer(input.try_get_u32().map_err(|_| invalid())?))),
                 _ => return Err(invalid()),
             },
-            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT | RESTORE | PREPARE | CONFIRM => Self::Ack,
+            STAGE | FORWARD | PUBLISH | INSTALL | COMMIT | RESTORE | PREPARE | CONFIRM | RAISE
+            | FORGET => Self::Ack,
             PATCH | RELAY_PATCH => match input.try_get_u8().map_err(|_| invalid())? {
                 0 => Self::Ack,
                 1 => Self::Unpatched,

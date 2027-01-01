@@ -17,6 +17,7 @@ use threefs_net::{Clock, Transport};
 use threefs_proto::MessagePacket;
 use tokio::sync::RwLock;
 
+use crate::forget::Disk;
 use crate::forward::{self, Successor};
 use crate::gates::KeyGates;
 use crate::links::{Links, Onward};
@@ -164,6 +165,11 @@ pub(crate) struct Epoch {
     pub caught_up: AtomicBool,
     /// This replica's successor confirmed that it received everything.
     pub fed: AtomicBool,
+    /// Set by a head while its members may have different floors. Locked while
+    /// raising them.
+    pub uneven: tokio::sync::Mutex<bool>,
+    /// The head's own disk.
+    pub disk: Disk,
 }
 
 impl Epoch {
@@ -201,7 +207,13 @@ impl Epoch {
             chain,
             route.version,
             last_serving && next.is_none(),
-        );
+        )
+        .with_graves(Arc::clone(&target.graves), syncing == Some(node));
+        let disk = Disk {
+            engine: Arc::clone(&target.engine),
+            health: Arc::clone(&target.health),
+            graves: Arc::clone(&target.graves),
+        };
         let role = if syncing == Some(node) {
             PublicTargetState::Syncing
         } else {
@@ -235,6 +247,8 @@ impl Epoch {
             inherited: Mutex::default(),
             caught_up: AtomicBool::new(caught_up),
             fed: AtomicBool::new(false),
+            uneven: tokio::sync::Mutex::new(false),
+            disk,
         })
     }
 
@@ -288,6 +302,19 @@ impl Epoch {
         if let Some(members) = self.core.gate.read().await.as_ref() {
             members[&self.core.node].settle();
         }
+    }
+
+    /// All serving replicas have the floor of this one, so it may show it.
+    pub async fn show_floor(&self) {
+        if let Some(members) = self.core.gate.read().await.as_ref() {
+            members[&self.core.node].shown().open();
+        }
+    }
+
+    pub async fn shows_floor(&self) -> bool {
+        let gate = self.core.gate.read().await;
+        gate.as_ref()
+            .is_some_and(|members| members[&self.core.node].shown().is_open())
     }
 
     /// Whether this replica takes client writes. Check it before anything

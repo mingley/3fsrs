@@ -10,6 +10,7 @@ mod client;
 mod dispatch;
 mod epoch;
 mod faults;
+mod forget;
 mod forward;
 mod gates;
 mod health;

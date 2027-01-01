@@ -112,8 +112,9 @@ pub enum Guard {
     Any,
     /// Never written, or removed.
     Absent,
-    /// The current version, including that of a tombstone. Zero means that
-    /// the key was never written.
+    /// The current version, including that of a tombstone. A key without one
+    /// has the version up to which its chain has forgotten tombstones, as reads
+    /// report it. That is zero if the chain never did.
     Version(ChunkVer),
 }
 
@@ -125,8 +126,9 @@ pub enum Content {
     Sealed(Bytes),
 }
 
-/// The committed state of one key. Version zero means never written. A
-/// tombstone is absent at a nonzero version.
+/// The committed state of one key. A removed key is absent at a version that
+/// never falls, even once its tombstone is forgotten. Other absent keys then
+/// have a version above zero as well.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Versioned {
     pub version: ChunkVer,
@@ -367,6 +369,22 @@ pub(crate) fn locate(start: &[u8], total: usize) -> Option<(usize, usize)> {
 /// Reads only the state byte. The caller validates the image before use.
 pub(crate) fn is_sealed(image: &Image) -> bool {
     image.bytes.get(MAGIC.len()) == Some(&SEALED)
+}
+
+/// A key that was removed at some earlier version, by nobody in particular.
+pub(crate) fn tombstone(version: ChunkVer) -> Image {
+    let mut bytes = [0; HEADER_LEN];
+    bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+    Image {
+        version,
+        bytes: Bytes::copy_from_slice(&bytes),
+    }
+}
+
+/// Whether an image of this length can be a tombstone.
+pub(crate) fn may_be_tombstone(len: u32) -> bool {
+    let rows = (len as usize).checked_sub(HEADER_LEN);
+    rows.is_some_and(|len| len.is_multiple_of(ROW_LEN) && len <= MAX_RECEIPTS * ROW_LEN)
 }
 
 /// Whether the image is no value at all. Reads only the state byte.

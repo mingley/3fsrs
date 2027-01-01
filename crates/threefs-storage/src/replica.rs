@@ -19,6 +19,7 @@ use threefs_proto::{MessagePacket, RawPayload};
 
 use crate::cache::{Cached, HotChunkCache, INLINE_BYTES, Part, Retained, fetch, intact, load};
 use crate::faults;
+use crate::forget::{Graves, Level, Limit, Shown};
 use crate::list::{self, LIST_BYTES, LIST_LOAD_BYTES, MAX_LIST_ROWS};
 use crate::value;
 use crate::wire::{
@@ -121,7 +122,8 @@ fn not_prepared() -> ThreeFsError {
 
 enum ReadState<T = Image> {
     Dirty(Option<ChunkVer>),
-    Visible(Option<T>),
+    /// With the floor at the same instant, for a key that is absent.
+    Visible(Option<T>, Level),
 }
 
 /// An internal storage endpoint. The tail publishes a write in one durable
@@ -144,6 +146,10 @@ pub struct Replica {
     locks: KeyLocks,
     cache: HotChunkCache,
     early: Early,
+    /// Decides about keys that are absent.
+    shown: Shown,
+    /// Takes complete images whatever it holds. Never read by clients.
+    catching_up: bool,
 }
 
 /// Where the image of a clean key will come from.
@@ -237,14 +243,6 @@ fn identical(chunk: &Chunk, image: &Image) -> Result<()> {
     Ok(())
 }
 
-fn read_response(packet: &MessagePacket, state: ReadState<RawPayload>) -> Result<MessagePacket> {
-    match state {
-        ReadState::Visible(Some(body)) => Ok(packet.response(body)),
-        ReadState::Visible(None) => Reply::Visible(None).packet(packet),
-        ReadState::Dirty(floor) => Reply::Dirty(floor).packet(packet),
-    }
-}
-
 /// What a write at this offset could replace completely.
 fn covering(offset: u32, len: u32) -> Option<u32> {
     (offset == 0 && len > 0).then_some(len)
@@ -293,7 +291,48 @@ impl Replica {
             locks: KeyLocks::default(),
             cache: HotChunkCache::default(),
             early: Early::default(),
+            shown: Shown::default(),
+            catching_up: false,
         }
+    }
+
+    /// Use the floor and the queue of this member. It then answers for absent
+    /// keys only once [`Shown::open`] was called.
+    pub(crate) fn with_graves(mut self, graves: Arc<Graves>, catching_up: bool) -> Self {
+        self.shown = Shown::new(graves);
+        self.catching_up = catching_up;
+        self
+    }
+
+    pub(crate) fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    fn read_response(
+        &self,
+        packet: &MessagePacket,
+        state: ReadState<RawPayload>,
+    ) -> Result<MessagePacket> {
+        let (version, level) = match &state {
+            ReadState::Visible(Some(body), level) => {
+                let Reply::Visible(Some(image)) = Reply::decode(&packet.response(body.clone()))?
+                else {
+                    return Err(mismatch("unexpected read reply"));
+                };
+                if !value::is_tombstone(&image) {
+                    return Ok(packet.response(body.clone()));
+                }
+                (image.version, level)
+            }
+            ReadState::Visible(None, level) => (ChunkVer(0), level),
+            ReadState::Dirty(floor) => return Reply::Dirty(*floor).packet(packet),
+        };
+        let reply = match level.absent(version) {
+            Some(ChunkVer(0)) => Reply::Visible(None),
+            Some(version) => Reply::Visible(Some(value::tombstone(version))),
+            None => Reply::Dirty(Some(version).filter(|v| v.get() > 0)),
+        };
+        reply.packet(packet)
     }
 
     /// For the last serving replica of a chain with a replica catching up
@@ -355,7 +394,7 @@ impl Replica {
                         self.cache.reply(chunk, self.cache.hit(chunk)).map(Some)
                     })
                 })?;
-                return read_response(&packet, state.expect("read from disk"));
+                return self.read_response(&packet, state.expect("read from disk"));
             }
             Request::ReadBatch(ranges) => {
                 let body = self.read_batch(&ranges, |id, range| {
@@ -428,6 +467,18 @@ impl Replica {
                 .locks
                 .run(&id, false, || self.confirm(&id, attempt, version))?,
             Request::Commit(version) => self.locks.run(&id, false, || self.commit(&id, version))?,
+            Request::Raise(floor) if self.catching_up => {
+                self.shown.graves().set(floor)?;
+                Reply::Ack
+            }
+            Request::Raise(floor) => {
+                self.shown.raise(&self.engine, floor, self.tail)?;
+                Reply::Ack
+            }
+            Request::Forget { floor, chunks } => {
+                self.shown.forget(&self.engine, floor, &chunks)?;
+                Reply::Ack
+            }
             Request::Restore(image) => self.locks.run(&id, false, || {
                 value::check(&image)?;
                 self.engine
@@ -469,7 +520,7 @@ impl Replica {
                 return state
                     .transpose()?
                     .flatten()
-                    .map(|state| read_response(packet, state))
+                    .map(|state| self.read_response(packet, state))
                     .transpose();
             }
             Request::ReadBatch(ranges) => {
@@ -502,7 +553,7 @@ impl Replica {
                         Ok(prefix.and_then(|prefix| suitable(chunk, prefix, offset, len)))
                     })
                 });
-                if let Some(ReadState::Visible(Some(outline))) = outline.transpose()?.flatten() {
+                if let Some(ReadState::Visible(Some(outline), _)) = outline.transpose()?.flatten() {
                     return Reply::Outline(outline).packet(packet).map(Some);
                 }
                 covering(offset, len)
@@ -527,10 +578,12 @@ impl Replica {
                     }))
                 })?;
                 Ok(match state {
-                    Some(ReadState::Visible(reply)) => Some(reply.unwrap_or(Reply::View(View {
-                        committed: None,
-                        pending: None,
-                    }))),
+                    Some(ReadState::Visible(reply, _)) => {
+                        Some(reply.unwrap_or(Reply::View(View {
+                            committed: None,
+                            pending: None,
+                        })))
+                    }
                     // A pending image has to be read back from its extent.
                     _ => None,
                 })
@@ -563,12 +616,13 @@ impl Replica {
         }
         match request {
             Request::Read => {
-                let ReadState::Visible(Some(Source::Disk(chunk))) = self.locate(&id)? else {
+                let ReadState::Visible(Some(Source::Disk(chunk)), level) = self.locate(&id)? else {
                     return None;
                 };
                 let cached = Cached::encoded(&self.load(&chunk).await?).ok()?;
                 self.retain(&chunk, cached.clone());
-                Some(packet.response(cached.into_reply()?))
+                let state = ReadState::Visible(Some(cached.into_reply()?), level);
+                self.read_response(packet, state).ok()
             }
             Request::ReadBatch(ranges) => {
                 let mut spans = BTreeMap::new();
@@ -583,18 +637,18 @@ impl Replica {
                 for (id, span) in spans {
                     let span = span.start as usize..span.end as usize;
                     let state = match self.locate(id)? {
-                        ReadState::Visible(Some(Source::Disk(chunk))) => {
+                        ReadState::Visible(Some(Source::Disk(chunk)), level) => {
                             let table = self.cache.table(&chunk);
                             // At most, since a table may decline the span.
                             bytes += chunk.meta().len as usize;
-                            missing.push((id, chunk, table, span));
+                            missing.push((id, chunk, table, span, level));
                             continue;
                         }
-                        ReadState::Visible(Some(Source::Memory(image))) => {
+                        ReadState::Visible(Some(Source::Memory(image)), level) => {
                             bytes += image.bytes.len();
-                            ReadState::Visible(Some(Body::Whole(image)))
+                            ReadState::Visible(Some(Body::Whole(image)), level)
                         }
-                        ReadState::Visible(None) => ReadState::Visible(None),
+                        ReadState::Visible(None, level) => ReadState::Visible(None, level),
                         ReadState::Dirty(floor) => ReadState::Dirty(floor),
                     };
                     states.insert(id, state);
@@ -602,7 +656,7 @@ impl Replica {
                 if missing.is_empty() || bytes > BATCH_LOAD_BYTES {
                     return None;
                 }
-                let bodies = missing.iter().map(async |(_, chunk, table, span)| {
+                let bodies = missing.iter().map(async |(_, chunk, table, span, _)| {
                     if let Some(table) = table
                         && let Some(part) = table.read_direct(chunk, span).await
                     {
@@ -611,11 +665,11 @@ impl Replica {
                     self.load(chunk).await.map(Body::Whole)
                 });
                 let bodies = all(bodies).await?;
-                for ((id, chunk, ..), body) in missing.into_iter().zip(bodies) {
+                for ((id, chunk, .., level), body) in missing.into_iter().zip(bodies) {
                     if let Body::Whole(image) = &body {
                         self.retain(&chunk, Cached::plain(image.clone()));
                     }
-                    states.insert(id, ReadState::Visible(Some(body)));
+                    states.insert(id, ReadState::Visible(Some(body), level));
                 }
                 // Each key is fetched once, for its whole group of ranges.
                 let states = RefCell::new(states);
@@ -736,10 +790,12 @@ impl Replica {
         if !settle && self.engine.pending(id).is_some() {
             return Ok(Some(ReadState::Dirty(committed.map(|c| c.meta().version))));
         }
+        // The lock keeps the key as it is, so this level fits its state.
+        let level = self.shown.level();
         let Some(chunk) = committed else {
-            return Ok(Some(ReadState::Visible(None)));
+            return Ok(Some(ReadState::Visible(None, level)));
         };
-        Ok(load(&chunk)?.map(|value| ReadState::Visible(Some(value))))
+        Ok(load(&chunk)?.map(|value| ReadState::Visible(Some(value), level)))
     }
 
     /// `None` as soon as `fetch` declines a key.
@@ -777,7 +833,7 @@ impl Replica {
             };
             // The bytes at hand may start within the value.
             let (version, content, first, total) = match &state {
-                ReadState::Visible(Some(Body::Whole(image))) => {
+                ReadState::Visible(Some(Body::Whole(image)), _) => {
                     let Versioned { version, content } = value::open(image)?;
                     let total = match &content {
                         Content::Data(bytes) => bytes.len(),
@@ -785,14 +841,25 @@ impl Replica {
                     };
                     (Some(version), content, 0, total)
                 }
-                ReadState::Visible(Some(Body::Part(part))) => {
+                ReadState::Visible(Some(Body::Part(part)), _) => {
                     let content = Content::Data(part.bytes.clone());
                     (Some(part.version), content, part.start, part.len)
                 }
                 _ => (None, Content::Absent, 0, 0),
             };
+            let (mut version, mut dirty) = (version, None);
+            if let ReadState::Dirty(floor) = state {
+                dirty = Some(floor);
+            } else if let ReadState::Visible(_, level) = &state
+                && content == Content::Absent
+            {
+                match level.absent(version.unwrap_or(ChunkVer(0))) {
+                    Some(shown) => version = Some(shown).filter(|v| v.get() > 0),
+                    None => dirty = Some(version),
+                }
+            }
             for &i in group {
-                let part = if let ReadState::Dirty(floor) = state {
+                let part = if let Some(floor) = dirty {
                     ReadPart::Dirty(floor)
                 } else if let (Content::Sealed(descriptor), Some(version)) = (&content, version) {
                     ReadPart::Sealed {
@@ -884,13 +951,17 @@ impl Replica {
                 })
             })?;
             match state {
-                Some(ReadState::Visible(Some((version, state, unverified)))) => {
+                Some(ReadState::Visible(Some((version, state, unverified)), level)) => {
                     let counts = query.selects(&state);
                     selected += usize::from(counts);
                     if audit || counts {
                         let row = ListEntry {
                             id: id.clone(),
-                            version,
+                            version: match state {
+                                // Whoever gave the row a floor may know more.
+                                EntryState::Removed => level.absent(version).unwrap_or(version),
+                                _ => version,
+                            },
                             state,
                             unverified,
                         };
@@ -898,7 +969,7 @@ impl Replica {
                         page.entries.push(row);
                     }
                 }
-                Some(ReadState::Visible(None)) => {}
+                Some(ReadState::Visible(None, _)) => {}
                 // Staged since the scan.
                 _ => return self.unsettled(&scan, limit),
             }
@@ -910,11 +981,14 @@ impl Replica {
         Ok(Reply::Listing(page))
     }
 
-    // Versions committed here never exceed the tail's, so they need no lock.
+    // Versions committed here never exceed the tail's, so they need no lock. The
+    // tail may have forgotten removals up to the floor.
     fn unsettled(&self, scan: &SyncPage, limit: usize) -> Result<Reply> {
         let mut floors = Vec::new();
         for entry in scan.entries.iter().take(limit) {
-            if let Some(chunk) = self.committed(&entry.meta.id)? {
+            if let Some(chunk) = self.committed(&entry.meta.id)?
+                && chunk.meta().version > self.shown.graves().floor()
+            {
                 floors.push((entry.meta.id.clone(), chunk.meta().version));
             }
         }
@@ -1094,10 +1168,18 @@ impl Replica {
 
     fn write(&self, id: &ChunkId, image: Image, install: bool) -> Result<Reply> {
         value::check(&image)?;
+        self.shown.graves().bury(id, &image);
+        self.shown
+            .graves()
+            .accepting(|limit| self.accept(id, image, install, limit))
+    }
+
+    fn accept(&self, id: &ChunkId, image: Image, install: bool, limit: Limit) -> Result<Reply> {
         let staged = self.engine.pending(id);
         if let Some(staged) = &staged
             && !install
-            && staged.meta().version.get().checked_add(1) == Some(image.version.get())
+            && image.version > staged.meta().version
+            && Shown::follows(Some(staged), image.version, limit)?
         {
             // The head writes the next version only once this one is decided.
             // It got our commit, but a crash here undid it after we compared
@@ -1123,11 +1205,11 @@ impl Replica {
         let current = self.committed(id)?;
         let previous = current.as_ref().map_or(0, |c| c.meta().version.get());
         let incoming = image.version.get();
-        if let Some(existing) = current
+        if let Some(existing) = &current
             && incoming == previous
         {
-            identical(&existing, &image)?;
-            if install && intact(load(&existing))?.is_none() {
+            identical(existing, &image)?;
+            if install && intact(load(existing))?.is_none() {
                 // The sender has seen that this copy is damaged.
                 self.engine.commit_from(id, image.version, &image.bytes)?;
             }
@@ -1135,7 +1217,9 @@ impl Replica {
         }
         // Repair may skip a prefix of committed versions. Ordinary updates
         // must form an unbroken sequence beginning at one, without wrapping.
-        if incoming <= previous || (!install && incoming - previous != 1) {
+        // A new value may skip those that the chain has forgotten.
+        let follows = install || Shown::follows(current.as_deref(), image.version, limit)?;
+        if incoming <= previous || !follows {
             return Err(mismatch("invalid chunk version progression"));
         }
         self.early.remove(id);
@@ -1172,14 +1256,19 @@ impl Replica {
 
     /// Whether `version` is the next one of a key without a write in progress.
     /// Anything else needs a comparison with the complete image.
-    fn follows(&self, id: &ChunkId, version: ChunkVer) -> Result<bool> {
-        let previous = self.committed(id)?.map_or(0, |c| c.meta().version.get());
-        Ok(self.engine.pending(id).is_none() && previous.checked_add(1) == Some(version.get()))
+    fn follows(&self, id: &ChunkId, version: ChunkVer, limit: Limit) -> Result<bool> {
+        let current = self.committed(id)?;
+        Ok(
+            self.engine.pending(id).is_none()
+                && Shown::follows(current.as_deref(), version, limit)?,
+        )
     }
 
     fn prepare(&self, id: ChunkId, attempt: u64, image: &Image) -> Result<Reply> {
         value::check(image)?;
-        if !self.follows(&id, image.version)? {
+        self.shown.graves().bury(&id, image);
+        let accept = |limit| self.follows(&id, image.version, limit);
+        if !self.shown.graves().accepting(accept)? {
             return Err(not_prepared());
         }
         let data = faults::write(&self.engine, false)
@@ -1202,14 +1291,16 @@ impl Replica {
         let Some(Arrival { data, retained, .. }) = arrival else {
             return Err(not_prepared());
         };
-        if !self.follows(id, version)? {
-            return Err(not_prepared());
-        }
-        let chunk = if self.tail {
-            self.engine.put_prepared(data)?
-        } else {
-            self.engine.stage_prepared(data)?
-        };
+        let chunk = self.shown.graves().accepting(|limit| {
+            if !self.follows(id, version, limit)? {
+                return Err(not_prepared());
+            }
+            if self.tail {
+                self.engine.put_prepared(data)
+            } else {
+                self.engine.stage_prepared(data)
+            }
+        })?;
         self.cache.remember(&chunk, retained);
         Ok(Reply::Ack)
     }

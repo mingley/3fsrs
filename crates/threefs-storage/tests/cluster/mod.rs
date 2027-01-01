@@ -341,6 +341,7 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
         peer_timeout: Duration::from_millis(PEER_TIMEOUT.load(Ordering::SeqCst)),
         disk_timeout: Duration::from_millis(DISK_TIMEOUT.load(Ordering::SeqCst)),
         scrub: 0,
+        forget_after: Duration::ZERO,
         background,
         security: Default::default(),
     }
@@ -349,6 +350,10 @@ pub fn config(root: &Path, node: u32, background: bool) -> StorageConfig {
 impl Cluster {
     /// Nodes 1 to `n` with one target each, in one chain in that order.
     pub async fn new(name: &str, n: u32) -> Result<Self> {
+        Self::with_layout(name, n, LAYOUT).await
+    }
+
+    pub async fn with_layout(name: &str, n: u32, layout: EngineConfig) -> Result<Self> {
         let clock = ManualClock::default();
         let mut cluster = Self {
             root: scratch(name),
@@ -357,7 +362,7 @@ impl Cluster {
             servers: BTreeMap::new(),
         };
         for node in 1..=n {
-            format_target(&cluster.path(node), CLUSTER, TargetId(node.into()), LAYOUT)?;
+            format_target(&cluster.path(node), CLUSTER, TargetId(node.into()), layout)?;
             cluster.start(node).await?;
         }
         cluster.manager.apply(Command::SetChain {

@@ -28,7 +28,8 @@
 //! parallel its predecessor walks its own index and copies what is missing.
 //! Writes staged under an earlier version are the exception. They may have
 //! been visible at a tail that is gone, so the copy starts after the head has
-//! finished all of them.
+//! finished all of them. Removals may have been forgotten in the meantime, see
+//! `forget.rs`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -43,6 +44,14 @@ use crate::cache::load;
 use crate::epoch::{Epoch, unavailable};
 use crate::replica::{commit_image, same_bytes};
 use crate::wire::{Image, MAX_PAGE, Reply, Request, Stamp, Summary};
+
+/// What the serving members have in common.
+struct Peers {
+    /// The least of the largest chunks that they can hold.
+    limit: u32,
+    /// The lowest and the highest one.
+    floors: (ChunkVer, ChunkVer),
+}
 
 type Loaded = (Option<([u8; 32], Image)>, Option<ChunkVer>);
 
@@ -77,7 +86,7 @@ impl Epoch {
     pub async fn advance(&self) -> Result<()> {
         self.check()?;
         if !self.joined() {
-            let limit = self.await_peers().await?;
+            let Peers { limit, floors } = self.await_peers().await?;
             if self.core.role == PublicTargetState::Syncing {
                 // Every chunk of the chain fits into `limit`, because every
                 // serving member holds it.
@@ -92,6 +101,13 @@ impl Epoch {
             } else {
                 self.coordinator.set_limit(limit as usize);
                 self.resolve_staged().await?;
+                let (least, most) = floors;
+                self.coordinator.floors.start_above(most);
+                if least == most {
+                    self.show_floor().await;
+                } else {
+                    *self.uneven.lock().await = self.is_head();
+                }
             }
             self.set_joined();
         }
@@ -109,33 +125,85 @@ impl Epoch {
                 }
                 return Err(error);
             }
+            self.level_floors().await?;
             self.set_leading();
         }
         if self.core.copies.is_some() && !self.fed.load(Ordering::SeqCst) {
             self.await_inherited().await?;
             self.settle().await;
+            if !self.shows_floor().await {
+                return Err(unavailable("waiting for the head to level the floors"));
+            }
             self.feed_successor().await?;
             self.fed.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
 
-    /// No serving member may still answer under an earlier version. Returns
-    /// the least of the largest chunks that the serving members can hold.
-    async fn await_peers(&self) -> Result<u32> {
-        let mut limit = match self.core.role {
-            PublicTargetState::Serving => self.core.target.engine.config().max_chunk,
-            _ => u32::MAX,
+    /// After an interruption, some members may have a higher floor than others.
+    async fn level_floors(&self) -> Result<()> {
+        let mut uneven = self.uneven.lock().await;
+        if *uneven {
+            let floor = self.coordinator.floors.current();
+            self.coordinator.level(&self.disk, floor, &[]).await?;
+            *uneven = false;
+        }
+        Ok(())
+    }
+
+    /// Forget tombstones after this many microseconds, or never, if this
+    /// replica leads the chain. Returns whether there may be more to do right
+    /// away.
+    pub async fn forget_old(&self, now: u64, age: Option<u64>) -> Result<bool> {
+        self.check()?;
+        let Some(age) = age else {
+            if self.leading() {
+                self.level_floors().await?;
+            }
+            return Ok(false);
         };
+        if !self.leading() {
+            self.disk.follow(now, age).await?;
+            return Ok(false);
+        }
+        self.level_floors().await?;
+        if self.core.route.syncing().is_some() {
+            // It accepts old values, so a delayed one could follow a removal
+            // that nobody remembers.
+            self.disk.follow(now, age).await?;
+            return Ok(false);
+        }
+        let mut uneven = self.uneven.lock().await;
+        *uneven = true;
+        let more = self.coordinator.forget_old(&self.disk, now, age).await?;
+        *uneven = false;
+        Ok(more)
+    }
+
+    /// No serving member may still answer under an earlier version.
+    async fn await_peers(&self) -> Result<Peers> {
+        let mut limit = u32::MAX;
+        let mut floors = Vec::new();
+        if self.core.role == PublicTargetState::Serving {
+            limit = self.core.target.engine.config().max_chunk;
+            floors.push(self.core.target.graves.floor());
+        }
         for peer in self
             .core
             .route
             .serving()
             .filter(|m| m.node != self.core.node)
         {
-            limit = limit.min(self.query(peer.node).await?.max_chunk);
+            let adopted = self.query(peer.node).await?;
+            limit = limit.min(adopted.max_chunk);
+            floors.push(adopted.floor);
         }
-        Ok(limit)
+        let least = floors.iter().min().copied().unwrap_or_default();
+        let most = floors.iter().max().copied().unwrap_or_default();
+        Ok(Peers {
+            limit,
+            floors: (least, most),
+        })
     }
 
     pub async fn query(&self, node: NodeId) -> Result<EpochAdopted> {
@@ -276,8 +344,7 @@ impl Epoch {
     }
 
     /// Copy everything the successor lacks while writes continue, then tell
-    /// it. Both sides are sorted by key and neither ever forgets a key, since
-    /// removals leave a tombstone.
+    /// it. Both sides are sorted by key. Nobody forgets a removal meanwhile.
     async fn feed_successor(&self) -> Result<()> {
         let to = self.core.route.syncing().expect("syncing successor").node;
         let mut theirs = Remote::default();
@@ -290,7 +357,7 @@ impl Epoch {
             for entry in page.entries {
                 let id = entry.meta.id;
                 while let Some(row) = theirs.next_before(self, to, Some(&id)).await? {
-                    self.expect_known(row).await?;
+                    self.settle_unknown(to, row).await?;
                 }
                 let row = theirs.take(&id);
                 self.copy(to, &id, row).await?;
@@ -301,8 +368,12 @@ impl Epoch {
             }
         }
         while let Some(row) = theirs.next_before(self, to, None).await? {
-            self.expect_known(row).await?;
+            self.settle_unknown(to, row).await?;
         }
+        // The successor may have a higher one that nobody else has. Keys that it
+        // is about to receive can be below that.
+        let floor = self.core.target.graves.floor();
+        self.order(to, Request::Raise(floor)).await?;
         self.core
             .links
             .ask(to, &FinishSync { at: self.at() })
@@ -310,14 +381,40 @@ impl Epoch {
         Ok(())
     }
 
-    /// A key that was not in our page. It must have been written since.
-    async fn expect_known(&self, row: Summary) -> Result<()> {
-        on_disk(self, move |engine| match engine.get(&row.id) {
-            Ok(_) => Ok(()),
-            Err(_) if engine.pending(&row.id).is_some() => Ok(()),
-            Err(_) => Err(diverged(&row.id, "unknown data at the successor")),
+    /// A key that was not in our page. Either it was written since, or this
+    /// chain has removed and forgotten it while the successor was away.
+    async fn settle_unknown(&self, to: NodeId, row: Summary) -> Result<()> {
+        let gates = self.core.copies.as_ref().expect("feeding replica");
+        let (id, version) = (row.id, row.version);
+        let _key = gates.lock(&id).await;
+        self.check()?;
+        let floor = self.core.target.graves.floor();
+        let key = id.clone();
+        let (known, begun) = on_disk(self, move |engine| {
+            Ok((engine.get(&key).is_ok(), engine.pending(&key).is_some()))
         })
-        .await
+        .await?;
+        if known {
+            return Ok(());
+        }
+        if version > floor {
+            // The successor may be ahead by the write in progress.
+            return match begun {
+                true => Ok(()),
+                false => Err(diverged(&id, "unknown data at the successor")),
+            };
+        }
+        // It has no effect if a write in progress has arrived there.
+        let chunks = vec![(id.clone(), version)];
+        self.order(to, Request::Forget { floor, chunks }).await
+    }
+
+    /// Send a request without a key of its own to the successor.
+    async fn order(&self, to: NodeId, request: Request) -> Result<()> {
+        match self.ask(to, &ChunkId::new(b"_"), request).await? {
+            Reply::Ack => Ok(()),
+            _ => Err(unavailable("invalid acknowledgement of the successor")),
+        }
     }
 
     async fn copy(&self, to: NodeId, id: &ChunkId, row: Option<Summary>) -> Result<()> {
@@ -370,9 +467,7 @@ impl Epoch {
     }
 
     async fn send_copy(&self, to: NodeId, id: &ChunkId, image: Image) -> Result<()> {
-        let install = Request::Install(image).packet(self.core.chain, self.version(), id, 1)?;
-        let reply = self.core.links.send(to, install).await?;
-        match Reply::decode(&reply)? {
+        match self.ask(to, id, Request::Install(image)).await? {
             Reply::Ack => Ok(()),
             _ => Err(unavailable("invalid copy acknowledgement")),
         }

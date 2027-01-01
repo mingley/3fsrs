@@ -10,6 +10,7 @@ use threefs_net::Transport;
 use threefs_proto::{MessagePacket, RawPayload};
 use tokio::sync::RwLock;
 
+use crate::forget::{self, Floors};
 use crate::gates::KeyGates;
 use crate::room::Budget;
 use crate::value::{self, Content, Guard, Mutation, Outcome, RequestId, Versioned};
@@ -43,6 +44,7 @@ pub struct Chain<T> {
     next: AtomicU64,
     /// The largest image that every member can store.
     limit: AtomicUsize,
+    pub(crate) floors: Floors,
     /// Whether they have slots left.
     pub(crate) room: Budget,
 }
@@ -98,6 +100,7 @@ impl<T: Transport> Chain<T> {
             maintenance: RwLock::new(()),
             next: AtomicU64::new(1),
             limit: AtomicUsize::new(MAX_IMAGE),
+            floors: Floors::default(),
             room: Budget::default(),
         })
     }
@@ -123,6 +126,21 @@ impl<T: Transport> Chain<T> {
     /// Refuse larger images before any member stages them.
     pub(crate) fn set_limit(&self, bytes: usize) {
         self.limit.store(bytes.min(MAX_IMAGE), Ordering::SeqCst);
+    }
+
+    pub(crate) fn peers(&self) -> &[NodeId] {
+        &self.peers
+    }
+
+    /// Excludes maintenance.
+    pub(crate) async fn serving(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.maintenance.read().await
+    }
+
+    /// Send a request that concerns no key in particular.
+    pub(crate) async fn tell(&self, peer: NodeId, request: Request) -> Result<()> {
+        let packet = request.packet(self.chain, self.epoch, &ChunkId::new(b"_"), 0)?;
+        self.ack(peer, packet).await
     }
 
     fn tail(&self) -> NodeId {
@@ -220,8 +238,9 @@ impl<T: Transport> Chain<T> {
         if self.peers[0] == self.tail() && !self.tail_stages {
             return Err(conflict("tail cannot contain pending writes"));
         }
-        if previous.map_or(0, ChunkVer::get).checked_add(1) != Some(image.version.get()) {
-            return Err(conflict("nonconsecutive pending image"));
+        // The members know whether it may skip versions.
+        if previous >= Some(image.version) {
+            return Err(conflict("pending image is not the newest"));
         }
         value::check(&image)?;
         let body = image.body(self.chain, self.epoch, id)?;
@@ -322,6 +341,9 @@ impl<T: Transport> Chain<T> {
     ) -> Result<ChunkVer> {
         let _serving = self.maintenance.read().await;
         let _key = self.serial.lock(id).await;
+        // Until it is clear that this does not create a value.
+        let (creating, floor) = self.floors.enter();
+        let mut creating = Some(creating);
         let mut first = None;
         if let Mutation::Write { offset, data } = &op
             && self.patches
@@ -334,6 +356,7 @@ impl<T: Transport> Chain<T> {
             };
             match self.head_state(id, ask).await? {
                 Reply::Outline(old) => {
+                    creating = None;
                     let patched = self.patch(id, &old, request, guard, &op, flags);
                     if let Some(version) = patched.await? {
                         return Ok(version);
@@ -358,12 +381,17 @@ impl<T: Transport> Chain<T> {
         };
         let outcome = match state {
             Reply::Covered(old) => {
+                creating = None;
                 replaced = value::stored_len(&old);
                 value::draft_covered(&old, prefix, request, guard, &op, flags)?
             }
             Reply::View(head) => {
                 let previous = self.finish_pending(id, head).await?;
                 replaced = previous.as_ref().map_or(0, |image| image.bytes.len());
+                let previous = forget::lift(previous, floor);
+                if previous.as_ref().is_some_and(|p| !value::is_tombstone(p)) {
+                    creating = None;
+                }
                 value::draft(previous.as_ref(), prefix, request, guard, &op, flags)?
             }
             Reply::Damaged {
@@ -394,6 +422,7 @@ impl<T: Transport> Chain<T> {
                     .await
                     .map_err(undecided)?;
                 permit.complete();
+                drop(creating);
                 Ok(next.version)
             }
         }

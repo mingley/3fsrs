@@ -16,11 +16,13 @@ use std::time::Duration;
 
 use threefs_chunk::{ChunkEngine, EngineConfig};
 use threefs_core::{
-    ChainId, ChainVersion, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError, crc32c,
+    ChainId, ChainVersion, ChunkVer, PublicTargetState, Result, StatusCode, TargetId, ThreeFsError,
+    crc32c,
 };
 use threefs_proto::services::{ChainSpace, Room};
 
 use crate::access::AccessLog;
+use crate::forget::Graves;
 use crate::health::Health;
 use crate::ledger::Ledger;
 use crate::membership::Claim;
@@ -30,8 +32,10 @@ use crate::space::space;
 use crate::wire::MAX_IMAGE;
 
 const FILE: &str = "target.identity";
-const MAGIC: &[u8; 8] = b"3FSTGT\0\x04";
-const SIZE: usize = 64;
+const MAGIC: &[u8; 8] = b"3FSTGT\0\x05";
+const SIZE: usize = 68;
+/// The same record without a floor, which was always zero then. Still accepted.
+const WITHOUT_FLOOR: &[u8; 8] = b"3FSTGT\0\x04";
 /// Magic and size of the records of earlier versions, which had no layout or one
 /// with slots of a single size.
 const OUTDATED: [(&[u8; 8], u64); 3] = [
@@ -71,6 +75,8 @@ struct Record {
     version: ChainVersion,
     contents: Contents,
     layout: EngineConfig,
+    /// See `forget.rs`.
+    floor: ChunkVer,
 }
 
 fn refuse(reason: impl Into<String>) -> ThreeFsError {
@@ -83,7 +89,7 @@ fn corrupt() -> ThreeFsError {
 
 impl Record {
     // Network byte order: magic 8, cluster 8, disk 16, target 8, chain 4,
-    // version 4, contents 1, zero 3, largest chunk 4, regions 4, CRC32C 4.
+    // version 4, contents 1, zero 3, largest chunk 4, regions 4, floor 4, CRC32C 4.
     fn encode(&self) -> [u8; SIZE] {
         let mut out = [0; SIZE];
         out[..8].copy_from_slice(MAGIC);
@@ -95,8 +101,9 @@ impl Record {
         out[48] = self.contents as u8;
         out[52..56].copy_from_slice(&self.layout.max_chunk.to_be_bytes());
         out[56..60].copy_from_slice(&self.layout.regions.to_be_bytes());
-        let crc = crc32c(&out[..60]);
-        out[60..].copy_from_slice(&crc.to_be_bytes());
+        out[60..64].copy_from_slice(&self.floor.get().to_be_bytes());
+        let crc = crc32c(&out[..64]);
+        out[64..].copy_from_slice(&crc.to_be_bytes());
         out
     }
 
@@ -120,6 +127,7 @@ impl Record {
                 max_chunk: word(52),
                 regions: word(56),
             },
+            floor: ChunkVer(word(60)),
         };
         // Also checks the magic, the reserved bytes and the checksum.
         if record.encode() != *bytes
@@ -153,6 +161,15 @@ fn load(path: &Path, id: TargetId) -> Result<Record> {
             StatusCode::InvalidArgument,
             format!("{id} was formatted by an earlier version. Format an empty directory instead"),
         ));
+    }
+    if let Some((data, crc)) = bytes.split_at_checked(SIZE - 8)
+        && data.starts_with(WITHOUT_FLOOR)
+        && crc == crc32c(data).to_be_bytes()
+    {
+        let mut data = [data, &[0; 4]].concat();
+        data[..8].copy_from_slice(MAGIC);
+        data.extend(crc32c(&data).to_be_bytes());
+        bytes = data;
     }
     Record::decode(bytes[..].try_into().map_err(|_| corrupt())?)
 }
@@ -191,6 +208,7 @@ pub fn format_target(
         version: ChainVersion(0),
         contents: Contents::Blank,
         layout,
+        floor: ChunkVer(0),
     };
     publish(&dir.join(FILE), &record.encode())
 }
@@ -202,17 +220,36 @@ pub(crate) struct Target {
     pub ledger: Arc<Ledger>,
     /// Kept across chain versions, because a target never changes its chain.
     pub accesses: AccessLog,
+    pub graves: Arc<Graves>,
     dir: PathBuf,
-    path: PathBuf,
     /// The file system of the data. Other targets may share it.
     pub device: u64,
     /// Log length when someone last looked for commits to write, and whether
     /// that is happening now.
     idle: Mutex<(u64, bool)>,
+    identity: Arc<Identity>,
+}
+
+struct Identity {
+    path: PathBuf,
     /// Held while the disk is written, which may take forever.
     changing: Mutex<()>,
     /// What the disk holds. Never locked during disk access.
     record: Mutex<Record>,
+}
+
+impl Identity {
+    /// Replace the record by what `next` makes of it.
+    fn change(&self, next: impl FnOnce(Record) -> Result<Record>) -> Result<Record> {
+        let _one = self.changing.lock().unwrap();
+        let record = *self.record.lock().unwrap();
+        let next = next(record)?;
+        if record != next {
+            publish(&self.path, &next.encode())?;
+            *self.record.lock().unwrap() = next;
+        }
+        Ok(next)
+    }
 }
 
 impl Target {
@@ -233,18 +270,27 @@ impl Target {
         if blank && engine.used_slots() != 0 {
             return Err(refuse(format!("{id} holds chunks of an unknown chain")));
         }
+        let identity = Arc::new(Identity {
+            path,
+            changing: Mutex::default(),
+            record: Mutex::new(record),
+        });
+        let disk = Arc::clone(&identity);
+        let save = move |floor| {
+            disk.change(|record| Ok(Record { floor, ..record }))
+                .map(drop)
+        };
         Ok(Self {
             id,
+            graves: Arc::new(Graves::new(record.floor, Box::new(save))),
             engine: Arc::new(engine),
             health: Arc::new(Health::new(disk_timeout)),
             ledger: Arc::default(),
             accesses: AccessLog::new(),
             dir: dir.to_owned(),
-            path,
             device: dir.metadata()?.dev(),
             idle: Mutex::default(),
-            changing: Mutex::default(),
-            record: Mutex::new(record),
+            identity,
         })
     }
 
@@ -307,7 +353,7 @@ impl Target {
     }
 
     pub fn claim(&self) -> Claim {
-        let record = self.record.lock().unwrap();
+        let record = self.identity.record.lock().unwrap();
         Claim {
             target: self.id,
             disk: record.disk,
@@ -323,8 +369,18 @@ impl Target {
         version: ChainVersion,
         role: PublicTargetState,
     ) -> Result<bool> {
-        let _one = self.changing.lock().unwrap();
-        let record = *self.record.lock().unwrap();
+        let next = |record| self.adopted(record, chain, version, role);
+        let record = self.identity.change(next)?;
+        Ok(record.contents == Contents::CaughtUp)
+    }
+
+    fn adopted(
+        &self,
+        record: Record,
+        chain: ChainId,
+        version: ChainVersion,
+        role: PublicTargetState,
+    ) -> Result<Record> {
         let blank = record.contents == Contents::Blank;
         if !blank && record.chain != chain {
             return Err(refuse(format!("{} belongs to {}", self.id, record.chain)));
@@ -350,39 +406,28 @@ impl Target {
             }
             _ => Contents::Behind,
         };
-        let next = Record {
+        Ok(Record {
             chain,
             version,
             contents,
             ..record
-        };
-        self.store(record, next)?;
-        Ok(contents == Contents::CaughtUp)
+        })
     }
 
     /// Record that the predecessor copied everything under this version.
     pub fn caught_up(&self, version: ChainVersion) -> Result<()> {
-        let _one = self.changing.lock().unwrap();
-        let record = *self.record.lock().unwrap();
-        if record.version != version
-            || !matches!(record.contents, Contents::Behind | Contents::CaughtUp)
-        {
-            return Err(refuse("not catching up under this chain version"));
-        }
-        let next = Record {
-            contents: Contents::CaughtUp,
-            ..record
+        let next = |record: Record| {
+            if record.version != version
+                || !matches!(record.contents, Contents::Behind | Contents::CaughtUp)
+            {
+                return Err(refuse("not catching up under this chain version"));
+            }
+            Ok(Record {
+                contents: Contents::CaughtUp,
+                ..record
+            })
         };
-        self.store(record, next)
-    }
-
-    /// The caller holds `changing`.
-    fn store(&self, record: Record, next: Record) -> Result<()> {
-        if record != next {
-            publish(&self.path, &next.encode())?;
-            *self.record.lock().unwrap() = next;
-        }
-        Ok(())
+        self.identity.change(next).map(drop)
     }
 }
 
