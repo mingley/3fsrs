@@ -383,8 +383,9 @@ async fn bulk_calls_spread_and_survive_the_loss_of_another_connection() -> Resul
     let listener = TcpListener::bind(loopback()).await?;
     let addr = listener.local_addr()?;
     let connect = TcpTransport::connect_many(CLIENT, PEER, addr, 2);
-    let (client, mut first, mut second) =
-        tokio::try_join!(connect, accept_raw(&listener), accept_raw(&listener))?;
+    // One after the other, as two at once may take them in any order.
+    let accept = async { Ok((accept_raw(&listener).await?, accept_raw(&listener).await?)) };
+    let (client, (mut first, mut second)) = tokio::try_join!(connect, accept)?;
     let start = |size: usize| {
         let client = client.clone();
         tokio::spawn(async move { client.call(PEER, request(vec![1; size])).await })
