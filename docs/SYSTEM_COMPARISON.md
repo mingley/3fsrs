@@ -62,8 +62,10 @@ We looked for settings that help DeepSeek's side:
 What this does not show:
 
 - **Scale.** FoundationDB spreads over many machines, and any number of DeepSeek's
-  metadata servers can share it. 3fsrs has one primary, and all of its metadata has
-  to fit in memory. A large enough FoundationDB cluster will pass one primary.
+  metadata servers can share it. 3fsrs has one primary. A large enough
+  FoundationDB cluster will pass it.
+- **More metadata than memory.** At this revision ours had to fit in memory. It no
+  longer has to, but these runs say nothing about the speed of either side then.
 - **Other hardware.** One virtual machine with 4 vCPUs (Intel Xeon, 2.1 GHz), 15 GiB
   of memory and ext4 on a virtual disk, Linux 6.18. All three copies of ours shared
   the same disk and processors.

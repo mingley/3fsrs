@@ -655,8 +655,23 @@ pub(crate) fn broken(error: io::Error) -> ThreeFsError {
 /// Packets do not wait for more data to join them.
 async fn connect(addr: SocketAddr) -> Result<TcpStream> {
     let stream = TcpStream::connect(addr).await.map_err(broken)?;
+    not_itself(&stream)?;
     stream.set_nodelay(true).map_err(broken)?;
     Ok(stream)
+}
+
+/// If nobody listens on a port of this host, the system may pick the same port
+/// for the caller, and TCP then connects it to itself. It would take its own
+/// requests for replies, and keep a restarting server from its port.
+fn not_itself(stream: &TcpStream) -> Result<()> {
+    let own = stream.local_addr().map_err(broken)?;
+    if own == stream.peer_addr().map_err(broken)? {
+        return Err(ThreeFsError::new(
+            StatusCode::Unavailable,
+            format!("nobody listens on {own}"),
+        ));
+    }
+    Ok(())
 }
 
 async fn admit<F, Fut>(
@@ -781,4 +796,29 @@ where
     })
     .await;
     Err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpSocket;
+
+    #[tokio::test]
+    async fn a_caller_connected_to_itself_has_reached_nobody() -> Result<()> {
+        // The system can also choose this port by chance.
+        let socket = TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse().unwrap())?;
+        let own = socket.local_addr()?;
+        let mut stream = socket.connect(own).await?;
+        stream.write_all(b"request").await?;
+        let mut reply = [0; 7];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"request");
+        let error = not_itself(&stream).unwrap_err();
+        assert_eq!(error.code(), StatusCode::Unavailable);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        connect(listener.local_addr()?).await.map(|_| ())
+    }
 }
