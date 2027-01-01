@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use threefs_core::{ChainId, LocalTargetState, NodeId, Result, StatusCode, TargetId};
-use threefs_mgmtd::consensus::{Envelope, FileDisk, Identity, Member, Request, Timing};
+use threefs_core::{
+    ChainId, LocalTargetState, NodeId, PublicTargetState, Result, StatusCode, TargetId,
+};
+use threefs_mgmtd::consensus::{
+    Disk, Envelope, FileDisk, Identity, Member, Request, Timing, Writes,
+};
 use threefs_mgmtd::{
     AdminSecret, ClientSession, Command, Fault, LocalTargets, ManagerClient, ManagerServer,
     NodeAgent, NodeConfig, Replica, ReplicaConfig, RoutingInfo, STORAGE_CONFIG, ServerOptions,
@@ -32,11 +36,33 @@ struct Cluster {
     running: BTreeMap<NodeId, ManagerServer>,
     options: ServerOptions,
     authority: Option<CertificateAuthority>,
+    write_millis: Arc<AtomicUsize>,
 }
 
+/// Below the ports that systems give to outgoing connections, so that nobody
+/// takes one while its manager is not running. Other test processes start
+/// elsewhere.
 fn free_addr() -> SocketAddr {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap()
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let start = std::process::id() as usize * 101;
+    loop {
+        let port = 10_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 20_000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
+        if TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
+/// A disk that can become slow.
+struct SlowDisk(FileDisk, Arc<AtomicUsize>);
+
+impl Disk for SlowDisk {
+    fn write(&mut self, writes: &Writes) -> Result<()> {
+        let millis = self.1.load(Ordering::SeqCst) as u64;
+        std::thread::sleep(Duration::from_millis(millis));
+        self.0.write(writes)
+    }
 }
 
 impl Cluster {
@@ -93,6 +119,7 @@ impl Cluster {
             running: BTreeMap::new(),
             options,
             authority,
+            write_millis: Arc::default(),
         };
         for id in (1..=3).map(NodeId) {
             cluster.format(id, members.clone())?;
@@ -134,8 +161,8 @@ impl Cluster {
         };
         // A stopped server may take a moment to release its files.
         let deadline = Instant::now() + BUDGET;
-        let replica = loop {
-            match Replica::open(&self.dir(id), config, SteadyClock::default()) {
+        let opened = loop {
+            match FileDisk::open(&self.dir(id)) {
                 Err(error)
                     if error.code() == StatusCode::Unavailable && Instant::now() < deadline =>
                 {
@@ -144,6 +171,9 @@ impl Cluster {
                 result => break result?,
             }
         };
+        let (disk, identity, stored) = opened;
+        let disk = SlowDisk(disk, Arc::clone(&self.write_millis));
+        let replica = Replica::new(identity, stored, disk, config, SteadyClock::default())?;
         let server = ManagerServer::start(replica, self.addrs[&id], options).await?;
         self.running.insert(id, server);
         Ok(())
@@ -213,6 +243,10 @@ impl LocalTargets for OneDisk {
         let Some(chain) = state.chain else {
             return Ok(Vec::new());
         };
+        // Like a storage server, leave it alone until an authority is known.
+        if routing.recovering.contains_key(&chain) {
+            return Ok(Vec::new());
+        }
         let version = routing.chains[&chain].version;
         *self.adopted.lock().unwrap() = Some(Adopted { chain, version });
         Ok(vec![TargetReport {
@@ -220,7 +254,7 @@ impl LocalTargets for OneDisk {
             chain,
             chain_version: version,
             state: match state.public {
-                threefs_core::PublicTargetState::Syncing => LocalTargetState::UpToDate,
+                PublicTargetState::Syncing => LocalTargetState::UpToDate,
                 _ if state.local == LocalTargetState::Offline => LocalTargetState::Online,
                 _ => state.local,
             },
@@ -246,7 +280,10 @@ fn agent(client: &Arc<ManagerClient>, id: u32) -> NodeAgent {
 async fn until(agent: &NodeAgent, what: &str, ready: impl Fn(&RoutingInfo) -> bool) {
     let mut routing = agent.routing();
     let done = tokio::time::timeout(BUDGET, routing.wait_for(|routing| ready(routing))).await;
-    assert!(done.is_ok(), "{what}: {:?}", agent.problem());
+    let failed = done.is_err();
+    drop(done);
+    let (problem, last) = (agent.problem(), agent.routing().borrow().clone());
+    assert!(!failed, "{what}: {problem:?} {last:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,7 +339,7 @@ async fn storage_nodes_keep_serving_through_leader_failovers() -> Result<()> {
     assert!(serving(&agents));
     agents.push(start_agent(&client, disks[2].clone()));
     until(&agents[0], "return", |routing| {
-        routing.targets[&TargetId(103)].public == threefs_core::PublicTargetState::Serving
+        routing.targets[&TargetId(103)].public == PublicTargetState::Serving
     })
     .await;
 
@@ -498,9 +535,7 @@ async fn swapped_and_rolled_back_disks_are_refused() -> Result<()> {
     drop(agents.remove(1));
     agents.insert(1, start(&disks[1]));
     let serving = |id: u64| {
-        move |r: &RoutingInfo| {
-            r.targets[&TargetId(id)].public == threefs_core::PublicTargetState::Serving
-        }
+        move |r: &RoutingInfo| r.targets[&TargetId(id)].public == PublicTargetState::Serving
     };
     until(&agents[0], "right disk", serving(102)).await;
     // Accept the new one the official way.
@@ -551,7 +586,7 @@ async fn a_disabled_node_stops_before_its_chains_move_on() -> Result<()> {
         .apply(&Command::EnableNode(NodeId(102)), BUDGET)
         .await?;
     until(&agents[0], "return", |r| {
-        r.targets[&TargetId(102)].public == threefs_core::PublicTargetState::Serving
+        r.targets[&TargetId(102)].public == PublicTargetState::Serving
     })
     .await;
     Ok(())
@@ -774,24 +809,39 @@ async fn old_tables_and_group_views_survive_a_restart_of_all_managers() -> Resul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn new_managers_continue_from_a_large_export() -> Result<()> {
-    let export = {
-        let cluster = Cluster::new().await?;
-        let client = cluster.client();
-        let agents: Vec<_> = (101..=102).map(|id| agent(&client, id)).collect();
-        until(&agents[0], "registration", |r| r.targets.len() == 2).await;
-        let chain = Command::SetChain {
-            id: ChainId(1),
-            targets: vec![TargetId(101), TargetId(102)],
-        };
-        client.apply(&chain, BUDGET).await?;
-        let config = "a = 1".to_owned();
-        client
-            .set_config(STORAGE_CONFIG, 0, config, String::new(), BUDGET)
-            .await?;
-        client.export(BUDGET).await?
+fn both_serve(routing: &RoutingInfo) -> bool {
+    [101, 102].iter().all(|&id| {
+        let target = routing.targets.get(&TargetId(id));
+        target.is_some_and(|target| target.public == PublicTargetState::Serving)
+    })
+}
+
+async fn export_with_a_chain(disks: &[OneDisk]) -> Result<bytes::Bytes> {
+    let cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let start = |disk: &OneDisk| start_agent(&client, disk.clone());
+    let agents: Vec<_> = disks.iter().map(start).collect();
+    until(&agents[0], "registration", |r| r.targets.len() == 2).await;
+    let chain = Command::SetChain {
+        id: ChainId(1),
+        targets: vec![TargetId(101), TargetId(102)],
     };
+    client.apply(&chain, BUDGET).await?;
+    // From here on, managers refuse a blank disk in place of these.
+    for agent in &agents {
+        until(agent, "first use", both_serve).await;
+    }
+    let config = "a = 1".to_owned();
+    client
+        .set_config(STORAGE_CONFIG, 0, config, String::new(), BUDGET)
+        .await?;
+    client.export(BUDGET).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_import_survives_like_any_other_command() -> Result<()> {
+    let disks = [101, 102].map(OneDisk::new);
+    let export = export_with_a_chain(&disks).await?;
     let mut export: serde_json::Value = serde_json::from_slice(&export).unwrap();
     let nodes = export["routing"]["nodes"].as_object_mut().unwrap();
     for id in 1000..13_000 {
@@ -813,17 +863,19 @@ async fn new_managers_continue_from_a_large_export() -> Result<()> {
     let routing = client.routing(Default::default(), BUDGET).await?.unwrap();
     assert_eq!(routing.nodes.len(), 12_002);
     assert!(routing.recovering.contains_key(&ChainId(1)));
-    cluster.start(leader).await?;
-    let agents: Vec<_> = (101..=102).map(|id| agent(&client, id)).collect();
-    until(&agents[0], "recovery", |r| {
-        let serving = |id| {
-            r.targets
-                .get(&TargetId(id))
-                .is_some_and(|target| target.public == threefs_core::PublicTargetState::Serving)
-        };
-        serving(101) && serving(102)
-    })
-    .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_managers_continue_from_an_export() -> Result<()> {
+    let disks = [101, 102].map(OneDisk::new);
+    let export = export_with_a_chain(&disks).await?;
+    let cluster = Cluster::new().await?;
+    let client = cluster.client();
+    client.import(export, BUDGET).await?;
+    let start = |disk: &OneDisk| start_agent(&client, disk.clone());
+    let agents: Vec<_> = disks.iter().map(start).collect();
+    until(&agents[0], "recovery", both_serve).await;
     Ok(())
 }
 
@@ -911,6 +963,32 @@ async fn a_client_asks_an_older_manager_for_the_whole_table() -> Result<()> {
         let routing = client.routing(Default::default(), BUDGET).await?.unwrap();
         assert!(routing.nodes.contains_key(&NodeId(1)));
         assert!(client.routing(routing.version, BUDGET).await?.is_none());
+    }
+    Ok(())
+}
+
+/// The server drops a request at its deadline, also while the command is being
+/// written. The other managers must still hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_ends_during_a_disk_write_does_not_stall_the_leader() -> Result<()> {
+    let cluster = Cluster::new().await?;
+    let client = cluster.client();
+    let register = |node| RegisterNode {
+        cluster: CLUSTER,
+        node: NodeId(node),
+        addr: "a:1".into(),
+        peer_addr: None,
+        targets: Vec::new(),
+    };
+    client.call(&register(1), BUDGET).await?;
+    for node in 2..6 {
+        cluster.write_millis.store(80, Ordering::SeqCst);
+        let short = client
+            .call(&register(node), Duration::from_millis(40))
+            .await;
+        assert_eq!(short.unwrap_err().code(), StatusCode::TimedOut);
+        cluster.write_millis.store(0, Ordering::SeqCst);
+        client.call(&register(node), Duration::from_secs(5)).await?;
     }
     Ok(())
 }

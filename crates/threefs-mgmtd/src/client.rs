@@ -20,6 +20,8 @@ use crate::server::{Link, within};
 use crate::{AdminSecret, Command, NOT_LEADER, RoutingInfo, decode_snapshot};
 
 const ATTEMPT: Duration = Duration::from_secs(2);
+/// For the whole state, which takes long to send and to write.
+const BULK_ATTEMPT: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_millis(50);
 
 struct Known {
@@ -215,7 +217,7 @@ impl ManagerClient {
     /// Send to the leader, and again while the outcome is a failover. Only
     /// for requests that may be repeated.
     pub async fn call<R: RpcRequest>(&self, request: &R, budget: Duration) -> Result<R::Response> {
-        self.attempt(request, budget).await.0
+        self.attempt(request, budget, ATTEMPT).await.0
     }
 
     /// Also returns whether an earlier attempt may have taken effect.
@@ -223,13 +225,14 @@ impl ManagerClient {
         &self,
         request: &R,
         budget: Duration,
+        each: Duration,
     ) -> (Result<R::Response>, bool) {
         let deadline = Instant::now() + budget;
         let mut uncertain = false;
         loop {
             let addr = self.known.lock().unwrap().order[0].clone();
             let left = deadline.saturating_duration_since(Instant::now());
-            let error = match self.ask(&addr, request, left.min(ATTEMPT)).await {
+            let error = match self.ask(&addr, request, left.min(each)).await {
                 Err(error) if retryable(&error) => error,
                 result => return (result, uncertain),
             };
@@ -359,7 +362,7 @@ impl ManagerClient {
                 command: command.clone(),
             };
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.attempt(&request, left).await {
+            match self.attempt(&request, left, ATTEMPT).await {
                 (Ok(revision), _) => return Ok(revision.version),
                 (Err(error), true) if error.code() == StatusCode::VersionMismatch => {
                     return Err(ThreeFsError::new(
@@ -393,7 +396,7 @@ impl ManagerClient {
             content,
             description,
         };
-        let result = match self.attempt(&request, budget).await {
+        let result = match self.attempt(&request, budget, ATTEMPT).await {
             (Err(error), true) if error.code() == StatusCode::VersionMismatch => {
                 let next = current.saturating_add(1);
                 let get = GetConfig {
@@ -442,7 +445,7 @@ impl ManagerClient {
             group,
             view,
         };
-        match self.attempt(&request, budget).await {
+        match self.attempt(&request, budget, ATTEMPT).await {
             (Ok(reply), _) => Ok(reply.replaced),
             // A lost connection does not say what the leader did.
             (Err(error), uncertain) if uncertain || (retryable(&error) && !harmless(&error)) => {
@@ -460,7 +463,7 @@ impl ManagerClient {
         let request = ExportState {
             cluster: self.cluster,
         };
-        Ok(self.call(&request, budget).await?.state)
+        Ok(self.attempt(&request, budget, BULK_ATTEMPT).await.0?.state)
     }
 
     /// Give new managers the state of older ones. After `TimedOut` the routing
@@ -470,7 +473,7 @@ impl ManagerClient {
             cluster: self.cluster,
             state,
         };
-        match self.attempt(&request, budget).await {
+        match self.attempt(&request, budget, BULK_ATTEMPT).await {
             (Ok(revision), _) => Ok(revision.version),
             (Err(error), true) => Err(ThreeFsError::new(
                 StatusCode::TimedOut,
@@ -491,7 +494,7 @@ impl ManagerClient {
             node,
             member,
         };
-        match self.attempt(&request, budget).await {
+        match self.attempt(&request, budget, ATTEMPT).await {
             // An earlier attempt had already removed it.
             (Err(error), true)
                 if request.member.is_none() && error.code() == StatusCode::NotFound =>

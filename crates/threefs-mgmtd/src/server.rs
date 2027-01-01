@@ -220,6 +220,22 @@ impl Shared {
         Some(peer)
     }
 
+    /// Run a step of the protocol and send its messages. The protocol waits for
+    /// the result of each message, so they must go out even if the caller is
+    /// dropped meanwhile, as the server does with a request at its deadline.
+    async fn drive<T: Send + 'static>(
+        self: &Arc<Self>,
+        step: impl FnOnce(&Replica) -> Result<(T, Vec<Outgoing>)> + Send + 'static,
+    ) -> Result<T> {
+        let shared = Arc::clone(self);
+        blocking(move || {
+            let (value, outgoing) = shared.note(step(&shared.replica))?;
+            shared.deliver(outgoing);
+            Ok(value)
+        })
+        .await
+    }
+
     fn deliver(self: &Arc<Self>, outgoing: Vec<Outgoing>) {
         for message in outgoing {
             tokio::spawn(Arc::clone(self).exchange(message));
@@ -233,12 +249,9 @@ impl Shared {
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let reply = self.ask(&message).await.ok();
-            let shared = Arc::clone(&self);
-            let result =
-                blocking(move || shared.note(shared.replica.answer(message.sent, reply))).await;
-            if let Ok(outgoing) = result {
-                self.deliver(outgoing);
-            }
+            let answer = move |replica: &Replica| Ok(((), replica.answer(message.sent, reply)?));
+            // `drive` noted a failure, which ends the process.
+            let _ = self.drive(answer).await;
         })
     }
 
@@ -260,9 +273,7 @@ impl Shared {
     }
 
     async fn commit(self: &Arc<Self>, pending: crate::Pending) -> Result<Applied> {
-        let shared = Arc::clone(self);
-        let outgoing = blocking(move || shared.note(shared.replica.flush())).await?;
-        self.deliver(outgoing);
+        self.drive(|replica| Ok(((), replica.flush()?))).await?;
         pending.await.map_err(|_| unknown())?
     }
 
@@ -424,10 +435,8 @@ impl MgmtdService for Service {
                 },
             ),
         };
-        let shared = Arc::clone(&self.0);
-        let (pending, outgoing) =
-            blocking(move || shared.note(shared.replica.change_manager(change))).await?;
-        self.0.deliver(outgoing);
+        let change = move |replica: &Replica| replica.change_manager(change);
+        let pending = self.0.drive(change).await?;
         pending.await.map_err(|_| unknown())??;
         Ok(self.0.managers())
     }
@@ -649,10 +658,8 @@ impl MgmtdService for Service {
                 "a manager cannot speak for another one",
             ));
         }
-        let shared = Arc::clone(&self.0);
-        let (reply, outgoing) =
-            blocking(move || shared.note(shared.replica.receive(envelope))).await?;
-        self.0.deliver(outgoing);
+        let receive = move |replica: &Replica| replica.receive(envelope);
+        let reply = self.0.drive(receive).await?;
         Ok(ConsensusReply {
             body: reply.encode(),
         })
@@ -712,10 +719,9 @@ impl ManagerServer {
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     timer.tick().await;
-                    let ticking = Arc::clone(&shared);
-                    match blocking(move || ticking.note(ticking.replica.tick())).await {
-                        Ok(outgoing) => shared.deliver(outgoing),
-                        Err(_) => return,
+                    let tick = |replica: &Replica| Ok(((), replica.tick()?));
+                    if shared.drive(tick).await.is_err() {
+                        return;
                     }
                 }
             }
